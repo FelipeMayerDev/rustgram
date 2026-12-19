@@ -24061,7 +24061,7 @@ impl CacheChat {
             right_cursor = counter_rect.left() - 6.0;
         }
 
-        // Middle: "Message" 16px multiline input.
+        // Middle: "Mensagem" 16px multiline input.
         let input_left = bot_command_rect.map_or(attach_rect.right() + 6.0, |rect| rect.right() + 6.0);
         let input_right = (right_cursor - 4.0).max(input_left + 40.0);
         let input_rect = Rect::from_min_max(
@@ -24091,7 +24091,7 @@ impl CacheChat {
         } else if !queued_attachments.is_empty() {
             "Legenda do anexo…"
         } else {
-            "Message"
+            "Mensagem"
         };
         let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
             let (job, _, _, _) = crate::rich_text::build_message_job_with_theme(
