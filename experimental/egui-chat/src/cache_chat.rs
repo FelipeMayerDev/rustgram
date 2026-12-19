@@ -30612,6 +30612,9 @@ impl CacheChat {
     /// the hamburger button (`width: ~212px`, `border-radius: 16px`, rows `32px`
     /// with `12px` hover pill).
     fn navigation_drawer_v2(&mut self, ctx: &egui::Context) {
+        if !self.drawer_open {
+            self.emoji_status_open = false;
+        }
         // Web A: menus fade and scale in over ~150ms, and fade out on close.
         let anim = crate::motion::menu_progress(
             ctx,
@@ -30634,6 +30637,7 @@ impl CacheChat {
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.drawer_open = false;
+            self.emoji_status_open = false;
             return;
         }
         self.draw_navigation_drawer_v2(ctx, anim);
@@ -30746,6 +30750,9 @@ impl CacheChat {
                 egui::Stroke::new(1.0, colors.menu_separator_fg),
             );
         };
+        let mut open_status = false;
+        let mut status_anchor = Pos2::ZERO;
+        let was_status_open = self.emoji_status_open;
 
         egui::Area::new(egui::Id::unique("main-navigation-v2-panel"))
             .order(egui::Order::Foreground)
@@ -30833,6 +30840,22 @@ impl CacheChat {
 
                         v2_sep(ui);
 
+                        // Keep the emoji status action available in Visual v2,
+                        // matching the classic drawer's account header action.
+                        let status = v2_row(
+                            ui,
+                            "v2-emoji-status",
+                            Icon::Emoji,
+                            "Definir status de emoji",
+                            true,
+                            false,
+                            None,
+                        );
+                        if status.clicked() {
+                            open_status = true;
+                            status_anchor = status.rect.left_bottom();
+                        }
+
                         if v2_row(ui, "v2-saved", Icon::Saved, "Mensagens salvas", true, false, None)
                             .clicked()
                         {
@@ -30879,6 +30902,12 @@ impl CacheChat {
                             self.settings_search.clear();
                             self.settings_open = true;
                             self.settings_home = true;
+                        }
+                        if v2_row(ui, "v2-rustgram", Icon::Bot, "Rustgram", true, false, None)
+                            .clicked()
+                        {
+                            self.drawer_open = false;
+                            self.rustgram_open = true;
                         }
 
                         // Night mode row with Web K toggle switch.
@@ -31048,6 +31077,15 @@ impl CacheChat {
             egui::Order::Foreground,
             egui::Id::unique("main-navigation-v2-panel"),
         ));
+        if open_status {
+            if self.my_account.as_ref().is_some_and(|account| account.premium) {
+                self.emoji_status_open = !self.emoji_status_open;
+                self.emoji_status_anchor = status_anchor;
+            } else {
+                self.notify("Status de emoji é um recurso do Telegram Premium");
+            }
+        }
+        self.emoji_status_picker(ctx, was_status_open);
     }
 
     /// Rustgram's own options, reached from the drawer's "Rustgram" row: the MCP
@@ -47601,5 +47639,23 @@ mod main_menu_drawer_tests {
         d.click(at(&texts, "Definir status de emoji"));
         assert!(!d.app.emoji_status_open);
         assert!(d.app.notice.as_ref().is_some_and(|(notice, _)| notice.contains("Premium")));
+    }
+
+    #[test]
+    fn visual_v2_drawer_exposes_rustgram_and_emoji_status_actions() {
+        let mut d = Driver::new();
+        d.app.set_visual_v2(&d.ctx, true);
+        d.click(d.hamburger());
+        let texts = d.settle();
+        d.click(at(&texts, "Rustgram"));
+        assert!(!d.app.drawer_open);
+        assert!(d.app.rustgram_open, "Rustgram opens the settings box in Visual v2");
+
+        d.app.rustgram_open = false;
+        d.app.drawer_open = true;
+        d.app.emoji_statuses = Some(vec![11]);
+        let texts = d.settle();
+        d.click(at(&texts, "Definir status de emoji"));
+        assert!(d.app.emoji_status_open, "emoji status opens its picker in Visual v2");
     }
 }
