@@ -2405,6 +2405,45 @@ pub async fn update_profile(
     }
 }
 
+/// Document behind an emoji status (plain or collectible); `None` when cleared.
+pub fn emoji_status_document(status: &tl::enums::EmojiStatus) -> Option<i64> {
+    match status {
+        tl::enums::EmojiStatus::Status(s) => Some(s.document_id),
+        tl::enums::EmojiStatus::Collectible(s) => Some(s.document_id),
+        _ => None,
+    }
+}
+
+/// Build `account.updateEmojiStatus`; `None` clears the current status.
+pub fn emoji_status_request(status: Option<(i64, Option<i32>)>) -> tl::functions::account::UpdateEmojiStatus {
+    tl::functions::account::UpdateEmojiStatus {
+        emoji_status: match status {
+            Some((document_id, until)) => tl::enums::EmojiStatus::Status(tl::types::EmojiStatus { document_id, until }),
+            None => tl::enums::EmojiStatus::Empty,
+        },
+    }
+}
+
+pub async fn set_emoji_status(tg: &Telegram, status: Option<(i64, Option<i32>)>) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    handles.client.invoke(&emoji_status_request(status)).await?;
+    Ok(())
+}
+
+/// Recent statuses first, then Telegram's defaults, deduplicated by document ID.
+pub async fn emoji_statuses(tg: &Telegram) -> Result<Vec<i64>, UiError> {
+    let handles = tg.handles().await?;
+    let recent = handles.client.invoke(&tl::functions::account::GetRecentEmojiStatuses { hash: 0 }).await?;
+    let default = handles.client.invoke(&tl::functions::account::GetDefaultEmojiStatuses { hash: 0 }).await?;
+    let mut seen = std::collections::HashSet::new();
+    Ok([recent, default].into_iter()
+        .filter_map(|list| match list {
+            tl::enums::account::EmojiStatuses::Statuses(list) => Some(list.statuses),
+            tl::enums::account::EmojiStatuses::NotModified => None,
+        }).flatten().filter_map(|status| emoji_status_document(&status))
+        .filter(|id| seen.insert(*id)).collect())
+}
+
 /// Adds a contact by phone number and name (`contacts.importContacts`), caches
 /// the imported peer in the session so a chat can open immediately, and returns
 /// the resulting [`Contact`] row.
@@ -2902,7 +2941,15 @@ mod quote_reply_id_tests {
 
 #[cfg(test)]
 mod account_contacts_tests {
-    use super::{is_valid_username, json_number, normalize_contact_phone, tl};
+    use super::{emoji_status_document, emoji_status_request, is_valid_username, json_number, normalize_contact_phone, tl};
+
+    #[test]
+    fn emoji_status_request_sets_and_clears() {
+        let set = emoji_status_request(Some((42, None)));
+        assert_eq!(emoji_status_document(&set.emoji_status), Some(42));
+        let clear = emoji_status_request(None);
+        assert!(matches!(clear.emoji_status, tl::enums::EmojiStatus::Empty));
+    }
 
     #[test]
     fn reads_account_reaction_limit_from_app_config() {
