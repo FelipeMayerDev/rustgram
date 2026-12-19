@@ -380,6 +380,8 @@ Para conferir as abas de mídia compartilhada com dados sintéticos (incluindo u
 cargo run --manifest-path experimental/egui-chat/Cargo.toml -- --cache --fixture-info-media
 ```
 
+Use `--gallery-videos` with `--fixture-info-media` to open its month-grouped video page directly.
+
 Para conferir os cartões de contato, localização e dado sem abrir um perfil local ou usar uma conta, rode a fixture cache-only. Os exemplos deixam os detalhes específicos vazios de propósito, para mostrar os rótulos e legendas disponíveis sem inventar nomes, endereços ou resultados:
 
 ```sh
