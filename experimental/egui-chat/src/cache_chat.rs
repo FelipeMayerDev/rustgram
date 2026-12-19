@@ -6812,6 +6812,13 @@ fn shared_media_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         rows.push(photo);
     }
 
+    let mut video = fixture_message(peer, 12, "Clipe de abertura", now - 60);
+    video.kind = "video".into();
+    video.duration = 75;
+    video.image_w = 1280;
+    video.image_h = 720;
+    rows.push(video);
+
     for row in &mut rows {
         row.sender_name = "Equipe".into();
         row.sender_id = None;
@@ -6822,10 +6829,10 @@ fn shared_media_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         id: peer,
         kind: "group".into(),
         title: "Estúdio de amostra".into(),
-        last_text: "Tipografia final".into(),
+        last_text: "Clipe de abertura".into(),
         last_date: now,
         last_outgoing: false,
-        last_id: 11,
+        last_id: 12,
         unread: 0,
         read_inbox: Some(0),
         details: Default::default(),
@@ -7116,6 +7123,12 @@ fn worker(
                     database(&profile, &mut connection)
                         .and_then(|db| chats::load_dialogs(db).map_err(|err| err.to_string())),
                 ),
+                Request::MediaCounts { peer, sequence } => Update::MediaCounts {
+                    peer,
+                    sequence,
+                    counts: database(&profile, &mut connection)
+                        .and_then(|db| chats::media_counts(db, peer).map_err(|err| err.to_string())),
+                },
                 Request::Page {
                     peer,
                     before,
@@ -7166,7 +7179,6 @@ fn worker(
                 | Request::DeleteScheduled { .. }
                 | Request::SendScheduledNow { .. }
                 | Request::SharedMedia { .. }
-                | Request::MediaCounts { .. }
                 | Request::Attach { .. }
                 | Request::CancelAttachments { .. }
                 | Request::PickerMedia(_)
@@ -15566,6 +15578,9 @@ impl CacheChat {
                 app.info_media_page = Some(SharedMediaTab::Photos);
                 history = photos.into_iter().rev().collect();
             }
+            if std::env::args().any(|arg| arg == "--gallery-videos") {
+                app.info_media_page = Some(SharedMediaTab::Videos);
+            }
             app.peer = Some(peer);
             app.dialogs = vec![dialog];
             app.history = history;
@@ -15579,7 +15594,7 @@ impl CacheChat {
                     color_image(image.to_rgba8()),
                     TextureOptions::LINEAR,
                 );
-                for row in app.history.iter().filter(|row| row.kind == "photo") {
+                for row in app.history.iter().filter(|row| matches!(row.kind.as_str(), "photo" | "video" | "gif")) {
                     let key = (row.peer_id, row.id);
                     app.pictures.entries.insert(key, Some(texture.clone()));
                     app.pictures.order.push_back(key);
@@ -16593,7 +16608,7 @@ impl CacheChat {
     /// Asks the worker for the locally indexed per-kind counts of a chat
     /// (one request per chat, like tdesktop's indexed totals).
     fn load_media_counts(&mut self, peer: i64) {
-        if !self.connected
+        if (self.live && !self.connected)
             || self.media_counts.contains_key(&peer)
             || self.media_counts_pending.contains_key(&peer)
         {
@@ -16628,6 +16643,25 @@ impl CacheChat {
         }
         let counts = self.media_counts.get(&peer)?;
         Some(tab.matches_kind(counts))
+    }
+
+    /// Profile media rows before (or without) the server's `PeerInfo.media`:
+    /// the local index, or what the loaded history holds, in tdesktop's order
+    /// (core `MEDIA_FILTERS`). Links come only from history: the index groups by kind.
+    fn local_media_entries(&self, peer: i64) -> Vec<rustgram_core::chats::MediaCount> {
+        use SharedMediaTab as T;
+        const ORDER: [(&str, SharedMediaTab); 7] = [
+            ("photo", T::Photos), ("video", T::Videos), ("file", T::Files), ("audio", T::Music),
+            ("link", T::Links), ("voice", T::Voice), ("gif", T::Gifs),
+        ];
+        let index = self.media_counts.get(&peer);
+        ORDER.into_iter().filter_map(|(kind, tab)| {
+            let indexed = index.map_or(0, |counts| tab.matches_kind(counts));
+            // Scans history per tab per frame; fine for page-sized history.
+            let loaded = self.history.iter().filter(|row| row.peer_id == peer && tab.includes(row)).count() as i64;
+            let count = i32::try_from(indexed.max(loaded)).unwrap_or(i32::MAX);
+            (count > 0).then_some(rustgram_core::chats::MediaCount { kind, count })
+        }).collect()
     }
 
     /// Requests the first page of a gallery, or with `more` the page older
@@ -19303,9 +19337,8 @@ impl CacheChat {
                     counts,
                 } if self.media_counts_pending.get(&peer) == Some(&sequence) => {
                     self.media_counts_pending.remove(&peer);
-                    if let Ok(counts) = counts {
-                        self.media_counts.insert(peer, counts);
-                    }
+                    // An index error counts as empty for the session; history fallback still shows rows.
+                    self.media_counts.insert(peer, counts.unwrap_or_default());
                 }
                 Update::Pinned { peer, sequence, result }
                     if pinned_result_matches(self.peer, self.pinned_sequence, peer, sequence) => match result {
@@ -36297,16 +36330,29 @@ impl CacheChat {
     /// tab's list in a scroll area of its own per peer and tab. Esc goes back
     /// to the profile unless a popup or another modal owns the key.
     fn info_media_page_view(&mut self, ui: &mut Ui, peer: i64, tab: SharedMediaTab) {
+        if crate::theme::is_visual_v2(ui.ctx()) {
+            let colors = crate::theme::current(ui.ctx()).colors;
+            egui::Frame::new().fill(colors.filter_input_inactive_bg).corner_radius(24)
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| self.info_media_page_body(ui, peer, tab, true));
+        } else {
+            self.info_media_page_body(ui, peer, tab, false);
+        }
+    }
+
+    fn info_media_page_body(&mut self, ui: &mut Ui, peer: i64, tab: SharedMediaTab, v2: bool) {
         let theme = crate::theme::current(ui.ctx());
         let colors = theme.colors;
-        ui.painter().rect_filled(ui.max_rect(), if self.info_modal { 10 } else { 0 }, colors.window_bg);
+        if !v2 {
+            ui.painter().rect_filled(ui.max_rect(), if self.info_modal { 10 } else { 0 }, colors.window_bg);
+        }
         let (header, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), theme.metrics.top_bar_height),
+            vec2(ui.available_width(), if v2 { crate::visual_v2::WebV2Metrics::INFO_HEADER_HEIGHT } else { theme.metrics.top_bar_height }),
             egui::Sense::hover(),
         );
         let back = icon_button(
             ui,
-            Rect::from_center_size(header.left_center() + vec2(27.0, 0.0), vec2(36.0, 36.0)),
+            Rect::from_center_size(header.left_center() + vec2(if v2 { 18.0 } else { 27.0 }, 0.0), vec2(36.0, 36.0)),
             "info-media-back",
             Icon::Back,
             colors.menu_icon_fg,
@@ -36314,19 +36360,19 @@ impl CacheChat {
         )
         .on_hover_text("Voltar ao perfil");
         let title = ui.painter().text(
-            header.left_center() + vec2(56.0, 0.0),
+            header.left_center() + vec2(if v2 { 44.0 } else { 56.0 }, 0.0),
             Align2::LEFT_CENTER,
             tab.label(),
-            appearance::themed_font(ui.ctx(), appearance::STYLE_DIALOG_NAME_STRONG),
+            appearance::themed_font(ui.ctx(), if v2 { appearance::STYLE_TITLE } else { appearance::STYLE_DIALOG_NAME_STRONG }),
             colors.window_fg,
         );
-        if let Some(count) = self.media_count_for(peer, tab) {
+        if let Some(count) = self.media_count_for(peer, tab).filter(|count| *count > 0) {
             ui.painter().text(
                 pos2(title.right() + 8.0, header.center().y),
                 Align2::LEFT_CENTER,
                 count.to_string(),
                 appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL),
-                colors.dialogs_text_fg,
+                if v2 { colors.window_sub_text_fg } else { colors.dialogs_text_fg },
             );
         }
         // Keep month navigation available even thousands of photos down.
@@ -36359,9 +36405,14 @@ impl CacheChat {
             .id_salt(("info-media-page", peer, tab))
             .auto_shrink(false)
             .show(ui, |ui| {
-                egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
+                if v2 {
+                    crate::visual_v2::section_card_frame(&colors, 24).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.shared_media_section(ui, peer, colors, false);
+                    });
+                } else { egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
                     self.shared_media_section(ui, peer, colors, false);
-                });
+                }); }
             });
     }
 
@@ -36594,9 +36645,15 @@ impl CacheChat {
                     ui.add_space(8.0);
                 }
 
-                // Shared media rows: icon, "N kind", server counts. The photo
-                // gallery stays reachable while the counts are unavailable.
-                let media = info.as_ref().map(|info| info.media.clone()).unwrap_or_default();
+                // Shared media rows: use server totals once available; until
+                // then use the local index and loaded history.
+                let media = match info.as_ref().map(|info| info.media.clone()).filter(|media| !media.is_empty()) {
+                    Some(media) => media,
+                    None => {
+                        self.load_media_counts(dialog.id);
+                        self.local_media_entries(dialog.id)
+                    }
+                };
                 {
                     ui.add_space(if details.is_empty() { 8.0 } else { 0.0 });
                     if !media.iter().any(|count| count.kind == "photo")
@@ -42694,7 +42751,7 @@ mod tests {
         ));
     }
 
-    fn peer_info_with_online(id: i64, online: Option<i32>) -> super::online::PeerInfo {
+    pub(super) fn peer_info_with_online(id: i64, online: Option<i32>) -> super::online::PeerInfo {
         super::online::PeerInfo {
             id,
             kind: "supergroup".into(),
@@ -46412,6 +46469,7 @@ mod attachment_caption_tests {
 #[cfg(test)]
 mod info_media_page_tests {
     use super::tests::make_visual_v2_test_app;
+    use super::tests::peer_info_with_online;
     use super::*;
     use eframe::egui::{Event, Modifiers, PointerButton};
 
@@ -46630,6 +46688,136 @@ mod info_media_page_tests {
                 assert!(find(&texts, "12 fotos").is_some(), "{label}: profile not back");
                 frame(&mut app, key());
                 assert!(!app.info_modal, "{label}: second Esc must close the profile");
+            }
+        }
+    }
+
+    #[test]
+    fn offline_profile_lists_local_media_entries_then_server_counts() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (tx, requests) = mpsc::channel();
+        app.request = tx;
+        app.connected = false;
+        app.dialogs = vec![folder_fixture_dialog(7, "group", "Grupo", 0, false, false, true, 0)];
+        app.peer = Some(7);
+        app.info_modal = true;
+        app.history = (1..=2).map(|id| {
+            let mut row = fixture_message(7, id, "", 1_700_000_000 + i64::from(id));
+            row.kind = "video".into();
+            row
+        }).chain(std::iter::once({
+            let mut row = fixture_message(7, 3, "", 1_700_000_003);
+            row.kind = "document".into();
+            row.file_name = "a.pdf".into();
+            row
+        })).collect();
+        let mut time = 0.0;
+        let mut frame = |app: &mut CacheChat, events| {
+            time += 1.0 / 60.0;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 600.0))),
+                events, time: Some(time), ..Default::default()
+            }, |ui| app.info_modal_layer(ui.ctx()));
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos + text.galley.size() * 0.5)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..3 { texts = frame(&mut app, vec![]); }
+        assert!(texts.iter().any(|(text, _)| text == "2 vídeos"), "{texts:?}");
+        assert!(texts.iter().any(|(text, _)| text == "1 arquivo"), "{texts:?}");
+        assert!(texts.iter().any(|(text, _)| text == "Galeria de fotos"), "{texts:?}");
+        assert!(!texts.iter().any(|(text, _)| text == "links compartilhados"), "{texts:?}");
+        assert!(requests.try_iter().any(|request| matches!(request, Request::MediaCounts { peer: 7, .. })));
+
+        let video = texts.iter().find(|(text, _)| text == "2 vídeos").unwrap().1;
+        let click = vec![
+            Event::PointerMoved(video),
+            Event::PointerButton { pos: video, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: video, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ];
+        frame(&mut app, click);
+        assert_eq!(app.info_media_page, Some(SharedMediaTab::Videos));
+        app.info_media_page = None;
+        app.media_counts.insert(7, vec![("video".into(), 40), ("document".into(), 3)]);
+        texts = frame(&mut app, vec![]);
+        assert!(texts.iter().any(|(text, _)| text == "40 vídeos"), "{texts:?}");
+        assert!(texts.iter().any(|(text, _)| text == "3 arquivos"), "{texts:?}");
+
+        let mut info = peer_info_with_online(7, None);
+        info.media = vec![rustgram_core::chats::MediaCount { kind: "photo", count: 9 }];
+        app.peer_info.insert(7, info);
+        texts = frame(&mut app, vec![]);
+        assert!(texts.iter().any(|(text, _)| text == "9 fotos"), "{texts:?}");
+        assert!(!texts.iter().any(|(text, _)| text == "40 vídeos"), "{texts:?}");
+    }
+
+    #[test]
+    fn v2_media_page_uses_v2_shell_and_classic_does_not() {
+        for v2 in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = make_visual_v2_test_app(&ctx, v2, true);
+            let (tx, _requests) = mpsc::channel();
+            app.request = tx;
+            let peer = app.peer.unwrap();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 600.0))),
+                ..Default::default()
+            }, |ui| app.info_media_page_view(ui, peer, SharedMediaTab::Photos));
+            let colors = crate::theme::current(&ctx).colors;
+            let rects = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) => Some((rect.fill, rect.corner_radius)),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let title_present = output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == "Fotos"));
+            output.textures_delta.clear();
+            assert!(title_present);
+            if v2 {
+                assert!(rects.contains(&(colors.filter_input_inactive_bg, egui::CornerRadius::same(24))), "{rects:?}");
+                assert!(rects.contains(&(colors.window_bg, egui::CornerRadius::same(24))), "{rects:?}");
+            } else {
+                assert!(!rects.iter().any(|(_, radius)| *radius == egui::CornerRadius::same(24)), "{rects:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn videos_and_gifs_tabs_use_month_grid_offline() {
+        for (tab, kind) in [(SharedMediaTab::Videos, "video"), (SharedMediaTab::Gifs, "gif")] {
+            let ctx = egui::Context::default();
+            let mut app = make_visual_v2_test_app(&ctx, false, true);
+            let (tx, _requests) = mpsc::channel();
+            app.request = tx;
+            app.connected = false;
+            let peer = app.peer.unwrap();
+            app.history = (1..=3).map(|id| {
+                let mut row = fixture_message(peer, id, "", 1_700_000_000 + i64::from(id));
+                row.kind = kind.into();
+                row.duration = 75;
+                row
+            }).collect();
+            let mut time = 0.0;
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                time += 1.0 / 60.0;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 600.0))),
+                    time: Some(time), ..Default::default()
+                }, |ui| app.info_media_page_view(ui, peer, tab));
+                texts = output.shapes.into_iter().filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                }).collect();
+                output.textures_delta.clear();
+            }
+            assert!(texts.iter().any(|text| text.starts_with("Novembro")), "{tab:?}: {texts:?}");
+            if tab == SharedMediaTab::Videos {
+                assert!(texts.iter().any(|text| text == "1:15"), "{texts:?}");
             }
         }
     }
