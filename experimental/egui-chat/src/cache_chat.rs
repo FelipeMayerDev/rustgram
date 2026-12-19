@@ -1148,7 +1148,12 @@ fn record_emoji_use(recents: &mut Vec<String>, emoji: &str) {
     recents.truncate(EMOJI_RECENTS_CAP);
 }
 const ONLINE_GREEN: Color32 = Color32::from_rgb(0x46, 0xba, 0x43);
-const DRAWER_WIDTH: f32 = 250.0;
+/// tdesktop's `st::mainMenuWidth`.
+const DRAWER_WIDTH: f32 = 264.0;
+/// Row height of the main menu drawer, like tdesktop's `st::mainMenu` items.
+const DRAWER_ROW_HEIGHT: f32 = 44.0;
+/// Left edge of the label column in the main menu drawer rows.
+const DRAWER_TEXT_LEFT: f32 = 72.0;
 type MediaKey = (i64, i32);
 
 /// Small vector glyphs for lightbox menu actions without upstream icon
@@ -10766,7 +10771,7 @@ fn drawer_row(
     let theme = crate::theme::current(ui.ctx());
     let colors = theme.colors;
     let (rect, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme.metrics.menu_row_height),
+        vec2(ui.available_width(), DRAWER_ROW_HEIGHT),
         egui::Sense::hover(),
     );
     let response = ui.interact(
@@ -10788,13 +10793,13 @@ fn drawer_row(
     };
     crate::icons::draw(
         ui.painter(),
-        pos2(rect.left() + 25.0, rect.center().y),
+        pos2(rect.left() + 28.0, rect.center().y),
         icon,
-        18.0,
+        20.0,
         icon_color,
     );
     ui.painter().text(
-        pos2(rect.left() + 48.0, rect.center().y),
+        pos2(rect.left() + DRAWER_TEXT_LEFT, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         appearance::themed_font(ui.ctx(), appearance::STYLE_MENU),
@@ -10852,52 +10857,6 @@ fn drawer_sun_glyph(painter: &egui::Painter, center: Pos2, radius: f32, color: C
     }
 }
 
-/// The drawer's Visual v2 row, mirroring the night mode row's geometry with
-/// the interface switch at the right edge. Returns whether it was flipped.
-fn drawer_visual_v2_row(ui: &mut Ui, opacity: f32, enabled: bool) -> bool {
-    let theme = crate::theme::current(ui.ctx());
-    let colors = theme.colors;
-    let (rect, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme.metrics.menu_row_height),
-        egui::Sense::hover(),
-    );
-    let response = ui.interact(rect, ui.scope_id().with("drawer-visual-v2"), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, "Visual v2")
-    });
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, 7, colors.window_bg_over.gamma_multiply(opacity));
-    }
-    crate::icons::draw(
-        ui.painter(),
-        pos2(rect.left() + 25.0, rect.center().y),
-        crate::icons::Icon::Photo,
-        16.0,
-        colors.menu_icon_fg_over.gamma_multiply(opacity),
-    );
-    ui.painter().text(
-        pos2(rect.left() + 48.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        "Visual v2",
-        appearance::themed_font(ui.ctx(), appearance::STYLE_MENU),
-        colors.window_fg.gamma_multiply(opacity),
-    );
-    let toggle = Rect::from_center_size(
-        pos2(rect.right() - 30.0, rect.center().y),
-        vec2(34.0, 18.0),
-    );
-    let mut value = enabled;
-    ui.put(toggle, |ui: &mut Ui| {
-        crate::visual_v2::v2_toggle_switch(
-            ui,
-            &mut value,
-            colors.window_active_text_fg.gamma_multiply(opacity),
-            colors.slider_bg_inactive.gamma_multiply(opacity),
-        )
-    })
-    .changed()
-}
 
 /// tdesktop's main-menu Night mode row with its toggle at the right edge.
 /// The whole row flips the persisted theme; the glyph follows the active
@@ -10906,7 +10865,7 @@ fn drawer_night_mode_row(ui: &mut Ui, opacity: f32, night: bool) -> egui::Respon
     let theme = crate::theme::current(ui.ctx());
     let colors = theme.colors;
     let (rect, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme.metrics.menu_row_height),
+        vec2(ui.available_width(), DRAWER_ROW_HEIGHT),
         egui::Sense::hover(),
     );
     let response =
@@ -10924,20 +10883,20 @@ fn drawer_night_mode_row(ui: &mut Ui, opacity: f32, night: bool) -> egui::Respon
             .rect_filled(rect, 7, colors.window_bg_over.gamma_multiply(opacity));
     }
     let icon_color = colors.menu_icon_fg_over.gamma_multiply(opacity);
-    let glyph_center = pos2(rect.left() + 25.0, rect.center().y);
+    let glyph_center = pos2(rect.left() + 28.0, rect.center().y);
     if night {
         drawer_moon_glyph(
             ui.painter(),
             glyph_center,
-            9.0,
+            10.0,
             icon_color,
             hover_bg.gamma_multiply(opacity),
         );
     } else {
-        drawer_sun_glyph(ui.painter(), glyph_center, 9.0, icon_color);
+        drawer_sun_glyph(ui.painter(), glyph_center, 10.0, icon_color);
     }
     ui.painter().text(
-        pos2(rect.left() + 48.0, rect.center().y),
+        pos2(rect.left() + DRAWER_TEXT_LEFT, rect.center().y),
         Align2::LEFT_CENTER,
         "Modo noturno",
         appearance::themed_font(ui.ctx(), appearance::STYLE_MENU),
@@ -13145,6 +13104,8 @@ pub struct CacheChat {
     passcode_settings_fixture: bool,
     last_user_activity: Instant,
     drawer_open: bool,
+    /// Rustgram's own settings box, opened from the main menu drawer.
+    rustgram_open: bool,
     about_open: bool,
     about_fixture: bool,
     settings_open: bool,
@@ -14211,6 +14172,7 @@ impl CacheChat {
             passcode_settings_fixture,
             last_user_activity: Instant::now(),
             drawer_open: light_theme_fixture,
+            rustgram_open: false,
             about_open: about_fixture,
             about_fixture,
             settings_open: settings_fixture
@@ -29892,6 +29854,9 @@ impl CacheChat {
             self.my_account_requested = self.request.send(Request::MyAccount).is_ok();
         }
         let colors = crate::theme::current(ctx).colors;
+        if self.drawer_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.drawer_open = false;
+        }
 
         let viewport = ctx.content_rect();
         egui::Area::new(egui::Id::unique("main-navigation-scrim"))
@@ -29934,7 +29899,7 @@ impl CacheChat {
                         // The header is tdesktop's account entry: clicking it opens My Account.
                         let header_enabled = account.is_some() && can_interact;
                         let (header, header_response) = ui.allocate_exact_size(
-                            vec2(DRAWER_WIDTH, 138.0),
+                            vec2(DRAWER_WIDTH, 148.0),
                             if header_enabled {
                                 egui::Sense::click()
                             } else {
@@ -29954,18 +29919,10 @@ impl CacheChat {
                                 .set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         let painter = ui.painter();
-                        let avatar = pos2(header.left() + 38.0, header.top() + 39.0);
-                        let (name, handle) = match account.as_ref() {
-                            Some(account) => (
-                                account.name.clone(),
-                                account
-                                    .username
-                                    .as_deref()
-                                    .map(|username| format!("@{username}"))
-                                    .or_else(|| account.phone.clone())
-                                    .unwrap_or_default(),
-                            ),
-                            None => ("Rustgram".to_owned(), "Entre para ver sua conta".to_owned()),
+                        let avatar = pos2(header.left() + 40.0, header.top() + 40.0);
+                        let name = match account.as_ref() {
+                            Some(account) => account.name.clone(),
+                            None => "Rustgram".to_owned(),
                         };
                         let photo = account
                             .as_ref()
@@ -29974,33 +29931,63 @@ impl CacheChat {
                             .and_then(|id| id.parse::<i64>().ok())
                             .and_then(|photo| self.request_avatar_photo(account.as_ref()?.id, photo));
                         if let Some(photo) = photo {
-                            egui::Image::new((photo.id(), vec2(50.0, 50.0)))
-                                .corner_radius(25)
-                                .paint_at(ui, Rect::from_center_size(avatar, vec2(50.0, 50.0)));
+                            egui::Image::new((photo.id(), vec2(48.0, 48.0)))
+                                .corner_radius(24)
+                                .paint_at(ui, Rect::from_center_size(avatar, vec2(48.0, 48.0)));
                         } else {
                             appearance::draw_initials_avatar(
                                 &painter,
                                 avatar,
-                                25.0,
+                                24.0,
                                 account.as_ref().map_or(0, |account| account.id),
                                 &name,
                             );
                         }
                         painter.text(
-                            pos2(header.left() + 18.0, header.top() + 87.0),
+                            pos2(header.left() + 16.0, header.top() + 92.0),
                             Align2::LEFT_CENTER,
                             name,
                             appearance::themed_font(ui.ctx(), appearance::STYLE_HEADING),
                             colors.window_fg.gamma_multiply(opacity),
                         );
+                        // TODO: "Definir status de emoji" and the accounts
+                        // expander (chevron) have no Rustgram counterpart yet.
                         painter.text(
-                            pos2(header.left() + 18.0, header.top() + 111.0),
+                            pos2(header.left() + 16.0, header.top() + 118.0),
                             Align2::LEFT_CENTER,
-                            handle,
+                            "Definir status de emoji",
                             appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL),
-                            colors.window_sub_text_fg.gamma_multiply(opacity),
+                            colors.window_active_text_fg.gamma_multiply(opacity),
                         );
-                        if header_enabled && header_response.clicked() {
+                        crate::icons::draw(
+                            &painter,
+                            pos2(header.right() - 26.0, header.top() + 92.0),
+                            Icon::DownArrow,
+                            16.0,
+                            colors.menu_icon_fg.gamma_multiply(opacity),
+                        );
+                        painter.hline(
+                            header.left()..=header.right(),
+                            header.bottom() - 0.5,
+                            egui::Stroke::new(1.0, colors.divider.gamma_multiply(opacity)),
+                        );
+                        let mut open_account = header_enabled && header_response.clicked();
+                        if drawer_row(
+                            ui,
+                            "drawer-my-profile",
+                            Icon::Contact,
+                            "Meu perfil",
+                            can_interact,
+                            None,
+                            false,
+                            opacity,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            open_account = true;
+                        }
+                        if open_account {
                             self.drawer_open = false;
                             self.clear_settings_sections();
                             self.settings_open = true;
@@ -30008,13 +29995,15 @@ impl CacheChat {
                             self.settings_home = false;
                             self.settings_search.clear();
                         }
+                        drawer_separator(ui, opacity);
 
                         egui::ScrollArea::vertical()
                             .id_salt("main-navigation-items")
-                            .max_height((viewport.height() - 220.0).max(120.0))
+                            .max_height((ui.available_height() - 88.0).max(120.0))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.set_width(DRAWER_WIDTH);
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 if drawer_row(
                                     ui,
                                     "drawer-new-group",
@@ -30050,21 +30039,6 @@ impl CacheChat {
                                     .display_label();
                                 if drawer_row(
                                     ui,
-                                    "drawer-new-contact",
-                                    Icon::Contact,
-                                    "Novo contato",
-                                    can_interact,
-                                    None,
-                                    false,
-                                    opacity,
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    self.open_contacts();
-                                }
-                                if drawer_row(
-                                    ui,
                                     "drawer-contacts",
                                     Icon::Contacts,
                                     "Contatos",
@@ -30078,6 +30052,19 @@ impl CacheChat {
                                 {
                                     self.open_contacts();
                                 }
+                                // TODO: calls have no Rustgram counterpart yet; the
+                                // row stays inert like tdesktop's disabled entries.
+                                drawer_row(
+                                    ui,
+                                    "drawer-calls",
+                                    Icon::Call,
+                                    "Chamadas",
+                                    false,
+                                    None,
+                                    false,
+                                    opacity,
+                                    Some("As chamadas ainda não estão disponíveis no Rustgram."),
+                                );
                                 if drawer_row(
                                     ui,
                                     "drawer-saved-messages",
@@ -30095,6 +30082,46 @@ impl CacheChat {
                                     self.open_shortcut_chat(0);
                                 }
 
+                                let response = drawer_row(
+                                    ui,
+                                    "drawer-settings",
+                                    Icon::Settings,
+                                    "Configurações",
+                                    can_interact,
+                                    None,
+                                    false,
+                                    opacity,
+                                    None,
+                                );
+                                if response.clicked() {
+                                    self.drawer_open = false;
+                                    self.settings_search.clear();
+                                    self.settings_open = true;
+                                    self.settings_home = true;
+                                }
+                                drawer_separator(ui, opacity);
+                                if drawer_row(
+                                    ui,
+                                    "drawer-rustgram",
+                                    Icon::Bot,
+                                    "Rustgram",
+                                    can_interact,
+                                    None,
+                                    false,
+                                    opacity,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    self.drawer_open = false;
+                                    self.rustgram_open = true;
+                                }
+                                // tdesktop's Night mode row: the switch flips
+                                // between the night and day palettes at runtime.
+                                let response = drawer_night_mode_row(ui, opacity, self.night_mode);
+                                if response.clicked() {
+                                    self.set_night_mode(ui.ctx(), !self.night_mode);
+                                }
                                 drawer_separator(ui, opacity);
                                 let refresh = if self.connected {
                                     "Sincronizar"
@@ -30170,36 +30197,6 @@ impl CacheChat {
                                     self.shortcuts_open = true;
                                 }
 
-                                drawer_separator(ui, opacity);
-                                let response = drawer_row(
-                                    ui,
-                                    "drawer-settings",
-                                    Icon::Settings,
-                                    "Configurações",
-                                    can_interact,
-                                    None,
-                                    false,
-                                    opacity,
-                                    None,
-                                );
-                                if response.clicked() {
-                                    self.drawer_open = false;
-                                    self.settings_search.clear();
-                                    self.settings_open = true;
-                                    self.settings_home = true;
-                                }
-                                // tdesktop's Night mode row: the switch flips
-                                // between the night and day palettes at runtime.
-                                let response = drawer_night_mode_row(ui, opacity, self.night_mode);
-                                if response.clicked() {
-                                    self.set_night_mode(ui.ctx(), !self.night_mode);
-                                }
-                                // The Visual v2 switch rides right below the
-                                // night mode row, like tdesktop's experiment
-                                // toggles in the main menu.
-                                if drawer_visual_v2_row(ui, opacity, self.visual_v2) {
-                                    self.set_visual_v2(ui.ctx(), !self.visual_v2);
-                                }
                                 if drawer_row(
                                     ui,
                                     "drawer-about",
@@ -30773,6 +30770,69 @@ impl CacheChat {
             egui::Order::Foreground,
             egui::Id::unique("main-navigation-v2-panel"),
         ));
+    }
+
+    /// Rustgram's own options, reached from the drawer's "Rustgram" row: the MCP
+    /// server (same widget as Settings > Advanced) and the Visual v2 switch.
+    fn rustgram_settings_box(&mut self, ctx: &egui::Context) {
+        if !self.rustgram_open {
+            return;
+        }
+        let theme = crate::theme::current(ctx);
+        let colors = theme.colors;
+        let frame = egui::Frame::popup(&ctx.global_style())
+            .fill(colors.window_bg)
+            .inner_margin(egui::Margin::same(18))
+            .corner_radius(8)
+            .stroke(egui::Stroke::new(1.0, colors.border));
+        let mut visual_v2 = self.visual_v2;
+        let modal = egui::Modal::new(egui::Id::new("rustgram-settings-box"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(160))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.heading("Rustgram");
+                ui.add_space(10.0);
+                mcp::settings(
+                    ui,
+                    &mut self.mcp,
+                    &self.language,
+                    self.live && self.connected && !self.signing_out,
+                );
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Visual v2");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        crate::visual_v2::v2_toggle_switch(
+                            ui,
+                            &mut visual_v2,
+                            colors.window_active_text_fg,
+                            colors.slider_bg_inactive,
+                        );
+                    });
+                });
+                ui.add_space(14.0);
+                if ui.button("Fechar").clicked() {
+                    self.rustgram_open = false;
+                }
+            });
+        if visual_v2 != self.visual_v2 {
+            self.set_visual_v2(ctx, visual_v2);
+        }
+        if modal.should_close() {
+            self.rustgram_open = false;
+        }
+    }
+
+    /// `--fixture-main-menu`: the classic sidebar with the drawer open and a
+    /// synthetic account in its header.
+    pub fn open_main_menu_fixture(&mut self) {
+        self.drawer_open = true;
+        self.my_account_fixture = true;
+        self.my_account = Some(AccountProfile::synthetic());
+        self.my_account_requested = true;
     }
 
     fn about_dialog(&mut self, ctx: &egui::Context) {
@@ -41588,6 +41648,7 @@ impl eframe::App for CacheChat {
         }
         self.action_windows(ui.ctx());
         self.navigation_drawer(ui.ctx());
+        self.rustgram_settings_box(ui.ctx());
         self.settings_window(ui.ctx());
         self.logout_confirmation(ui.ctx());
         self.unblock_confirmation_window(ui.ctx());
@@ -46340,5 +46401,206 @@ mod info_media_page_tests {
                 assert!(!app.info_modal, "{label}: second Esc must close the profile");
             }
         }
+    }
+}
+
+/// Classic main menu drawer (tdesktop's `mainMenu`): opened from the sidebar
+/// hamburger with synthetic pointer events, rows checked by painted text.
+#[cfg(test)]
+mod main_menu_drawer_tests {
+    use super::tests::make_visual_v2_test_app;
+    use super::*;
+    use eframe::egui::{Event, Modifiers, PointerButton};
+
+    struct Driver {
+        ctx: egui::Context,
+        app: CacheChat,
+        time: f64,
+    }
+
+    impl Driver {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, false, true);
+            app.peer = None;
+            app.my_account_fixture = true;
+            app.my_account = Some(AccountProfile::synthetic());
+            Self { ctx, app, time: 0.0 }
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                events,
+                time: Some(self.time),
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| app.chats(ui));
+                app.navigation_drawer(ui.ctx());
+                app.rustgram_settings_box(ui.ctx());
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text().to_owned(), text.pos + text.galley.size() * 0.5))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn settle(&mut self) -> Vec<(String, Pos2)> {
+            for _ in 0..3 {
+                self.frame(vec![]);
+            }
+            self.frame(vec![])
+        }
+
+        fn click(&mut self, pos: Pos2) -> Vec<(String, Pos2)> {
+            let press = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.frame(vec![press(true), press(false)]);
+            self.settle()
+        }
+
+        fn escape(&mut self) -> Vec<(String, Pos2)> {
+            self.frame(vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            self.settle()
+        }
+
+        fn hamburger(&self) -> Pos2 {
+            pos2(27.0, crate::theme::current(&self.ctx).metrics.top_bar_height * 0.5)
+        }
+    }
+
+    fn at(texts: &[(String, Pos2)], label: &str) -> Pos2 {
+        texts
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("`{label}` not painted: {:?}", texts.iter().map(|t| &t.0).collect::<Vec<_>>()))
+            .1
+    }
+
+    #[test]
+    fn hamburger_opens_drawer_with_tdesktop_rows_and_esc_or_scrim_closes_it() {
+        let mut d = Driver::new();
+        let texts = d.settle();
+        assert!(!d.app.drawer_open);
+        assert!(texts.iter().all(|(text, _)| text != "Meu perfil"));
+
+        let texts = d.click(d.hamburger());
+        assert!(d.app.drawer_open, "hamburger opens the drawer");
+        for label in [
+            "Alex Sample",
+            "Definir status de emoji",
+            "Meu perfil",
+            "Novo grupo",
+            "Novo canal",
+            "Contatos",
+            "Chamadas",
+            "Mensagens salvas",
+            "Configurações",
+            "Rustgram",
+            "Modo noturno",
+        ] {
+            let pos = at(&texts, label);
+            assert!(pos.x < DRAWER_WIDTH + 80.0, "`{label}` painted in the drawer column: {pos:?}");
+        }
+        // 44px rows, labels at x = 72.
+        let group = at(&texts, "Novo grupo");
+        let channel = at(&texts, "Novo canal");
+        assert!((channel.y - group.y - DRAWER_ROW_HEIGHT).abs() < 0.5, "{group:?} {channel:?}");
+        let galley_left = |label: &str| {
+            let pos = at(&texts, label);
+            let font = appearance::themed_font(&d.ctx, appearance::STYLE_MENU);
+            let width = d
+                .ctx
+                .fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font, Color32::WHITE).size().x);
+            pos.x - width * 0.5
+        };
+        assert!((galley_left("Novo grupo") - DRAWER_TEXT_LEFT).abs() < 0.5);
+
+        // Esc closes; reopen and click the scrim outside the panel.
+        d.escape();
+        assert!(!d.app.drawer_open, "Esc closes the drawer");
+        d.click(d.hamburger());
+        assert!(d.app.drawer_open);
+        d.click(pos2(DRAWER_WIDTH + 200.0, 400.0));
+        assert!(!d.app.drawer_open, "scrim click closes the drawer");
+    }
+
+    #[test]
+    fn drawer_rows_open_features_and_night_mode_toggles_live() {
+        let mut d = Driver::new();
+        d.click(d.hamburger());
+        let texts = d.settle();
+        assert!(d.app.night_mode);
+        let night = at(&texts, "Modo noturno");
+        d.click(night);
+        assert!(!d.app.night_mode, "night row flips to day");
+        assert!(!crate::theme::night(&d.ctx));
+        assert!(d.app.drawer_open, "toggling night mode keeps the drawer open");
+        d.click(night);
+        assert!(d.app.night_mode, "and back to night");
+        assert!(crate::theme::night(&d.ctx));
+
+        // Inert row: Chamadas does nothing.
+        let texts = d.settle();
+        d.click(at(&texts, "Chamadas"));
+        assert!(d.app.drawer_open);
+
+        // Wired rows close the drawer and open their features.
+        d.click(at(&texts, "Novo grupo"));
+        assert!(!d.app.drawer_open);
+        assert!(d.app.group_creator.is_some(), "Novo grupo opens the group creator");
+
+        let mut d = Driver::new();
+        d.click(d.hamburger());
+        let texts = d.settle();
+        d.click(at(&texts, "Meu perfil"));
+        assert!(!d.app.drawer_open);
+        assert!(d.app.settings_open && d.app.settings_account, "Meu perfil opens the account page");
+    }
+
+    #[test]
+    fn rustgram_row_opens_box_with_mcp_and_visual_v2() {
+        let mut d = Driver::new();
+        d.click(d.hamburger());
+        let texts = d.settle();
+        d.click(at(&texts, "Rustgram"));
+        assert!(!d.app.drawer_open);
+        assert!(d.app.rustgram_open, "Rustgram row opens its box");
+        let texts = d.settle();
+        at(&texts, "MCP · Telegram");
+        at(&texts, "Visual v2");
+        at(&texts, "Fechar");
+        assert!(!d.app.visual_v2);
+        let close = at(&texts, "Fechar");
+        d.click(close);
+        assert!(!d.app.rustgram_open);
+
+        // Esc also closes the box.
+        d.app.rustgram_open = true;
+        d.settle();
+        d.escape();
+        assert!(!d.app.rustgram_open);
     }
 }
