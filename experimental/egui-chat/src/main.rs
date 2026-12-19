@@ -154,6 +154,7 @@ fn main() -> eframe::Result {
     let pinned_fixture = std::env::args().any(|arg| arg == "--fixture-pinned");
     let settings_fixture = std::env::args().any(|arg| arg == "--fixture-settings");
     let light_theme_fixture = std::env::args().any(|arg| arg == "--fixture-light-theme");
+    let main_menu_fixture = std::env::args().any(|arg| arg == "--fixture-main-menu");
     let visual_v2_flag = packaged || std::env::args().any(|arg| arg == "--visual-v2");
     let visual_v2_fixture = std::env::args().any(|arg| arg == "--fixture-visual-v2");
     let settings_sections_fixture = std::env::args()
@@ -261,6 +262,7 @@ fn main() -> eframe::Result {
         || sticker_picker_fixture
         || send_states_fixture
         || light_theme_fixture
+        || main_menu_fixture
         || visual_v2_flag
         || visual_v2_fixture
         || std::env::args().any(|arg| arg == "--cache");
@@ -271,6 +273,8 @@ fn main() -> eframe::Result {
         "Rustgram · egui · novo canal de demonstração"
     } else if poll_composer_fixture {
         "Rustgram · egui · enquete de demonstração"
+    } else if main_menu_fixture {
+        "Rustgram · egui · menu principal de demonstração"
     } else if light_theme_fixture {
         "Rustgram · egui · tema claro de demonstração"
     } else if visual_v2_fixture {
@@ -400,6 +404,8 @@ fn main() -> eframe::Result {
     };
     let app_id = if poll_composer_fixture {
         "app.rustgram.egui.poll-composer-preview"
+    } else if main_menu_fixture {
+        "app.rustgram.egui.main-menu-preview"
     } else if light_theme_fixture {
         "app.rustgram.egui.light-theme-preview"
     } else if visual_v2_fixture {
@@ -534,7 +540,8 @@ fn main() -> eframe::Result {
                         || discussion_header_fixture
                         || sender_avatars_fixture
                         || message_search_fixture
-                        || light_theme_fixture,
+                        || light_theme_fixture
+                        || main_menu_fixture,
                 )
                 .with_min_inner_size(if responsive_columns_fixture {
                     [360.0, 430.0]
@@ -599,6 +606,15 @@ fn main() -> eframe::Result {
                 } else {
                     preferences
                 };
+                let preferences = if main_menu_fixture {
+                    layout::Preferences {
+                        night_mode: true,
+                        visual_v2: false,
+                        ..preferences
+                    }
+                } else {
+                    preferences
+                };
                 let preferences = if visual_v2_flag || visual_v2_fixture {
                     layout::Preferences {
                         visual_v2: true,
@@ -607,7 +623,7 @@ fn main() -> eframe::Result {
                 } else {
                     preferences
                 };
-                Ok(Box::new(cache_chat::CacheChat::new(
+                let mut app = cache_chat::CacheChat::new(
                     ctx,
                     live,
                     dev,
@@ -692,7 +708,11 @@ fn main() -> eframe::Result {
                     channel_creator_fixture,
                     light_theme_fixture,
                     visual_v2_fixture,
-                )))
+                );
+                if main_menu_fixture {
+                    app.open_main_menu_fixture();
+                }
+                Ok(Box::new(app))
             } else {
                 Ok(Box::new(Chat::new(ctx, auto_bench)))
             }

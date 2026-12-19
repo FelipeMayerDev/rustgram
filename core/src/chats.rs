@@ -513,6 +513,39 @@ fn unsupported_resend() -> UiError {
 }
 
 #[cfg(test)]
+mod member_count_tests {
+    use super::{chat_list_member_count, members_or_listed};
+    use grammers_client::tl;
+
+    #[test]
+    fn full_chat_count_wins_and_listed_count_fills_the_gap() {
+        assert_eq!(members_or_listed(Some(13), Some(12)), Some(13));
+        assert_eq!(members_or_listed(None, Some(13)), Some(13));
+        assert_eq!(members_or_listed(None, None), None);
+        assert_eq!(members_or_listed(None, Some(0)), None);
+
+        let basic_chat = tl::enums::Chat::Chat(tl::types::Chat {
+            creator: false,
+            left: false,
+            deactivated: false,
+            call_active: false,
+            call_not_empty: false,
+            noforwards: false,
+            id: 42,
+            title: "Basic group".into(),
+            photo: tl::enums::ChatPhoto::Empty,
+            participants_count: 13,
+            date: 0,
+            version: 1,
+            migrated_to: None,
+            admin_rights: None,
+            default_banned_rights: None,
+        });
+        assert_eq!(chat_list_member_count(42, &[basic_chat]), Some(13));
+    }
+}
+
+#[cfg(test)]
 mod scheduled_resend_tests {
     use super::scheduled_input_media;
     use grammers_client::tl;
@@ -2324,10 +2357,10 @@ async fn peer_info_impl(
             (user.about.unwrap_or_default(), None)
         }
         PeerKind::Chat => {
-            let request = tl::functions::messages::GetFullChat {
-                chat_id: peer_ref.id.bare_id().unwrap_or_default(),
-            };
+            let chat_id = peer_ref.id.bare_id().unwrap_or_default();
+            let request = tl::functions::messages::GetFullChat { chat_id };
             let tl::enums::messages::ChatFull::Full(full) = handles.client.invoke(&request).await?;
+            let reply_members = chat_list_member_count(chat_id, &full.chats);
             match full.full_chat {
                 ChatFull::Full(chat) => {
                     extra.muted = is_muted(&chat.notify_settings);
@@ -2338,28 +2371,36 @@ async fn peer_info_impl(
                         }
                         _ => None,
                     };
-                    (chat.about, members)
+                    (chat.about, members_or_listed(members, reply_members))
                 }
-                ChatFull::ChannelFull(channel) => (channel.about, channel.participants_count),
-                _ => (String::new(), None),
+                ChatFull::ChannelFull(channel) => {
+                    (channel.about, members_or_listed(channel.participants_count, reply_members))
+                }
+                _ => (String::new(), reply_members),
             }
         }
         PeerKind::Channel => {
+            let bare_id = peer_ref.id.bare_id().unwrap_or_default();
             let request = tl::functions::channels::GetFullChannel {
                 channel: (&peer_ref).into(),
             };
             let tl::enums::messages::ChatFull::Full(full) = handles.client.invoke(&request).await?;
+            let reply_members = chat_list_member_count(bare_id, &full.chats);
             match full.full_chat {
                 ChatFull::ChannelFull(channel) => {
                     extra.muted = is_muted(&channel.notify_settings);
                     extra.invite_link = invite_link(channel.exported_invite);
-                    (channel.about, channel.participants_count)
+                    (channel.about, members_or_listed(channel.participants_count, reply_members))
                 }
-                ChatFull::Full(chat) => (chat.about, None),
-                _ => (String::new(), None),
+                ChatFull::Full(chat) => (chat.about, reply_members),
+                _ => (String::new(), reply_members),
             }
         }
     };
+
+    // The full-chat reply can omit the count (forbidden participant list,
+    // missing participants_count); the dialog's own chat object still has it.
+    let members = members_or_listed(members, listed_member_count(&peer));
 
     if peer_ref.id.kind() != PeerKind::User {
         if !desktop_presence {
@@ -2416,6 +2457,35 @@ async fn peer_info_impl(
         verified: summary.verified,
         media,
     })
+}
+
+/// Member count carried by a `tl::enums::Chat` entry in a full-chat reply.
+fn chat_list_member_count(bare_id: i64, chats: &[tl::enums::Chat]) -> Option<i32> {
+    chats
+        .iter()
+        .find_map(|chat| match chat {
+            tl::enums::Chat::Chat(raw) if raw.id == bare_id => Some(raw.participants_count),
+            tl::enums::Chat::Channel(raw) if raw.id == bare_id => raw.participants_count,
+            _ => None,
+        })
+        .filter(|count| *count > 0)
+}
+
+/// Member count carried by the resolved chat/channel object itself.
+fn listed_member_count(peer: &Peer) -> Option<i32> {
+    match peer {
+        Peer::Group(group) => match &group.raw {
+            tl::enums::Chat::Chat(raw) => Some(raw.participants_count),
+            tl::enums::Chat::Channel(raw) => raw.participants_count,
+            _ => None,
+        },
+        Peer::Channel(channel) => channel.raw.participants_count,
+        _ => None,
+    }
+}
+
+fn members_or_listed(full: Option<i32>, listed: Option<i32>) -> Option<i32> {
+    full.or(listed).filter(|count| *count > 0)
 }
 
 fn peer_pin_messages_permission(peer: &Peer, now: i64) -> Option<bool> {
