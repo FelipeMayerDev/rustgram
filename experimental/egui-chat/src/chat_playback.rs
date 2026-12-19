@@ -598,24 +598,11 @@ impl MusicQueue {
         &mut self,
         ctx: &Context,
         playing: Option<(i64, i32)>,
-        history: &[MessageRow],
-        offsets: &[f32],
-        viewport: Rect,
+        visible_rows: &[MessageRow],
     ) {
         let visible = playing.is_some_and(|key| {
             self.state(key).is_some()
-                && history
-                    .iter()
-                    .enumerate()
-                    .find(|(_, row)| (row.peer_id, row.id) == key)
-                    .is_some_and(|(index, _)| {
-                        offsets
-                            .get(index + 1)
-                            .is_some_and(|&bottom| bottom > viewport.min.y)
-                            && offsets
-                                .get(index)
-                                .is_some_and(|&top| top < viewport.max.y)
-                    })
+                && visible_rows.iter().any(|row| (row.peer_id, row.id) == key)
         });
         if self.playing_visible != visible {
             self.playing_visible = visible;
@@ -2205,29 +2192,20 @@ mod tests {
             sample_row(-82, 2, "audio", "Debussy — Clair de Lune", true),
             sample_row(-82, 3, "text", "", false),
         ];
-        let offsets = vec![0.0, 80.0, 160.0];
         let mut queue = MusicQueue::default();
+        let key = Some((-82, 2));
         queue.start(Track::new(-82, 2), vec![Track::new(-82, 2)]);
+        queue.update_visibility(&ctx, key, &history);
+        assert!(!queue.should_show_mini_player(key));
 
-        // Playing track is inside the viewport -> mini-player hidden.
-        queue.update_visibility(
-            &ctx,
-            Some((-82, 2)),
-            &history,
-            &offsets,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 120.0)),
-        );
-        assert!(!queue.should_show_mini_player(Some((-82, 2))));
+        queue.update_visibility(&ctx, key, &history[1..]);
+        assert!(queue.should_show_mini_player(key));
 
-        // Chat scrolled past the track -> mini-player docks.
-        queue.update_visibility(
-            &ctx,
-            Some((-82, 2)),
-            &history,
-            &offsets,
-            Rect::from_min_max(pos2(0.0, 90.0), pos2(400.0, 220.0)),
-        );
-        assert!(queue.should_show_mini_player(Some((-82, 2))));
+        // Scrolling back hides the dock. A matching id in another chat does not.
+        queue.update_visibility(&ctx, key, &history[..1]);
+        assert!(!queue.should_show_mini_player(key));
+        queue.update_visibility(&ctx, key, &[sample_row(-83, 2, "audio", "", true)]);
+        assert!(queue.should_show_mini_player(key));
 
         // Nothing playing -> mini-player hidden.
         assert!(!queue.should_show_mini_player(None));

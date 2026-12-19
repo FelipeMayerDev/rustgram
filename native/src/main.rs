@@ -1785,6 +1785,7 @@ impl App {
                             dialog.last_id = message.id;
                             dialog.details.last_sender.clone_from(&message.sender_name);
                             dialog.details.last_kind.clone_from(&message.kind);
+                            dialog.details.last_file_name.clone_from(&message.file_name);
                             dialog.details.last_has_image = message.image_w > 0 && message.image_h > 0;
                             dialog.details.unread_mentions += i32::from(message.unread_mention && !message.outgoing);
                             if !message.outgoing && !at_bottom {
@@ -1797,6 +1798,7 @@ impl App {
                                 unread_mentions: i32::from(message.unread_mention && !message.outgoing),
                                 last_sender: message.sender_name.clone(),
                                 last_kind: message.kind.clone(),
+                                last_file_name: message.file_name.clone(),
                                 last_has_image: message.image_w > 0 && message.image_h > 0,
                                 last_sticker_emoji: String::new(),
                                 last_stripped_thumb: Vec::new(),
@@ -1806,6 +1808,7 @@ impl App {
                             can_post: peer.kind != "channel",
                             can_send_text: peer.kind != "channel",
                             can_send_media: peer.kind != "channel",
+                            can_send_polls: peer.kind != "channel",
                             kind: peer.kind,
                             title: peer.title,
                             last_text: format::message_preview(&message),
@@ -2046,6 +2049,7 @@ mod message_render_tests {
             sender_name: String::new(),
             sender_photo: None,
             unread_mention: false,
+            media_unread: false,
             sender_rank: String::new(),
             date: 0,
             text: String::new(),

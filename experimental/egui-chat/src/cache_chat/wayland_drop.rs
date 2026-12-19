@@ -1,5 +1,5 @@
 //! winit 0.30 doesn't forward Wayland file drags. Subscribe on the window's
-//! own display, letting winit read the socket and dispatching our queue on UI ticks.
+//! own display. Winit reads the socket and the guest queue wakes the UI on demand.
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::{
     io::Read,
@@ -60,10 +60,12 @@ pub(super) struct Receiver {
     state: State,
     device: WlDataDevice,
     seat: WlSeat,
+    stop: std::sync::mpsc::Sender<()>,
+    watcher: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Receiver {
-    pub fn new(frame: &eframe::Frame) -> Option<Self> {
+    pub fn new(frame: &eframe::Frame, ctx: &egui::Context) -> Option<Self> {
         let RawDisplayHandle::Wayland(display) = frame.display_handle().ok()?.as_raw() else {
             return None;
         };
@@ -71,7 +73,7 @@ impl Receiver {
             return None;
         };
         // SAFETY: owned by the eframe app, dropped before winit's event loop.
-        // No proxies or connection clones leave the app.
+        // Drop joins the watcher before releasing the display or its proxies.
         let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
         let conn = Connection::from_backend(backend);
         let (globals, queue) = registry_queue_init::<State>(&conn).ok()?;
@@ -83,7 +85,29 @@ impl Receiver {
             surface: window.surface.as_ptr() as usize,
             ..Default::default()
         };
+        // Wayland events for this guest queue do not wake egui themselves.
+        // Dispatch only already-buffered events. Winit owns socket reads.
+        // This avoids submitting a GPU frame for every idle poll.
+        let backend = conn.backend();
+        let wake = ctx.clone();
+        let (stop, shutdown) = std::sync::mpsc::channel();
+        let watcher = std::thread::Builder::new()
+            .name("wayland-file-events".into())
+            .spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    shutdown.recv_timeout(Duration::from_millis(50))
+                {
+                    match backend.dispatch_inner_queue() {
+                        Ok(0) => {}
+                        Ok(_) => wake.request_repaint(),
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok()?;
         Some(Self {
+            stop,
+            watcher: Some(watcher),
             queue,
             state,
             device,
@@ -101,7 +125,9 @@ impl Receiver {
         let _ = self.queue.dispatch_pending(s);
         let _ = self.queue.flush();
         let busy = s.active.is_some() || s.transfer.is_some();
-        ctx.request_repaint_after(Duration::from_millis(if busy { 16 } else { 150 }));
+        if busy {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         let points = |p: egui::Pos2| p / ctx.zoom_factor();
         let hover = s.active.as_ref().map(|_| points(s.position));
         if let Some(mut t) = s.transfer.take() {
@@ -132,6 +158,10 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
         if let Some(o) = self.state.active.take() {
             o.destroy()
         }

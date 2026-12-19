@@ -484,6 +484,7 @@ fn stranger_row(id: i64, kind: &str, title: &str, photo_id: Option<String>) -> D
         can_post: kind != "channel",
         can_send_text: kind != "channel",
         can_send_media: kind != "channel",
+        can_send_polls: kind != "channel",
     }
 }
 

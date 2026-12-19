@@ -945,6 +945,7 @@ mod tests {
             sender_name: String::new(),
             sender_photo: None,
             unread_mention: false,
+            media_unread: false,
             sender_rank: String::new(),
             date: 0,
             text: String::new(),
