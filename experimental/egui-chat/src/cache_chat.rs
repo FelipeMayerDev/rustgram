@@ -13317,6 +13317,9 @@ pub struct CacheChat {
     emoji_skin_tone: u8,
     picker_fixture_popup: bool,
     media_viewer: Option<MediaKey>,
+    /// Shared-media list the viewer pages through when opened from the
+    /// profile gallery (tdesktop's SharedMediaWithLastSlice); else history.
+    viewer_gallery: Option<(i64, SharedMediaTab)>,
     window_focused: bool,
     /// tdesktop's viewer covers the whole monitor: the window goes
     /// fullscreen while it is open; holds the state to restore.
@@ -14423,6 +14426,7 @@ impl CacheChat {
             emoji_skin_tone: preferences.emoji_skin_tone.min(5),
             picker_fixture_popup: false,
             media_viewer: None,
+            viewer_gallery: None,
             viewer_transition_at: None,
             viewer_closing_at: None,
             viewer_full: None,
@@ -26496,6 +26500,7 @@ impl CacheChat {
             .min(VIEWER_TRANSITION_MAX_SECS)
             .max(0.0);
         let Some(key) = self.media_viewer else {
+            self.viewer_gallery = None;
             self.viewer_full = None;
             self.viewer_transition_at = None;
             self.viewer_closing_at = None;
@@ -26532,17 +26537,38 @@ impl CacheChat {
         if self.viewer_closing_at.is_some() || transition_alpha < 1.0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
-        let media: Vec<_> = self
-            .history
+        // Gallery rows come newest first; the viewer walks oldest → newest.
+        let gallery = self
+            .viewer_gallery
+            .and_then(|source| self.shared_media.get(&source).map(|list| (source, list)))
+            .filter(|(_, list)| list.rows.iter().any(|row| (row.peer_id, row.id) == key));
+        let source: Vec<&MessageRow> = match gallery {
+            Some((_, list)) => list.rows.iter().rev().collect(),
+            None => self.history.iter().collect(),
+        };
+        let media: Vec<_> = source
             .iter()
             .filter(|row| viewable_media(row) || v2_video_viewable(ctx, row))
             .map(|row| (row.peer_id, row.id))
             .collect();
+        let row = source.iter().find(|row| (row.peer_id, row.id) == key).map(|row| (*row).clone());
+        // "Foto X de Y" counts the server total, older pages included.
+        let label_offset = gallery
+            .and_then(|(source, _)| self.media_count_for(source.0, source.1))
+            .map_or(0, |total| usize::try_from(total).unwrap_or(0).saturating_sub(media.len()));
+        let gallery_source = gallery.map(|(source, _)| source);
+        drop(source);
         let Some(position) = media.iter().position(|media_key| *media_key == key) else {
             self.close_media_viewer();
             return;
         };
-        let Some(row) = self.history.iter().find(|row| (row.peer_id, row.id) == key).cloned()
+        // Near the oldest loaded item, fetch the gallery's next page.
+        if let Some((peer, tab)) = gallery_source
+            && position < 3
+        {
+            self.load_shared_media(peer, tab, true);
+        }
+        let Some(row) = row
         else {
             self.close_media_viewer();
             return;
@@ -27139,7 +27165,11 @@ impl CacheChat {
                 band.painter().text(
                     pos2(screen.left() + 16.0, screen.bottom() - 45.0),
                     Align2::LEFT_CENTER,
-                    viewer_position_label(&row.kind, position + 1, media.len()),
+                    viewer_position_label(
+                        &row.kind,
+                        position + 1 + label_offset,
+                        media.len() + label_offset,
+                    ),
                     info_font.clone(),
                     viewer_fg,
                 );
@@ -36210,7 +36240,7 @@ impl CacheChat {
                     }
                     if response
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Abrir esta mensagem no histórico")
+                        .on_hover_text("Abrir")
                         .clicked()
                     {
                         opened = Some(row.id);
@@ -36219,6 +36249,15 @@ impl CacheChat {
             }
         }
         if let Some(id) = opened {
+            // tdesktop opens the media viewer over the profile; music, files
+            // and links still jump to their message.
+            if let Some(row) = rows.iter().find(|row| row.id == id)
+                && (viewable_media(row) || v2_video_viewable(ui.ctx(), row))
+            {
+                self.viewer_gallery = Some((peer, tab));
+                self.navigate_media_viewer((row.peer_id, row.id));
+                return;
+            }
             if self.info_modal {
                 self.info_modal = false;
                 self.info_menu_open = false;
@@ -36242,7 +36281,10 @@ impl CacheChat {
                 self.info_panel(ui);
             });
         // The first Escape or outside click dismisses only the nested menu.
-        if self.peer.is_none() || (!menu_was_open && modal.should_close()) {
+        // The media viewer opened from the gallery owns Esc and clicks.
+        if self.peer.is_none()
+            || (!menu_was_open && self.media_viewer.is_none() && modal.should_close())
+        {
             self.info_modal = false;
         }
         if !self.info_modal {
@@ -36305,6 +36347,7 @@ impl CacheChat {
         let ctx = ui.ctx().clone();
         let layer = ui.layer_id();
         let escape = !ctx.text_edit_focused()
+            && self.media_viewer.is_none()
             && !egui::Popup::is_any_open(&ctx)
             && ctx.memory(|memory| memory.top_modal_layer().is_none_or(|top| top == layer))
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -46433,6 +46476,76 @@ mod info_media_page_tests {
         assert_eq!(sections[0].key, first_month);
         assert!(sections.last().unwrap().key.year < first_month.year);
         assert!(pages().is_empty(), "appending must not pull the viewport down");
+    }
+
+    /// tdesktop opens a gallery tile in the media viewer, pages through the
+    /// gallery (not the loaded history) and counts against the server total.
+    #[test]
+    fn gallery_tile_opens_viewer_over_gallery_rows() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let peer = app.peer.unwrap();
+        let tab = SharedMediaTab::Photos;
+        app.info_media_page = Some(tab);
+        app.connected = true;
+        let (tx, requests) = mpsc::channel();
+        app.request = tx;
+        let (updates, rx) = mpsc::channel();
+        app.updates = rx;
+        app.media_counts.insert(peer, vec![("photo".to_owned(), 100)]);
+        let mut time = 0.0;
+        let mut frame = |app: &mut CacheChat, events| {
+            time += 0.05;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 600.0))),
+                events, time: Some(time), ..Default::default()
+            }, |ui| {
+                app.info_media_page_view(ui, peer, tab);
+                app.media_viewer(ui.ctx());
+            });
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        frame(&mut app, vec![]);
+        let sequence = requests.try_iter().find_map(|r| match r {
+            Request::SharedMedia { sequence, .. } => Some(sequence),
+            _ => None,
+        }).unwrap();
+        // One month of photos, newest first, none of them in the history.
+        let rows = (1..=20).rev().map(|id| {
+            let mut row = fixture_message(peer, 5000 + id, "", 1_700_000_000 + i64::from(id) * 60);
+            row.kind = "photo".into();
+            row
+        }).collect();
+        updates.send(Update::SharedMedia { peer, tab, sequence, rows: Ok(rows) }).unwrap();
+        app.receive(&ctx);
+        let texts = frame(&mut app, vec![]);
+        let month = texts.iter().find(|(text, _)| text.starts_with("Novembro")).expect("month header").1;
+        let tile = month + vec2(20.0, 60.0);
+        frame(&mut app, vec![Event::PointerMoved(tile)]);
+        frame(&mut app, vec![
+            Event::PointerButton { pos: tile, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: tile, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]);
+        assert_eq!(app.media_viewer, Some((peer, 5020)), "newest tile opens the viewer");
+        assert_eq!(app.viewer_gallery, Some((peer, tab)));
+        assert_eq!(app.info_media_page, Some(tab), "the gallery stays underneath");
+        let texts = frame(&mut app, vec![]);
+        assert!(texts.iter().any(|(text, _)| text == "Foto 100 de 100"), "{texts:?}");
+        let left = || vec![Event::Key { key: egui::Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        frame(&mut app, left());
+        assert_eq!(app.media_viewer, Some((peer, 5019)), "left steps to the older gallery photo");
+        let texts = frame(&mut app, vec![]);
+        assert!(texts.iter().any(|(text, _)| text == "Foto 99 de 100"), "{texts:?}");
+        let escape = || vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        frame(&mut app, escape());
+        frame(&mut app, vec![]);
+        assert!(app.media_viewer.is_none(), "Esc closes the viewer");
+        assert_eq!(app.info_media_page, Some(tab), "and only the viewer");
     }
 
     /// Both profile styles, narrow and wide modal, with no server counts and a
