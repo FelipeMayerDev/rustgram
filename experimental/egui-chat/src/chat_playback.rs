@@ -1345,6 +1345,21 @@ impl Playback {
         muted: bool,
         looped: bool,
     ) -> Result<Self, String> {
+        Self::open_sized(clip, muted, looped, 2560, 1440)
+    }
+
+    /// Opens a small, silent looping clip for inline GIF autoplay.
+    pub fn open_inline_gif(clip: Clip) -> Result<Self, String> {
+        Self::open_sized(clip, true, true, 640, 640)
+    }
+
+    fn open_sized(
+        clip: Clip,
+        muted: bool,
+        looped: bool,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Self, String> {
         let source = match clip {
             Clip::Gif(frames) => Source::Gif {
                 frames,
@@ -1358,11 +1373,8 @@ impl Playback {
                     autoplay: true,
                     looped,
                     muted,
-                    // Decode near the source resolution: the media viewer
-                    // stretches this texture fullscreen, so a 480px cap made
-                    // every video look soft. Only one clip plays at a time.
-                    max_width: 2560,
-                    max_height: 1440,
+                    max_width,
+                    max_height,
                     audio_only: false,
                 },
             )?),

@@ -51,6 +51,10 @@ const THUMB_IN_FLIGHT: usize = 16;
 /// Background gif/video downloads at once (see `animate`).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 const CLIP_PREFETCH_IN_FLIGHT: usize = 2;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const GIF_PLAYERS_MAX: usize = 6;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const GIF_CLIP_IN_FLIGHT: usize = 2;
 /// Newest thumbnails prefetched when a history page lands, so the first
 /// paint finds them already decoded (issue #174: first-open pop-in).
 const THUMB_PREFETCH: usize = 24;
@@ -3144,6 +3148,9 @@ pub(crate) enum Request {
     /// so it starts from disk when its turn comes. Answers `ClipPrefetched`.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     PrefetchClip(MediaKey),
+    /// Opens a downloaded gif from disk for a silent inline player. Answers GifClip.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    GifClip(MediaKey),
     /// Downloads a voice note or audio file into the cache for playback.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     Audio(MediaKey),
@@ -3881,6 +3888,8 @@ pub(crate) enum Update {
     Clip(MediaKey, Result<crate::chat_playback::Clip, String>),
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     ClipPrefetched(MediaKey),
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    GifClip(MediaKey, Result<crate::chat_playback::Clip, String>),
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     AudioFile(MediaKey, Result<(), String>),
     DownloadProgress(MediaKey, Option<u64>),
@@ -7086,6 +7095,8 @@ fn worker(
                         .and_then(|profile| cached_clip(&profile.media, key)),
                 ),
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
+                Request::GifClip(key) => Update::GifClip(key, profile.as_ref().map_err(Clone::clone).and_then(|profile| cached_clip(&profile.media, key))),
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 Request::Audio(key) => Update::AudioFile(key, Ok(())),
                 Request::Avatar { peer, photo } => Update::Avatar(
                     (peer, photo),
@@ -9230,6 +9241,12 @@ fn online_worker(
                     );
                     sink.publish(Update::Clip(key, result));
                 });
+            }
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Request::GifClip(key) => {
+                let sink = sink.clone();
+                let media = profile.media.clone();
+                runtime.spawn_blocking(move || sink.publish(Update::GifClip(key, cached_clip(&media, key))));
             }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Request::Audio(key) => {
@@ -13425,6 +13442,16 @@ pub struct CacheChat {
     failed_clip: Option<MediaKey>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     playing: Option<(MediaKey, crate::chat_playback::Playback)>,
+    /// Silent looping players for visible gifs (tdesktop plays them all).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    gif_players: HashMap<MediaKey, crate::chat_playback::Playback>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    gif_clip_pending: HashSet<MediaKey>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    gif_clip_failed: HashSet<MediaKey>,
+    /// Clips whose background download finished (on disk).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    clip_ready: HashSet<MediaKey>,
     document_download: HashMap<MediaKey, DocumentCancel>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     audio_speed: f64,
@@ -13550,6 +13577,19 @@ fn viewer_transition_progress(elapsed_secs: f32, duration_secs: f32) -> f32 {
 
 fn should_silence_viewer_clip(viewer: Option<MediaKey>, manual_clip: Option<MediaKey>) -> bool {
     viewer.is_some() && viewer == manual_clip
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn gif_player_keys<'a>(
+    rows: impl IntoIterator<Item = &'a MessageRow>,
+    active: [Option<MediaKey>; 2],
+) -> Vec<MediaKey> {
+    rows.into_iter()
+        .filter(|row| row.kind == "gif" && row.playable && row.file_size <= 20 * 1024 * 1024)
+        .map(|row| (row.peer_id, row.id))
+        .filter(|key| !active.contains(&Some(*key)))
+        .take(GIF_PLAYERS_MAX)
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -14523,6 +14563,14 @@ impl CacheChat {
             failed_clip: None,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             playing: None,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            gif_players: HashMap::new(),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            gif_clip_pending: HashSet::new(),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            gif_clip_failed: HashSet::new(),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            clip_ready: HashSet::new(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             audio_speed: 1.0,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -18336,6 +18384,10 @@ impl CacheChat {
             self.pending_clip = None;
             self.failed_clip = None;
             self.playing = None;
+            self.gif_players.clear();
+            self.gif_clip_pending.clear();
+            self.gif_clip_failed.clear();
+            self.clip_ready.clear();
             self.pending_audio = None;
             self.audio_requests.clear();
             self.audio_playing = None;
@@ -19171,8 +19223,25 @@ impl CacheChat {
                 }
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                Update::ClipPrefetched(_) => {
+                Update::ClipPrefetched(key) => {
                     self.clip_prefetch_inflight = self.clip_prefetch_inflight.saturating_sub(1);
+                    self.clip_ready.insert(key);
+                }
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                Update::GifClip(key, result) => {
+                    self.gif_clip_pending.remove(&key);
+                    let active = self.wanted_clip == Some(key)
+                        || self.playing.as_ref().is_some_and(|(k, _)| *k == key);
+                    if !active && self.gif_players.len() < GIF_PLAYERS_MAX {
+                        match result.and_then(crate::chat_playback::Playback::open_inline_gif) {
+                            Ok(player) => {
+                                self.gif_players.insert(key, player);
+                            }
+                            Err(_) => {
+                                self.gif_clip_failed.insert(key);
+                            }
+                        }
+                    }
                 }
                 Update::Clip(key, result) => {
                     self.pending_clip = None;
@@ -21337,10 +21406,18 @@ impl CacheChat {
             visible_rows()
                 .filter(playable)
                 .find(|row| matches!(row.kind.as_str(), "video" | "round"))
-                .or_else(|| visible_rows().filter(playable).find(|row| row.kind == "gif"))
                 .map(|row| (row.peer_id, row.id))
         })
         .flatten();
+        let wanted = requested.or(automatic);
+        let gif_keys = if self.autoplay {
+            gif_player_keys(
+                visible_rows(),
+                [wanted, self.playing.as_ref().map(|(key, _)| *key)],
+            )
+        } else {
+            Vec::new()
+        };
         // Only one clip plays at a time; download the other visible ones in
         // the background (two at once) so each starts from disk when its
         // turn comes, like tdesktop's autoload of visible media.
@@ -21365,7 +21442,6 @@ impl CacheChat {
                 }
             }
         }
-        let wanted = requested.or(automatic);
         if wanted != self.wanted_clip {
             self.wanted_clip = wanted;
             self.failed_clip = None;
@@ -21386,6 +21462,51 @@ impl CacheChat {
             && self.request.send(Request::Clip(key)).is_ok()
         {
             self.pending_clip = Some(key);
+        }
+
+        // Players that scrolled away (or became the active clip) leave their last frame as poster.
+        let gone: Vec<MediaKey> = self
+            .gif_players
+            .keys()
+            .filter(|key| !gif_keys.contains(key))
+            .copied()
+            .collect();
+        for key in gone {
+            if let Some(mut player) = self.gif_players.remove(&key)
+                && let Some(texture) = player.texture.take()
+            {
+                self.pictures.keep(key, texture);
+            }
+        }
+        for key in &gif_keys {
+            if self.gif_clip_pending.len() >= GIF_CLIP_IN_FLIGHT {
+                break;
+            }
+            if self.gif_players.contains_key(key)
+                || self.gif_clip_pending.contains(key)
+                || self.gif_clip_failed.contains(key)
+                || !self.clip_ready.contains(key)
+            {
+                continue;
+            }
+            if self.request.send(Request::GifClip(*key)).is_ok() {
+                self.gif_clip_pending.insert(*key);
+            }
+        }
+        // tdesktop pauses gifs while the window is inactive or the viewer covers the chat.
+        let run = self.window_focused && self.media_viewer.is_none();
+        let mut failed = Vec::new();
+        for (key, player) in &mut self.gif_players {
+            if player.is_paused() == run {
+                player.toggle();
+            }
+            if run && player.tick(ctx).is_err() {
+                failed.push(*key);
+            }
+        }
+        for key in failed {
+            self.gif_players.remove(&key);
+            self.gif_clip_failed.insert(key);
         }
     }
 
@@ -38194,6 +38315,11 @@ impl CacheChat {
                             .as_ref()
                             .filter(|(key, _)| *key == (row.peer_id, row.id))
                             .and_then(|(_, player)| player.texture.as_ref().cloned())
+                            .or_else(|| {
+                                self.gif_players
+                                    .get(&(row.peer_id, row.id))
+                                    .and_then(|player| player.texture.clone())
+                            })
                             .or_else(|| image.take());
                     }
                 }
@@ -38231,6 +38357,11 @@ impl CacheChat {
                         .as_ref()
                         .filter(|(key, _)| *key == (row.peer_id, row.id))
                         .and_then(|(_, player)| player.texture.as_ref())
+                        .or_else(|| {
+                            self.gif_players
+                                .get(&(row.peer_id, row.id))
+                                .and_then(|player| player.texture.as_ref())
+                        })
                         .or(image);
                     image
                 };
@@ -38305,7 +38436,10 @@ impl CacheChat {
                         && (!self.autoplay
                             || self.playing.as_ref().is_some_and(|(playing, _)| {
                                 *playing == (target_row.peer_id, target_row.id)
-                            }));
+                            })
+                            || self
+                                .gif_players
+                                .contains_key(&(target_row.peer_id, target_row.id)));
                     if (target_row.kind != "video" || !target_row.playable) && !gif {
                         continue;
                     }
@@ -38834,9 +38968,13 @@ impl CacheChat {
                     // tdesktop keeps playing gifs clean: no visible control
                     // while they loop. Only a paused or autoplay-off gif
                     // offers the play button.
-                    let paused = match playing {
-                        Some((_, player)) => player.is_paused(),
-                        None => !self.autoplay,
+                    let paused = if self.gif_players.contains_key(&key) {
+                        false
+                    } else {
+                        match playing {
+                            Some((_, player)) => player.is_paused(),
+                            None => !self.autoplay,
+                        }
                     };
                     if paused
                         && overlay_button(
@@ -38849,7 +38987,11 @@ impl CacheChat {
                             "Reproduzir",
                         )
                     {
-                        if let Some((_, player)) = &mut self.playing {
+                        if let Some((_, player)) = self
+                            .playing
+                            .as_mut()
+                            .filter(|(playing, _)| *playing == key)
+                        {
                             player.toggle();
                         } else {
                             self.manual_clip = Some(key);
@@ -42751,6 +42893,150 @@ mod tests {
         app.clip_prefetch_inflight -= 1;
         app.animate(&ctx, 0..4);
         assert_eq!(prefetched(&requests), vec![3]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn one_frame_gif() -> crate::chat_playback::Clip {
+        crate::chat_playback::Clip::Gif(
+            vec![(
+                std::sync::Arc::new(egui::ColorImage::new(
+                    [2, 2],
+                    vec![egui::Color32::WHITE; 4],
+                )),
+                std::time::Duration::from_millis(40),
+            )]
+            .into(),
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn visible_test_gifs(count: i32) -> Vec<MessageRow> {
+        (1..=count)
+            .map(|id| {
+                let mut row = fixture_message(1, id, "", 1_700_000_000 + i64::from(id));
+                row.kind = "gif".into();
+                row.playable = true;
+                row.file_size = 300_000;
+                row
+            })
+            .collect()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn gif_player_keys_skip_non_gifs_the_active_clip_and_cap_at_six() {
+        let mut rows = visible_test_gifs(9);
+        rows[1].kind = "video".into();
+        rows[4].playable = false;
+        assert_eq!(
+            super::gif_player_keys(rows.iter(), [Some((1, 3)), None]),
+            vec![(1, 1), (1, 4), (1, 6), (1, 7), (1, 8), (1, 9)]
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn visible_gifs_open_from_disk_only_after_prefetch_finished() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (request_tx, requests) = mpsc::channel();
+        let (update_tx, updates) = mpsc::channel();
+        app.request = request_tx;
+        app.updates = updates;
+        app.connected = true;
+        app.autoplay = true;
+        app.history = visible_test_gifs(4);
+
+        app.animate(&ctx, 0..4);
+        assert!(!requests.try_iter().any(|request| matches!(request, Request::GifClip(_))));
+        update_tx.send(Update::ClipPrefetched((1, 1))).unwrap();
+        app.receive(&ctx);
+        app.animate(&ctx, 0..4);
+        let clips = requests
+            .try_iter()
+            .filter_map(|request| match request {
+                Request::GifClip(key) => Some(key),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(clips, vec![(1, 1)]);
+        app.animate(&ctx, 0..4);
+        assert!(!requests.try_iter().any(|request| matches!(request, Request::GifClip(_))));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn gif_clip_result_opens_silent_player_and_failure_is_not_retried() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (request_tx, requests) = mpsc::channel();
+        let (update_tx, updates) = mpsc::channel();
+        app.request = request_tx;
+        app.updates = updates;
+        app.history = visible_test_gifs(2);
+        update_tx.send(Update::GifClip((1, 1), Ok(one_frame_gif()))).unwrap();
+        update_tx.send(Update::GifClip((1, 2), Err("x".into()))).unwrap();
+        app.receive(&ctx);
+        assert!(app.gif_players.contains_key(&(1, 1)));
+        assert!(app.gif_clip_failed.contains(&(1, 2)));
+        assert!(app.gif_clip_pending.is_empty());
+        app.clip_ready.insert((1, 2));
+        app.animate(&ctx, 0..2);
+        assert!(!app.gif_clip_pending.contains(&(1, 2)));
+        assert!(!requests
+            .try_iter()
+            .any(|request| matches!(request, Request::GifClip((1, 2)))));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn gif_players_tick_together_and_pause_when_window_unfocused() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (request_tx, _requests) = mpsc::channel();
+        app.request = request_tx;
+        app.history = visible_test_gifs(2);
+        app.gif_players.insert((1, 1), crate::chat_playback::Playback::open_inline_gif(one_frame_gif()).unwrap());
+        app.gif_players.insert((1, 2), crate::chat_playback::Playback::open_inline_gif(one_frame_gif()).unwrap());
+        app.animate(&ctx, 0..2);
+        assert!(app.gif_players.values().all(|player| player.texture.is_some() && !player.is_paused()));
+        app.window_focused = false;
+        app.animate(&ctx, 0..2);
+        assert!(app.gif_players.values().all(crate::chat_playback::Playback::is_paused));
+        app.window_focused = true;
+        app.animate(&ctx, 0..2);
+        assert!(app.gif_players.values().all(|player| !player.is_paused()));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn manual_gif_leaves_gif_players_and_keeps_its_poster() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (request_tx, _requests) = mpsc::channel();
+        app.request = request_tx;
+        app.history = visible_test_gifs(1);
+        app.gif_players.insert((1, 1), crate::chat_playback::Playback::open_inline_gif(one_frame_gif()).unwrap());
+        app.animate(&ctx, 0..1);
+        app.manual_clip = Some((1, 1));
+        app.animate(&ctx, 0..1);
+        assert!(!app.gif_players.contains_key(&(1, 1)));
+        assert!(app.pictures.cached((1, 1)).is_some());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn scrolled_out_gif_player_is_dropped() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (request_tx, _requests) = mpsc::channel();
+        app.request = request_tx;
+        app.history = visible_test_gifs(4);
+        app.gif_players.insert((1, 1), crate::chat_playback::Playback::open_inline_gif(one_frame_gif()).unwrap());
+        app.gif_players.insert((1, 4), crate::chat_playback::Playback::open_inline_gif(one_frame_gif()).unwrap());
+        app.animate(&ctx, 0..2);
+        assert!(app.gif_players.contains_key(&(1, 1)));
+        assert!(!app.gif_players.contains_key(&(1, 4)));
     }
 
     #[test]
