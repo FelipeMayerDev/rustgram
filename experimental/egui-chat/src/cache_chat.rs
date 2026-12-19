@@ -14853,6 +14853,9 @@ impl CacheChat {
             app.history = history;
             app.history_established = true;
             app.history_latest_id = app.history.last().map(|row| row.id);
+            // `--info-modal` opens the profile box over the chat, like a
+            // click on the chat header.
+            app.info_modal = std::env::args().any(|arg| arg == "--info-modal");
             app.peer_info.insert(
                 peer,
                 online::PeerInfo {
@@ -34359,6 +34362,14 @@ impl CacheChat {
         }
     }
 
+    /// Header title and avatar clicks: tdesktop's profile box at any window
+    /// width. The side column stays on its own button and shortcut.
+    fn show_peer_modal(&mut self, toggle: bool) {
+        self.info_menu_open = false;
+        self.info_open = false;
+        self.info_modal = !toggle || !self.info_modal;
+    }
+
     fn chat_header_menu(&mut self, menu: &egui::Response, dialog: Option<&DialogRow>, can_open_info: bool) {
         let mut open = self.chat_menu_open;
         if menu.clicked() {
@@ -35352,7 +35363,7 @@ impl CacheChat {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if avatar.clicked() {
-                self.show_peer_info(can_open_info, false);
+                self.show_peer_modal(false);
             }
             (avatar_rect.right() - header.left()) + 10.0
         } else if show_back {
@@ -35488,7 +35499,7 @@ impl CacheChat {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if title_resp.clicked() {
-                self.show_peer_info(can_open_info, true);
+                self.show_peer_modal(true);
             }
         }
 
@@ -36433,7 +36444,9 @@ impl CacheChat {
                 let subtitle = if has_members || channel {
                     member_subtitle(
                         if channel { "channel" } else { "group" },
-                        info.as_ref().and_then(|info| info.members),
+                        info.as_ref()
+                            .and_then(|info| info.members)
+                            .or((!members.is_empty()).then_some(members.len() as i32)),
                         has_members.then(|| self.online_count(dialog.id)).flatten(),
                     )
                 } else if let Some(presence) = dialog.presence.as_ref() {
@@ -36853,7 +36866,16 @@ impl CacheChat {
                     .get(&dialog.id)
                     .map(|info| info.about.clone())
                     .unwrap_or_default();
-                let peer_info_members = self.peer_info.get(&dialog.id).and_then(|info| info.members);
+                let peer_info_members = self
+                    .peer_info
+                    .get(&dialog.id)
+                    .and_then(|info| info.members)
+                    .or_else(|| {
+                        self.group_members
+                            .get(&dialog.id)
+                            .filter(|members| !members.is_empty())
+                            .map(|members| members.len() as i32)
+                    });
                 let peer_info_online = dialog_has_group_members(&dialog, self.peer_info.get(&dialog.id))
                     .then(|| self.online_count(dialog.id))
                     .flatten();
@@ -37339,7 +37361,7 @@ impl CacheChat {
                 "Abrir informações",
             );
             if avatar.clicked() {
-                self.show_peer_info(can_open_info, false);
+                self.show_peer_modal(false);
             }
         }
         // tdesktop packs the top-bar buttons: search sits beside info when
@@ -37414,7 +37436,7 @@ impl CacheChat {
                 .interact(title_area, ui.scope_id().with("chat-title-info"), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if title_click.clicked() {
-                self.show_peer_info(can_open_info, true);
+                self.show_peer_modal(true);
             }
         }
         let menu_rect =
@@ -42373,6 +42395,158 @@ mod tests {
     }
 
     #[test]
+    fn header_title_click_opens_modal_in_wide_window() {
+        use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
+        for visual_v2 in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
+            app.dialogs = vec![super::folder_fixture_dialog(
+                7,
+                "group",
+                "Grupo de teste",
+                0,
+                false,
+                false,
+                true,
+                0,
+            )];
+            app.peer = Some(7);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+            let mut time = 0.0;
+            let mut frame = |app: &mut super::CacheChat, events| {
+                time += 1.0 / 60.0;
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+                });
+                output.textures_delta.clear();
+                output
+            };
+            let _ = frame(&mut app, vec![]);
+            let output = frame(&mut app, vec![]);
+            let title_center = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text() == "Grupo de teste" && text.pos.x > 360.0 =>
+                    {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .expect("header title");
+            let click = |pos| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            let _ = frame(&mut app, click(title_center));
+            assert!(
+                app.info_modal && !app.info_open,
+                "v2={visual_v2}: clicking header title in wide window must open modal, not side column"
+            );
+            // The side column keeps its own toggle and is replaced when the header is clicked.
+            app.show_peer_info(true, false);
+            assert!(app.info_open && !app.info_modal);
+            app.show_peer_modal(false);
+            assert!(app.info_modal && !app.info_open);
+        }
+    }
+
+    #[test]
+    fn group_profile_subtitle_renders_member_count() {
+        use egui::{Rect, pos2, vec2};
+        for visual_v2 in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
+            app.dialogs = vec![super::folder_fixture_dialog(
+                7,
+                "group",
+                "Amor e ódio",
+                0,
+                false,
+                false,
+                true,
+                0,
+            )];
+            app.peer = Some(7);
+            app.peer_info.insert(
+                7,
+                online::PeerInfo {
+                    id: 7,
+                    kind: "group".into(),
+                    is_group: true,
+                    title: "Amor e ódio".into(),
+                    photo_id: None,
+                    username: None,
+                    phone: None,
+                    about: String::new(),
+                    members: Some(13),
+                    online: None,
+                    birthday: None,
+                    common_chats: None,
+                    invite_link: None,
+                    muted: false,
+                    can_manage: false,
+                    can_pin_messages: None,
+                    verified: false,
+                    media: Vec::new(),
+                },
+            );
+            app.info_modal = true;
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+            let mut texts = Vec::new();
+            for step in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f64::from(step) / 60.0),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    app.info_modal_layer(ui.ctx());
+                });
+                output.textures_delta.clear();
+                texts = output
+                    .shapes
+                    .into_iter()
+                    .filter_map(|shape| match shape.shape {
+                        egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            assert!(
+                texts.iter().any(|text| text == "13 membros"),
+                "v2={visual_v2}: expected '13 membros' in profile modal, got {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|text| text == "Grupo"),
+                "v2={visual_v2}: unexpected 'Grupo' fallback in {texts:?}"
+            );
+        }
+    }
+
+    #[test]
     fn profile_actions_use_one_surface_and_explicit_open_is_idempotent() {
         let ctx = egui::Context::default();
         let mut app = make_visual_v2_test_app(&ctx, false, true);
@@ -45033,6 +45207,7 @@ mod tests {
         assert_eq!(member_subtitle("group", Some(13), Some(3)), "13 membros, 3 online");
         assert_eq!(member_subtitle("supergroup", Some(1234), Some(5)), "1.234 membros, 5 online");
         assert_eq!(member_subtitle("channel", Some(1234567), Some(9)), "1.234.567 inscritos");
+        assert_eq!(member_subtitle("channel", Some(13), None), "13 inscritos");
         assert_eq!(member_subtitle("group", None, None), "Grupo");
     }
 
