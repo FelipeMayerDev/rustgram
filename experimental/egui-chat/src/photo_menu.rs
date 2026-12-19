@@ -17,6 +17,7 @@ pub enum Action {
     CopyImage,
     CopyLink,
     OpenUrl,
+    CopyUrl,
     Forward,
     Report,
     Select,
@@ -54,6 +55,7 @@ pub struct Options<'a> {
     pub copy_image: bool,
     pub link: bool,
     pub open_url: bool,
+    pub copy_url: bool,
     pub forward: bool,
     pub report: bool,
     pub select: bool,
@@ -265,6 +267,7 @@ pub fn show(response: &Response, options: Options<'_>, force_open: bool) -> Opti
         .show(|ui| {
             ui.set_min_width(style.width - 2.0 * f32::from(style.padding));
             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+            begin_rows(ui);
             let frame_shape = if let (false, Some(clip)) = (v2, reveal_clip) {
                 ui.set_clip_rect(ui.clip_rect().intersect(clip));
                 Some(
@@ -308,6 +311,10 @@ pub fn show(response: &Response, options: Options<'_>, force_open: bool) -> Opti
             if options.open_url && action.is_none() {
                 action = item(ui, "Abrir link", Icon::Link, false, style)
                     .then_some(Action::OpenUrl);
+            }
+            if options.copy_url && action.is_none() {
+                action = item(ui, "Copiar endereço do link", Icon::Copy, false, style)
+                    .then_some(Action::CopyUrl);
             }
             if options.forward && action.is_none() {
                 action = item(ui, "Encaminhar…", Icon::Forward, false, style)
@@ -377,6 +384,7 @@ pub fn show(response: &Response, options: Options<'_>, force_open: bool) -> Opti
                 let content_rect = menu_rect.shrink(f32::from(style.padding) + 1.0);
                 ui.painter().set(frame_shape, frame.paint(content_rect));
             }
+            menu_keys(ui, open_group_id, false);
             action
         });
 
@@ -423,7 +431,7 @@ pub fn show(response: &Response, options: Options<'_>, force_open: bool) -> Opti
 /// Clip a menu from the corner nearest the original context-click point.
 /// The same rectangle is applied to the frame and its contents, so the reveal
 /// does not leave an invisible strip that can receive a click.
-fn directional_reveal_rect(menu: Rect, anchor: egui::Pos2, progress: f32) -> Rect {
+pub(crate) fn directional_reveal_rect(menu: Rect, anchor: egui::Pos2, progress: f32) -> Rect {
     let progress = progress.clamp(0.0, 1.0);
     let from_left = anchor.x <= menu.center().x;
     let from_top = anchor.y <= menu.center().y;
@@ -584,7 +592,7 @@ fn seen_items(ui: &mut Ui, response_id: egui::Id, seen: &Seen<'_>, style: PhotoM
             ui.set_min_width(style.width - 2.0 * f32::from(style.padding));
             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
             if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                ui.data_mut(|data| data.remove::<Group>(state_id));
+                close_submenu(ui, state_id);
                 return None;
             }
             let Some(readers) = seen.readers else {
@@ -709,7 +717,10 @@ fn open_group(
     let set_open = if response.clicked_by(egui::PointerButton::Primary) {
         Some(true)
     } else if response.clicked() {
-        // Keyboard or accessibility click: toggle.
+        // Keyboard or accessibility click: toggle, and move into the submenu.
+        if !open {
+            ui.data_mut(|data| data.insert_temp(state_id.with("focus-first"), true));
+        }
         Some(!open)
     } else if response.hovered()
         && nothing_open
@@ -728,6 +739,9 @@ fn open_group(
             }
         });
         open = set_open;
+    }
+    if open {
+        ui.data_mut(|data| data.insert_temp(state_id.with("row"), response.id));
     }
     open.then_some(rect)
 }
@@ -784,15 +798,19 @@ fn submenu(
         // Escape closes only the secondary menu; consuming the key keeps the
         // parent menu open, like tdesktop.
         if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            ui.data_mut(|data| data.remove::<Group>(state_id));
+            close_submenu(ui, state_id);
             return None;
         }
+        begin_rows(ui);
+        let mut picked = None;
         for (label, icon, danger, target) in targets {
             if item(ui, label, icon, danger, style) {
-                return Some(target);
+                picked = Some(target);
+                break;
             }
         }
-        None
+        menu_keys(ui, state_id, true);
+        picked
     });
     let action = popup.and_then(|popup| popup.inner);
     if action.is_some() {
@@ -1392,6 +1410,7 @@ fn item(
     let (row, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), style.row_height), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    register_row(ui, response.id);
     let active = response.hovered() || response.has_focus();
     let hover = row_hover_progress(&response, active);
     let v2 = theme::is_visual_v2(ui.ctx());
@@ -1452,6 +1471,7 @@ fn group_item(
     let (row, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), style.row_height), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    register_row(ui, response.id);
     let active = open || response.hovered() || response.has_focus();
     let hover = row_hover_progress(&response, active);
     let v2 = theme::is_visual_v2(ui.ctx());
@@ -1523,6 +1543,100 @@ fn row_hover_progress(response: &Response, active: bool) -> f32 {
         active,
         0.11,
     )
+}
+
+/// Focusable rows of the menu being drawn, one list per popup layer, so the
+/// arrow keys stay inside the menu instead of egui's screen-wide search.
+fn rows_id(ui: &Ui) -> egui::Id {
+    ui.layer_id().id.with("photo-menu-rows")
+}
+
+fn begin_rows(ui: &Ui) {
+    ui.data_mut(|data| data.insert_temp(rows_id(ui), Vec::<egui::Id>::new()));
+}
+
+fn register_row(ui: &Ui, id: egui::Id) {
+    let key = rows_id(ui);
+    ui.data_mut(|data| data.get_temp_mut_or_default::<Vec<egui::Id>>(key).push(id));
+}
+
+/// Escape or Left in a secondary menu: close it and give focus back to its
+/// group row, leaving the parent menu open.
+fn close_submenu(ui: &Ui, state_id: egui::Id) {
+    let row = ui.data_mut(|data| {
+        data.remove::<Group>(state_id);
+        data.get_temp::<egui::Id>(state_id.with("row"))
+    });
+    if let Some(row) = row {
+        ui.memory_mut(|memory| memory.request_focus(row));
+    }
+}
+
+/// Keyboard navigation for a menu that is being shown (so nothing is taken
+/// while no menu is open): Up/Down move focus through its rows and wrap,
+/// Enter/Space is the focused row's click (egui's), Right enters an open
+/// secondary menu and Left leaves one. A secondary menu answers only while
+/// it holds focus; its parent handles the keys otherwise. Handled keys are
+/// consumed so widgets behind the menu never see them.
+fn menu_keys(ui: &mut Ui, state_id: egui::Id, submenu: bool) {
+    const NONE: egui::Modifiers = egui::Modifiers::NONE;
+    let rows = ui
+        .data_mut(|data| data.remove_temp::<Vec<egui::Id>>(rows_id(ui)))
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return;
+    }
+    let focus_first = state_id.with("focus-first");
+    if submenu && ui.data_mut(|data| data.remove_temp::<bool>(focus_first)).is_some() {
+        ui.memory_mut(|memory| memory.request_focus(rows[0]));
+        return;
+    }
+    let at = ui
+        .memory(|memory| memory.focused())
+        .and_then(|id| rows.iter().position(|row| *row == id));
+    if submenu && at.is_none() {
+        return;
+    }
+    let open_group = ui.data(|data| data.get_temp::<Group>(state_id));
+    let (down, up, side, stray) = ui.input_mut(|input| {
+        let down = input.consume_key(NONE, egui::Key::ArrowDown);
+        let up = input.consume_key(NONE, egui::Key::ArrowUp);
+        let (mut side, mut stray) = (false, false);
+        if at.is_some() {
+            // Left/Right never fall through to egui's screen-wide search.
+            let left = input.consume_key(NONE, egui::Key::ArrowLeft);
+            let right = input.consume_key(NONE, egui::Key::ArrowRight);
+            side = if submenu { left } else { right && open_group.is_some() };
+            stray = left || right;
+            input.consume_key(NONE, egui::Key::Enter);
+            input.consume_key(NONE, egui::Key::Space);
+        }
+        (down, up, side, stray)
+    });
+    if !(down || up || stray) {
+        return;
+    }
+    // egui read the arrow from the raw input already; drop its spatial move.
+    ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    if side {
+        if submenu {
+            close_submenu(ui, state_id);
+        } else {
+            ui.data_mut(|data| data.insert_temp(focus_first, true));
+        }
+        return;
+    }
+    if !(down || up) {
+        return;
+    }
+    let n = rows.len();
+    let next = match (at, down) {
+        (Some(i), true) => (i + 1) % n,
+        (Some(i), false) => (i + n - 1) % n,
+        (None, true) => 0,
+        (None, false) => n - 1,
+    };
+    ui.memory_mut(|memory| memory.request_focus(rows[next]));
 }
 
 #[cfg(test)]
@@ -1624,6 +1738,7 @@ mod tests {
                             copy_image: false,
                             link: false,
                             open_url: false,
+                            copy_url: false,
                             forward: false,
                             report: false,
                             select: false,
@@ -1700,6 +1815,7 @@ mod tests {
                             copy_image: false,
                             link: false,
                             open_url: false,
+                            copy_url: false,
                             forward: false,
                             report: false,
                             select: false,
@@ -1809,6 +1925,7 @@ mod tests {
                                 copy_image: true,
                                 link: true,
                                 open_url: false,
+                                copy_url: false,
                                 forward: true,
                                 report: false,
                                 select: true,
@@ -1919,6 +2036,7 @@ mod tests {
                             copy_image: false,
                             link: true,
                             open_url: false,
+                            copy_url: false,
                             forward: false,
                             report: false,
                             select: false,
@@ -2004,6 +2122,7 @@ mod tests {
                             copy_image: true,
                             link: true,
                             open_url: false,
+                            copy_url: false,
                             forward: false,
                             report: false,
                             select: false,
@@ -2226,6 +2345,211 @@ mod tests {
         }
         // An archived set offers the restore variant instead.
         // (Covered by the fixture screenshot; the label flips with `archived`.)
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Drives one message menu: `open` right-clicks it, then each step's
+    /// keys are sent in their own frame. Returns the chosen action, whether
+    /// the menu is still open, and the shapes of the last frame.
+    struct KeyMenu {
+        ctx: egui::Context,
+        photo: Rect,
+        time: f64,
+        options: fn() -> Options<'static>,
+        popup_id: Option<egui::Id>,
+        action: Option<Action>,
+        /// An ArrowDown reached the code after the menu this frame.
+        leaked_down: bool,
+    }
+
+    impl KeyMenu {
+        fn new(v2: bool, options: fn() -> Options<'static>) -> Self {
+            let ctx = egui::Context::default();
+            theme::set_visual_v2(&ctx, v2);
+            themed_menu_font(&ctx);
+            Self {
+                ctx,
+                photo: Rect::from_min_size(pos2(80.0, 60.0), vec2(200.0, 120.0)),
+                time: 0.0,
+                options,
+                popup_id: None,
+                action: None,
+                leaked_down: false,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            let (photo, options) = (self.photo, self.options);
+            let (mut popup_id, mut action, mut leaked) = (None, None, false);
+            let mut out = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+                    time: Some(self.time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = ui.allocate_rect(photo, Sense::click());
+                    popup_id = Some(egui::Popup::default_response_id(&response));
+                    action = show(&response, options(), false);
+                    leaked = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+                },
+            );
+            out.textures_delta.clear();
+            self.time += 0.5;
+            self.popup_id = popup_id;
+            self.leaked_down = leaked;
+            if action.is_some() {
+                self.action = action;
+            }
+            out
+        }
+
+        fn open(&mut self) {
+            let pos = self.photo.center();
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![]);
+            self.frame(vec![egui::Event::PointerMoved(pos), click(true)]);
+            self.frame(vec![click(false)]);
+            self.frame(vec![]);
+            assert!(self.is_open(), "right click opened the menu");
+        }
+
+        fn press(&mut self, keys: &[egui::Key]) -> egui::FullOutput {
+            for k in keys {
+                self.frame(vec![key(*k)]);
+            }
+            self.frame(vec![])
+        }
+
+        fn is_open(&self) -> bool {
+            egui::Popup::is_id_open(&self.ctx, self.popup_id.expect("menu drawn"))
+        }
+    }
+
+    fn plain_options() -> Options<'static> {
+        Options {
+            reply: true,
+            edit: true,
+            pin: false,
+            pinned: false,
+            export: false,
+            copy_image: false,
+            link: false,
+            open_url: false,
+            copy_url: false,
+            forward: true,
+            report: false,
+            select: false,
+            copy_text: false,
+            copy_label: "Copiar texto",
+            copy_formatted: false,
+            delete: false,
+            delete_everyone: false,
+            expand_reactions: false,
+            reactions: &[],
+            mine: &[],
+            seen: None,
+        }
+    }
+
+    fn copy_group_options() -> Options<'static> {
+        Options {
+            copy_text: true,
+            copy_formatted: true,
+            copy_image: true,
+            link: true,
+            ..plain_options()
+        }
+    }
+
+    #[test]
+    fn arrow_keys_move_through_the_message_menu_and_enter_runs_one_action() {
+        for v2 in [false, true] {
+            use egui::Key::{ArrowDown, ArrowUp, Enter};
+            // Reply, Edit, Forward: Up from nothing wraps to the last row,
+            // Down from the last row wraps to the first.
+            let mut menu = KeyMenu::new(v2, plain_options);
+            menu.open();
+            menu.press(&[ArrowDown, ArrowDown]);
+            assert!(menu.is_open() && menu.action.is_none(), "arrows only move focus");
+            menu.press(&[Enter]);
+            assert!(matches!(menu.action, Some(Action::Edit)), "v2={v2}: Enter runs the focused row");
+            assert!(!menu.is_open(), "the action closes the menu");
+
+            let mut menu = KeyMenu::new(v2, plain_options);
+            menu.open();
+            menu.press(&[ArrowUp]);
+            assert!(!menu.leaked_down);
+            menu.press(&[ArrowDown, Enter]);
+            assert!(matches!(menu.action, Some(Action::Reply)), "v2={v2}: focus wraps around");
+        }
+    }
+
+    #[test]
+    fn escape_leaves_a_submenu_without_running_an_action() {
+        use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Enter, Escape};
+        // V2: Reply, Edit, Copiar ▸ (four targets), Forward.
+        // V1: Reply, Edit, Copiar texto, Copiar link, Mais opções ▸ (two), Forward.
+        for (v2, to_group, target) in [(true, 3, "Copiar imagem"), (false, 5, "Copiar imagem")] {
+            let mut menu = KeyMenu::new(v2, copy_group_options);
+            menu.open();
+            menu.press(&vec![ArrowDown; to_group]);
+            let shapes = menu.press(&[Enter]);
+            let visible = |out: &egui::FullOutput, label: &str| {
+                out.shapes.iter().any(|shape| find_label(&shape.shape, label).is_some())
+            };
+            assert!(visible(&shapes, target), "v2={v2}: Enter opens the group");
+            assert!(menu.action.is_none(), "opening a group runs nothing");
+
+            let shapes = menu.press(&[Escape]);
+            assert!(!visible(&shapes, target), "v2={v2}: Escape closes the submenu");
+            assert!(menu.is_open(), "the message menu stays open");
+            assert!(menu.action.is_none(), "Escape runs nothing");
+
+            // Focus went back to the group row: Right re-enters its submenu
+            // once open, Left leaves it, Enter on the row reopens it, and
+            // Down then Enter picks the second submenu row.
+            menu.press(&[Enter, ArrowLeft]);
+            assert!(menu.is_open() && menu.action.is_none());
+            menu.press(&[Enter]);
+            menu.press(&[ArrowDown, ArrowUp, ArrowRight, ArrowDown]);
+            assert!(menu.action.is_none(), "v2={v2}: moving runs nothing");
+            menu.press(&[Enter]);
+            assert!(
+                matches!(menu.action, Some(Action::CopyFormatted | Action::CopyImage)),
+                "v2={v2}: Enter picks the focused submenu row",
+            );
+            // The second submenu row: V2 lists text first, V1 formatted.
+            let second = if v2 { Action::CopyFormatted } else { Action::CopyImage };
+            assert_eq!(
+                std::mem::discriminant(menu.action.as_ref().unwrap()),
+                std::mem::discriminant(&second),
+            );
+        }
+    }
+
+    #[test]
+    fn arrow_keys_pass_through_while_no_menu_is_open() {
+        let mut menu = KeyMenu::new(false, plain_options);
+        menu.frame(vec![]);
+        menu.frame(vec![key(egui::Key::ArrowDown)]);
+        assert!(menu.leaked_down, "a closed menu leaves the arrows alone");
+        assert!(menu.action.is_none());
     }
 
     #[test]

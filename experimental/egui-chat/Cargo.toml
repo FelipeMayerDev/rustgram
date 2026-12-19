@@ -89,3 +89,7 @@ features = ["system"]
 
 [target.'cfg(target_os = "linux")'.dependencies.url]
 version = "2"
+
+# See the root Cargo.toml: grammers-mtsender with non-blocking DC connects.
+[patch.crates-io]
+grammers-mtsender = { path = "../../core/vendor/grammers-mtsender-0.12.0" }

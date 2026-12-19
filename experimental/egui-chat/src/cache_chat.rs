@@ -33,18 +33,24 @@ use crate::color_image;
 use crate::composer_format::{Draft as ComposerDraft, Format as ComposerFormat};
 use crate::photo_menu;
 
+mod media_grid;
 mod proxy_settings_ui;
 
 const PAGE_SIZE: usize = 80;
 /// Byte budget for decoded picture textures (RGBA pixels), following
 /// zapfast's `image_cache.rs`: big photos cost their real decoded size
 /// instead of counting like a tiny thumbnail, so memory stays bounded
-/// no matter the entry mix.
-const PICTURE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+/// no matter the entry mix. 48 MB held ~37 thumbnails (640x500 RGBA) and was
+/// full after seven media chats, so going back re-decoded what had just
+/// been on screen; 128 MB keeps ~100.
+const PICTURE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 /// Scales the retry-backoff map cap in [`Pictures`]; texture eviction
 /// itself is byte-budgeted by [`PICTURE_BUDGET_BYTES`], not counted.
 const THUMB_LIMIT: usize = 512;
 const THUMB_IN_FLIGHT: usize = 16;
+/// Background gif/video downloads at once (see `animate`).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const CLIP_PREFETCH_IN_FLIGHT: usize = 2;
 /// Newest thumbnails prefetched when a history page lands, so the first
 /// paint finds them already decoded (issue #174: first-open pop-in).
 const THUMB_PREFETCH: usize = 24;
@@ -1774,6 +1780,50 @@ fn take_composer_focus_pending(focus_pending: &mut bool) -> bool {
     std::mem::take(focus_pending)
 }
 
+/// True while a popup other than the composer's own emoji picker is open.
+fn composer_menu_owns_keys(ctx: &egui::Context, picker_id: egui::Id) -> bool {
+    egui::Popup::is_any_open(ctx) && !egui::Popup::is_id_open(ctx, picker_id)
+}
+
+/// Keep the editor focused without consuming navigation intended for the
+/// popup, which can be drawn later in this frame.
+fn with_composer_input<R>(ui: &mut Ui, menu_open: bool, draw: impl FnOnce(&mut Ui) -> R) -> R {
+    if !menu_open {
+        return draw(ui);
+    }
+    let mut held = Vec::new();
+    ui.input_mut(|input| {
+        let mut index = 0;
+        while index < input.events.len() {
+            if matches!(input.events[index], egui::Event::Key {
+                key: egui::Key::Enter | egui::Key::ArrowUp | egui::Key::ArrowDown
+                    | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::Space, ..
+            }) {
+                held.push((index, input.events.remove(index)));
+            } else {
+                index += 1;
+            }
+        }
+    });
+    let result = draw(ui);
+    ui.input_mut(|input| {
+        for (index, event) in held.into_iter().rev() {
+            input.events.insert(index.min(input.events.len()), event);
+        }
+    });
+    result
+}
+
+/// A one-shot composer focus request must not steal the keyboard from the
+/// search field, another text field or an open modal: it is simply dropped.
+fn composer_focus_allowed(
+    focused: Option<egui::Id>,
+    editor_id: egui::Id,
+    modal_open: bool,
+) -> bool {
+    !modal_open && focused.is_none_or(|focused| focused == editor_id)
+}
+
 fn switch_reply_peer(
     active_peer: Option<i64>,
     next_peer: i64,
@@ -2015,6 +2065,11 @@ fn can_reply_in_dialog(dialog: Option<&DialogRow>) -> bool {
     dialog.is_some_and(|dialog| dialog.can_send_text)
 }
 
+fn preview_url(row: &MessageRow) -> Option<&str> {
+    row.web.as_ref().map(|web| web.url.as_str())
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+}
+
 fn image_message(row: &MessageRow) -> bool {
     row.kind == "photo"
         || (row.kind == "document"
@@ -2039,7 +2094,7 @@ fn shared_media_thumbnail(
     request: &mpsc::Sender<Request>,
     row: &MessageRow,
 ) -> Option<TextureHandle> {
-    if ui.is_rect_visible(rect) && (image_message(row) || row.kind == "gif") {
+    if ui.is_rect_visible(rect) && (image_message(row) || matches!(row.kind.as_str(), "gif" | "video")) {
         pictures.get(request, row).cloned()
     } else {
         None
@@ -2165,6 +2220,237 @@ enum ChatListFilter {
     Channels,
 }
 
+/// Month shortcuts only refer to rows already fetched from Telegram.
+fn gallery_month_menu(ui: &mut Ui, layout: &media_grid::GridLayout) -> Option<usize> {
+    let mut jump = None;
+    ui.menu_button("Ir para mês…", |ui| {
+        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+            for (index, section) in layout.sections.iter().enumerate() {
+                if ui.button(media_grid::month_title(section.key)).clicked() {
+                    jump = Some(index);
+                    ui.close();
+                }
+            }
+        });
+    });
+    jump
+}
+
+/// Paging footer under a loaded, unfinished gallery. The next page is asked
+/// for while the footer is within a screen of the visible clip, with a button
+/// as fallback; new rows land below the footer's old place, so the scroll
+/// position stays put.
+fn shared_media_footer(
+    ui: &mut Ui,
+    colors: crate::theme::Palette,
+    pending: bool,
+    error: Option<String>,
+) -> Option<PageAction> {
+    if let Some(error) = error {
+        ui.colored_label(colors.dialogs_text_fg, format!("Não foi possível carregar mais: {error}"));
+        return ui.button("Tentar novamente").clicked().then_some(PageAction::Retry);
+    }
+    let footer = ui.horizontal(|ui| {
+        if pending {
+            ui.spinner();
+            ui.label("Carregando mais…");
+            false
+        } else {
+            ui.button("Carregar mais").clicked()
+        }
+    });
+    let clip = ui.clip_rect();
+    let near = footer.response.rect.min.y <= clip.max.y + clip.height().max(200.0);
+    (footer.inner || (!pending && near && ui.is_visible())).then_some(PageAction::More)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageAction {
+    More,
+    Retry,
+}
+
+/// Galleries kept across chats; the least recently opened go first.
+const SHARED_MEDIA_KEEP: usize = 8;
+
+/// One remote shared-media gallery, newest first, grown a page at a time via
+/// `before_id` until Telegram has nothing older. No date limit.
+#[derive(Default)]
+struct SharedMediaList {
+    grid: Option<media_grid::GridLayout>,
+    rows: Vec<MessageRow>,
+    ids: HashSet<i32>,
+    /// At least one page arrived, so `rows` is authoritative over the cache.
+    loaded: bool,
+    /// A page brought nothing new: the start of the chat was reached.
+    done: bool,
+    /// Last page failed; rows stay, paging waits for a manual retry.
+    error: Option<String>,
+    /// Sequence of the last open or request, for eviction.
+    touched: u64,
+}
+
+impl SharedMediaList {
+    fn next_before(&self) -> Option<i32> {
+        self.rows.last().map(|row| row.id)
+    }
+
+    fn wants_page(&self, more: bool) -> bool {
+        !self.done && self.error.is_none() && (!self.loaded || more)
+    }
+
+    /// Merges a page: drops ids already held, keeps newest first, and ends
+    /// paging when a page adds nothing (empty, or all duplicates), so a
+    /// server repeating itself cannot loop.
+    fn apply(&mut self, page: Result<Vec<MessageRow>, String>) {
+        let page = match page {
+            Ok(page) => page,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        self.error = None;
+        self.loaded = true;
+        let before = self.rows.len();
+        self.rows
+            .extend(page.into_iter().filter(|row| self.ids.insert(row.id)));
+        if self.rows.len() == before {
+            self.done = true;
+        }
+        if self.rows.len() != before {
+            self.grid = None;
+            self.rows.sort_by(|a, b| b.id.cmp(&a.id));
+        }
+    }
+}
+
+/// Drops the least recently used idle galleries until at most `keep` remain.
+fn evict_shared_media(
+    lists: &mut HashMap<(i64, SharedMediaTab), SharedMediaList>,
+    pending: &HashMap<(i64, SharedMediaTab), u64>,
+    keep: usize,
+) {
+    while lists.len() > keep {
+        let Some(oldest) = lists
+            .iter()
+            .filter(|(key, _)| !pending.contains_key(key))
+            .min_by_key(|(_, list)| list.touched)
+            .map(|(key, _)| *key)
+        else {
+            return;
+        };
+        lists.remove(&oldest);
+    }
+}
+
+#[cfg(test)]
+mod shared_media_paging_tests {
+    use super::*;
+
+    /// A fake `messages.search`: `PAGE_SIZE` rows older than `before`, newest first.
+    fn server(all: &[MessageRow], before: Option<i32>) -> Vec<MessageRow> {
+        all.iter()
+            .filter(|row| before.is_none_or(|id| row.id < id))
+            .take(PAGE_SIZE)
+            .cloned()
+            .collect()
+    }
+
+    /// 1000 photos, one every ~4 days back to ~2015.
+    fn history() -> Vec<MessageRow> {
+        let now = 1_766_000_000;
+        (1..=1000)
+            .rev()
+            .map(|id| fixture_message(7, id, "", now - i64::from(1000 - id) * 350_000))
+            .collect()
+    }
+
+    fn page_until_done(list: &mut SharedMediaList, all: &[MessageRow]) -> usize {
+        let mut requests = 0;
+        while list.wants_page(true) {
+            requests += 1;
+            assert!(requests < 100, "paging must end");
+            list.apply(Ok(server(all, list.next_before())));
+        }
+        requests
+    }
+
+    #[test]
+    fn pages_past_eighty_back_to_old_years_in_order() {
+        let all = history();
+        let mut list = SharedMediaList::default();
+        assert!(list.wants_page(false));
+        list.apply(Ok(server(&all, None)));
+        assert_eq!(list.rows.len(), PAGE_SIZE);
+        assert!(!list.wants_page(false), "first page only without `more`");
+        let requests = page_until_done(&mut list, &all);
+        // 12 more pages of rows, then the empty one that ends paging.
+        assert_eq!(requests, 1000usize.div_ceil(PAGE_SIZE));
+        assert_eq!(list.rows.len(), 1000);
+        assert!(list.rows.windows(2).all(|pair| pair[0].id > pair[1].id));
+        assert!(list.rows.last().unwrap().date < 1_766_000_000 - 9 * 365 * 86_400);
+        assert!(list.done && !list.wants_page(true));
+    }
+
+    #[test]
+    fn duplicates_are_dropped_and_a_repeated_page_ends_paging() {
+        let all = history();
+        let mut list = SharedMediaList::default();
+        let first = server(&all, None);
+        list.apply(Ok(first.clone()));
+        // Overlapping page: half old, half new.
+        let mut overlap = first[40..].to_vec();
+        overlap.extend(server(&all, list.next_before()).into_iter().take(40));
+        list.apply(Ok(overlap));
+        assert_eq!(list.rows.len(), 120);
+        assert_eq!(list.ids.len(), 120);
+        assert!(!list.done);
+        // A server that keeps answering the same page cannot loop.
+        list.apply(Ok(first));
+        assert!(list.done);
+        assert_eq!(list.rows.len(), 120);
+    }
+
+    #[test]
+    fn error_keeps_rows_and_retry_resumes_from_the_same_cursor() {
+        let all = history();
+        let mut list = SharedMediaList::default();
+        list.apply(Ok(server(&all, None)));
+        let cursor = list.next_before();
+        list.apply(Err("FLOOD_WAIT".into()));
+        assert_eq!(list.rows.len(), PAGE_SIZE);
+        assert!(!list.wants_page(true), "no automatic retry loop");
+        list.error = None;
+        assert_eq!(list.next_before(), cursor);
+        assert_eq!(page_until_done(&mut list, &all), 1000usize.div_ceil(PAGE_SIZE));
+        assert_eq!(list.rows.len(), 1000);
+    }
+
+    #[test]
+    fn empty_chat_ends_on_first_page() {
+        let mut list = SharedMediaList::default();
+        list.apply(Ok(Vec::new()));
+        assert!(list.loaded && list.done && list.rows.is_empty());
+    }
+
+    #[test]
+    fn eviction_keeps_recent_and_pending_galleries() {
+        let mut lists = HashMap::new();
+        let mut pending = HashMap::new();
+        for peer in 0..20 {
+            let list = SharedMediaList { touched: peer as u64, ..Default::default() };
+            lists.insert((peer, SharedMediaTab::Photos), list);
+        }
+        pending.insert((0, SharedMediaTab::Photos), 1);
+        evict_shared_media(&mut lists, &pending, SHARED_MEDIA_KEEP);
+        assert_eq!(lists.len(), SHARED_MEDIA_KEEP);
+        assert!(lists.contains_key(&(0, SharedMediaTab::Photos)));
+        assert!(lists.contains_key(&(19, SharedMediaTab::Photos)));
+        assert!(!lists.contains_key(&(1, SharedMediaTab::Photos)));
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum SharedMediaTab {
     #[default]
@@ -2243,6 +2529,7 @@ impl SharedMediaTab {
                 Self::Files => kind == "document",
                 Self::Music => kind == "audio",
                 Self::Voice => kind == "voice",
+                Self::Links => kind == "link",
                 _ => false,
             })
             .map(|(_, count)| count)
@@ -2291,6 +2578,68 @@ impl ChatListFilter {
             Self::Channels => row.kind == "channel",
         }
     }
+}
+
+/// Collect badges across the whole archive while keeping only the visible names.
+fn archive_preview(dialogs: &[DialogRow]) -> Option<(Vec<&DialogRow>, usize, bool)> {
+    const LIMIT: usize = 12;
+    let mut recent: Vec<&DialogRow> = Vec::new();
+    let mut unread = 0;
+    let mut heart = false;
+    for row in dialogs.iter().filter(|row| row.archived) {
+        unread += usize::from(row.unread > 0);
+        heart |= row.unread_reactions > 0;
+        if recent.len() == LIMIT && recent[LIMIT - 1].last_date >= row.last_date {
+            continue;
+        }
+        // Insert after ties to preserve the dialog order of the stable sort.
+        let index = recent.partition_point(|other| other.last_date >= row.last_date);
+        if recent.len() == LIMIT {
+            recent.pop();
+        }
+        recent.insert(index, row);
+    }
+    (!recent.is_empty()).then_some((recent, unread, heart))
+}
+
+/// The chat-list filter: title, or the contact's username or phone for the
+/// chat, all case-insensitive. Runs on every keystroke and every incoming
+/// message, so the query is lowercased once and contacts are looked up by id
+/// instead of scanning the whole contact list for each dialog.
+fn filter_dialog_indices(
+    dialogs: &[DialogRow],
+    contacts: &[actions::Contact],
+    query: &str,
+    archived: bool,
+    folder: Option<&Folder>,
+    chat_filter: ChatListFilter,
+) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    let mut by_id = HashMap::new();
+    if !query.is_empty() {
+        for contact in contacts {
+            by_id.entry(contact.id).or_insert(contact);
+        }
+    }
+    let phone_query = query.trim_start_matches('+');
+    dialogs
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            chat_list_includes(row, archived, folder, chat_filter)
+                && (query.is_empty()
+                    || dialog_title(row).to_lowercase().contains(&query)
+                    || by_id.get(&row.id).is_some_and(|contact| {
+                        contact.username.as_deref().is_some_and(|name| {
+                            name.trim_start_matches('@').to_lowercase().contains(&query)
+                        }) || contact
+                            .phone
+                            .as_deref()
+                            .is_some_and(|phone| phone.contains(phone_query))
+                    }))
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 fn chat_list_includes(
@@ -2691,6 +3040,9 @@ pub(crate) enum Request {
     SharedMedia {
         peer: i64,
         tab: SharedMediaTab,
+        /// Telegram `offset_id`: the oldest id already shown, None for the
+        /// newest page.
+        before_id: Option<i32>,
         sequence: u64,
     },
     MediaCounts {
@@ -2785,6 +3137,10 @@ pub(crate) enum Request {
     },
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     Clip(MediaKey),
+    /// Downloads a visible gif or video into the cache ahead of playback,
+    /// so it starts from disk when its turn comes. Answers `ClipPrefetched`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    PrefetchClip(MediaKey),
     /// Downloads a voice note or audio file into the cache for playback.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     Audio(MediaKey),
@@ -2883,6 +3239,16 @@ pub(crate) enum Request {
         first_name: String,
         last_name: String,
     },
+}
+
+/// tdesktop's `PeerData::canCreatePolls`: among private chats only Saved
+/// Messages and bots take polls; groups and channels need the send-polls right.
+fn can_create_poll(dialog: &DialogRow) -> bool {
+    match dialog.kind.as_str() {
+        "saved" => true,
+        "user" => dialog.bot,
+        _ => dialog.can_send_polls,
+    }
 }
 
 struct PollComposer {
@@ -3510,6 +3876,8 @@ pub(crate) enum Update {
     Report(u64, Result<actions::ReportStep, String>),
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     Clip(MediaKey, Result<crate::chat_playback::Clip, String>),
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    ClipPrefetched(MediaKey),
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     AudioFile(MediaKey, Result<(), String>),
     DownloadProgress(MediaKey, Option<u64>),
@@ -4579,6 +4947,7 @@ fn pinned_fixture_data() -> (DialogRow, Vec<MessageRow>, Pinned) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, messages, pinned)
 }
@@ -4642,6 +5011,7 @@ fn send_as_fixture_data() -> (DialogRow, Vec<MessageRow>, Vec<online::SendAsIden
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     let identities = vec![
         online::SendAsIdentity {
@@ -4815,6 +5185,7 @@ fn reply_preview_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, vec![reply_target, edit_target, last])
 }
@@ -4900,6 +5271,7 @@ fn link_preview_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, vec![intro, large_out, compact, large_in, last])
 }
@@ -4989,6 +5361,7 @@ fn send_states_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, vec![incoming, sent, read, pending, failed])
 }
@@ -5067,6 +5440,7 @@ fn poll_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, vec![context, poll])
 }
@@ -5166,6 +5540,7 @@ fn folder_fixture_dialog(
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     }
 }
 
@@ -5265,6 +5640,7 @@ fn document_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, vec![message])
 }
@@ -5340,6 +5716,7 @@ fn new_messages_fixture_data() -> (DialogRow, Vec<MessageRow>, VecDeque<(Duratio
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, history, arrivals)
 }
@@ -5398,6 +5775,7 @@ fn history_date_pill_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, history)
 }
@@ -5469,6 +5847,7 @@ fn locale_formatting_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, history)
 }
@@ -5573,6 +5952,7 @@ fn sender_avatars_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, history)
 }
@@ -5610,6 +5990,7 @@ fn sender_avatars_list_fixture_data(now: i64) -> Vec<DialogRow> {
             can_post: true,
             can_send_text: true,
             can_send_media: true,
+            can_send_polls: true,
         },
         DialogRow {
             id: -93,
@@ -5634,6 +6015,7 @@ fn sender_avatars_list_fixture_data(now: i64) -> Vec<DialogRow> {
             can_post: true,
             can_send_text: true,
             can_send_media: true,
+            can_send_polls: true,
         },
         DialogRow {
             id: -94,
@@ -5658,6 +6040,7 @@ fn sender_avatars_list_fixture_data(now: i64) -> Vec<DialogRow> {
             can_post: true,
             can_send_text: true,
             can_send_media: true,
+            can_send_polls: true,
         },
     ]
 }
@@ -5718,6 +6101,7 @@ fn unread_divider_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, messages)
 }
@@ -5791,6 +6175,7 @@ fn contact_dialog(contact: &actions::Contact) -> DialogRow {
         can_post: false,
         can_send_text: false,
         can_send_media: false,
+        can_send_polls: false,
     }
 }
 
@@ -5876,6 +6261,7 @@ fn viewer_filmstrip_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: false,
         can_send_text: false,
         can_send_media: false,
+        can_send_polls: false,
     };
     (dialog, history)
 }
@@ -5957,6 +6343,7 @@ fn special_media_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, history)
 }
@@ -6003,6 +6390,7 @@ fn download_progress_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, vec![video])
 }
@@ -6258,6 +6646,7 @@ fn discussion_header_fixture_data() -> (DialogRow, DialogRow, Vec<MessageRow>, M
         can_post: false,
         can_send_text: false,
         can_send_media: false,
+        can_send_polls: false,
     };
     let mut discussion = channel.clone();
     discussion.id = GROUP;
@@ -6325,6 +6714,7 @@ fn sticker_history_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, vec![text, sticker, reply])
 }
@@ -6448,6 +6838,7 @@ fn shared_media_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     (dialog, rows)
 }
@@ -6508,6 +6899,7 @@ fn audio_playback_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: false,
         can_send_text: false,
         can_send_media: false,
+        can_send_polls: false,
     };
     let mut rows = vec![voice, audio];
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -6615,6 +7007,7 @@ fn album_voice_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         can_post: true,
         can_send_text: true,
         can_send_media: true,
+        can_send_polls: true,
     };
     let mut history = vec![
         two_a, two_b, three_a, three_b, three_c, four_a, four_b, four_c, four_d,
@@ -6679,6 +7072,8 @@ fn worker(
                 Request::MyAccount => continue,
                 // Prefetch only runs on the live worker.
                 Request::PrefetchPage { .. } => continue,
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                Request::PrefetchClip(key) => Update::ClipPrefetched(key),
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 Request::Clip(key) => Update::Clip(
                     key,
@@ -8584,6 +8979,7 @@ fn online_worker(
             Request::SharedMedia {
                 peer,
                 tab,
+                before_id,
                 sequence,
             } => {
                 let sink = sink.clone();
@@ -8593,7 +8989,7 @@ fn online_worker(
                         &telegram,
                         peer,
                         tab.api_kind(),
-                        None,
+                        before_id,
                         PAGE_SIZE,
                     )
                     .await
@@ -8707,7 +9103,9 @@ fn online_worker(
                     let decode = |root: PathBuf| {
                         tokio::task::spawn_blocking(move || thumbnail(&root, key, original))
                     };
+                    let started = Instant::now();
                     let mut image = decode(root.clone()).await.ok().flatten();
+                    let from_disk = image.is_some();
                     let fetched = image.is_none()
                         && tokio::time::timeout(
                             Duration::from_secs(30),
@@ -8718,6 +9116,14 @@ fn online_worker(
                     if fetched {
                         image = decode(root).await.ok().flatten();
                     }
+                    rustgram_core::timing::mark(
+                        &format!(
+                            "image {}: {}",
+                            key.1,
+                            if from_disk { "disk" } else if image.is_some() { "network" } else { "missing" }
+                        ),
+                        started,
+                    );
                     sink.publish(Update::Image(key, image));
                 });
             }
@@ -8749,11 +9155,27 @@ fn online_worker(
                 });
             }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Request::PrefetchClip(key) => {
+                let sink = sink.clone();
+                let telegram = telegram.clone();
+                runtime.spawn(async move {
+                    let started = Instant::now();
+                    let result = online::message_file(&telegram, key.0, key.1, |_| {}).await;
+                    rustgram_core::timing::mark(
+                        &format!("clip {}: prefetch ({})", key.1, if result.is_ok() { "ok" } else { "failed" }),
+                        started,
+                    );
+                    sink.publish(Update::ClipPrefetched(key));
+                });
+            }
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Request::Clip(key) => {
                 let sink = sink.clone();
                 let telegram = telegram.clone();
                 let media = profile.media.clone();
                 runtime.spawn(async move {
+                    let started = Instant::now();
+                    let cached = rustgram_core::chats::cached_message_file(&media, key.0, key.1).is_some();
                     let progress_sink = sink.clone();
                     let partial = media
                         .join("files")
@@ -8794,6 +9216,15 @@ fn online_worker(
                         }
                         Err(error) => Err(live_error(error)),
                     };
+                    rustgram_core::timing::mark(
+                        &format!(
+                            "clip {}: {} ({})",
+                            key.1,
+                            if cached { "disk" } else { "network" },
+                            if result.is_ok() { "ready" } else { "failed" }
+                        ),
+                        started,
+                    );
                     sink.publish(Update::Clip(key, result));
                 });
             }
@@ -10010,6 +10441,10 @@ struct Pictures {
     order: VecDeque<MediaKey>,
     pending: Vec<MediaKey>,
     failed_until: HashMap<MediaKey, Instant>,
+    /// Keys dropped by the texture budget; asking for one again is a
+    /// re-decode (reported with RUSTGRAM_TIMING).
+    evicted: HashSet<MediaKey>,
+    redecodes: usize,
     /// Chat-list previews decoded from inline stripped thumbnails.
     stripped: HashMap<MediaKey, Option<TextureHandle>>,
 }
@@ -10022,6 +10457,8 @@ impl Pictures {
             order: VecDeque::new(),
             pending: Vec::new(),
             failed_until: HashMap::new(),
+            evicted: HashSet::new(),
+            redecodes: 0,
         }
     }
 
@@ -10045,6 +10482,9 @@ impl Pictures {
             && request.send(Request::Image { key, original }).is_ok()
         {
             self.pending.push(key);
+            if self.evicted.remove(&key) {
+                self.redecodes += 1;
+            }
         }
     }
 
@@ -10110,6 +10550,9 @@ impl Pictures {
         while self.bytes_used() > PICTURE_BUDGET_BYTES {
             if let Some(old) = self.order.pop_front() {
                 self.entries.remove(&old);
+                if self.evicted.len() < 4096 {
+                    self.evicted.insert(old);
+                }
             } else {
                 break;
             }
@@ -10779,6 +11222,55 @@ fn dialog_date(unix: i64) -> String {
     crate::rich_text::format_dialog_date(unix)
 }
 
+const OFFLINE_NOTIFICATIONS_HINT: &str = "Conecte-se para alterar notificações";
+const OFFLINE_CHAT_ACTIONS_HINT: &str = "Conecte-se para alterar esta conversa";
+
+/// Notification rows of a chat list context menu, shared by the classic and
+/// V2 sidebars. Offline they stay visible but inert, saying why.
+fn dialog_notification_menu(
+    items: &mut crate::widgets::Menu,
+    row: &DialogRow,
+    connected: bool,
+    request: &mpsc::Sender<Request>,
+) {
+    // Like tdesktop, Saved Messages have no notifications to silence.
+    if row.kind == "saved" {
+        return;
+    }
+    if row.muted {
+        if items.item_enabled(Icon::Unmute, "Ativar som", connected, OFFLINE_NOTIFICATIONS_HINT) {
+            let _ = request.send(Request::Mute {
+                peer: row.id,
+                mute_until: 0,
+            });
+        }
+        return;
+    }
+    let mut mute_until = None;
+    items.submenu(Icon::Mute, "Silenciar por", |choices| {
+        for (label, until) in [
+            ("1 hora", mute_until_after(60 * 60)),
+            ("8 horas", mute_until_after(8 * 60 * 60)),
+            ("2 dias", mute_until_after(2 * 24 * 60 * 60)),
+            ("Para sempre", i32::MAX),
+        ] {
+            if choices.choice_enabled(label, connected, OFFLINE_NOTIFICATIONS_HINT) {
+                mute_until = Some(until);
+            }
+        }
+        if !connected {
+            choices.separator();
+            choices.note(OFFLINE_NOTIFICATIONS_HINT);
+        }
+    });
+    if let Some(mute_until) = mute_until {
+        let _ = request.send(Request::Mute {
+            peer: row.id,
+            mute_until,
+        });
+    }
+}
+
 fn mute_until_after(seconds: u64) -> i32 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -10868,6 +11360,37 @@ fn member_visibility_order(member: &online::GroupMember, now: i64) -> (u8, i64) 
     }
 }
 
+/// Sorts only when out of order: the profile calls this every frame.
+fn sort_members_by_visibility(members: &mut [online::GroupMember], now: i64) {
+    if !members.is_sorted_by_key(|member| member_visibility_order(member, now)) {
+        members.sort_by_key(|member| member_visibility_order(member, now));
+    }
+}
+
+fn prepare_member_list(ctx: &egui::Context, members: &mut [online::GroupMember]) {
+    let now = chrono::Utc::now().timestamp();
+    sort_members_by_visibility(members, now);
+    // Online expires locally even when no new presence update arrives.
+    let next = members.iter()
+        .filter(|m| !m.is_self && m.presence.kind == "online" && m.presence.at > now)
+        .map(|m| (m.presence.at - now) as u64)
+        .min()
+        .unwrap_or(60);
+    ctx.request_repaint_after(Duration::from_secs(next.min(60)));
+}
+
+/// tdesktop refreshes a member row's status on every UserStatus update, in
+/// every loaded group the user belongs to.
+fn apply_member_presence(
+    group_members: &mut HashMap<i64, Vec<online::GroupMember>>,
+    user: i64,
+    presence: &chats::Presence,
+) {
+    for member in group_members.values_mut().flatten().filter(|member| member.id == user) {
+        member.presence = presence.clone();
+    }
+}
+
 #[test]
 fn members_sort_online_first_then_most_recently_seen() {
     let member = |id: i64, kind: &'static str, at: i64| online::GroupMember {
@@ -10888,9 +11411,20 @@ fn members_sort_online_first_then_most_recently_seen() {
         member(3, "offline", now - 60),
         member(4, "online", now + 300),
     ];
-    members.sort_by_key(|member| member_visibility_order(member, now));
+    sort_members_by_visibility(&mut members, now);
     let ids: Vec<i64> = members.iter().map(|member| member.id).collect();
     assert_eq!(ids, [4, 3, 2, 1]);
+
+    // A live status update reaches the member in every loaded group and
+    // moves them up among the online members.
+    let mut groups = HashMap::from([(10, members), (20, vec![member(1, "recently", 0)])]);
+    let presence = rustgram_core::store::chats::Presence { kind: "online", at: now + 60 };
+    apply_member_presence(&mut groups, 1, &presence);
+    assert!(groups.values().flatten().filter(|m| m.id == 1).all(|m| m.presence == presence));
+    let members = groups.get_mut(&10).unwrap();
+    sort_members_by_visibility(members, now);
+    let ids: Vec<i64> = members.iter().map(|member| member.id).collect();
+    assert_eq!(ids, [4, 1, 3, 2]);
 }
 
 /// tdesktop's shared-media rows: icon, singular/plural label and the
@@ -12430,8 +12964,10 @@ pub struct CacheChat {
     /// Messages known deleted, per chat: replies to them label the chip
     /// "Mensagem apagada" instead of a generic fallback.
     deleted_ids: HashMap<i64, std::collections::HashSet<i32>>,
-    /// Reply ids already sent to `CheckDeleted`, per chat.
-    deleted_pending: std::collections::HashSet<(i64, i32)>,
+    /// At most one repair per peer. Preview rows never extend the paged history.
+    deleted_pending: HashSet<i64>,
+    checked_targets: HashSet<i32>,
+    reply_previews: HashMap<i32, MessageRow>,
     /// Chats whose last `CheckDeleted` RPC failed (FLOOD_WAIT and friends):
     /// repair retries only after the cooldown, otherwise it refires every
     /// frame and keeps the session rate-limited.
@@ -12456,7 +12992,8 @@ pub struct CacheChat {
     /// no room for the third column.
     info_modal: bool,
     shared_media_pending: HashMap<(i64, SharedMediaTab), u64>,
-    shared_media: HashMap<(i64, SharedMediaTab), Result<Vec<MessageRow>, String>>,
+    /// Remote galleries, at most `SHARED_MEDIA_KEEP`, kept apart from `history`.
+    shared_media: HashMap<(i64, SharedMediaTab), SharedMediaList>,
     shared_media_sequence: u64,
     media_counts: HashMap<i64, Vec<(String, i64)>>,
     media_counts_pending: HashMap<i64, u64>,
@@ -12565,6 +13102,9 @@ pub struct CacheChat {
     /// Unread boundary captured when the chat opened (`mark_read` zeroes the
     /// dialog counter right away); keeps the divider like Web A until the chat changes.
     open_unread: Option<(i64, i32)>,
+    /// RUSTGRAM_TIMING probe: the chat being opened, when, and whether its
+    /// network page has landed yet.
+    open_probe: Option<(i64, Instant, bool)>,
     /// Land on the first unread message once, instead of the bottom.
     scroll_to_unread: bool,
     history_established: bool,
@@ -12838,6 +13378,12 @@ pub struct CacheChat {
     wanted_clip: Option<MediaKey>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pending_clip: Option<MediaKey>,
+    /// Gifs and videos already sent for background download this session,
+    /// and how many of those are still in flight.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    clip_prefetched: HashSet<MediaKey>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    clip_prefetch_inflight: usize,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     failed_clip: Option<MediaKey>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -13523,7 +14069,9 @@ impl CacheChat {
             peer_onlines_latest_request: HashMap::new(),
             peer_onlines_active_peer: None,
             deleted_ids: HashMap::new(),
-            deleted_pending: std::collections::HashSet::new(),
+            deleted_pending: HashSet::new(),
+            checked_targets: HashSet::new(),
+            reply_previews: HashMap::new(),
             deleted_cooldown: HashMap::new(),
             transcripts: HashMap::new(),
             transcripts_pending: std::collections::HashSet::new(),
@@ -13580,7 +14128,7 @@ impl CacheChat {
             reaction_picker_fixture,
             who_reacted_fixture,
             chat_confirmation_fixture,
-            chat_context_menu_preview_pending: chat_context_actions_fixture,
+            chat_context_menu_preview_pending: chat_context_actions_fixture || mute_durations_fixture,
             composer_focus_pending: autocomplete_fixture || composer_counter_fixture,
             member_search: String::new(),
             revision: 0,
@@ -13623,6 +14171,7 @@ impl CacheChat {
             at_bottom: true,
             force_latest: !(new_messages_fixture || history_date_pill_fixture),
             open_unread: None,
+            open_probe: None,
             scroll_to_unread: false,
             history_established: false,
             history_latest_id: None,
@@ -13927,6 +14476,10 @@ impl CacheChat {
             wanted_clip: None,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             pending_clip: None,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            clip_prefetched: HashSet::new(),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            clip_prefetch_inflight: 0,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             failed_clip: None,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -14955,6 +15508,22 @@ impl CacheChat {
         if shared_media_fixture {
             let (dialog, history) = shared_media_fixture_data();
             let peer = dialog.id;
+            let mut history = history;
+            if std::env::args().any(|arg| arg == "--gallery-years") {
+                let mut photos = Vec::new();
+                for i in 0..120 {
+                    let mut row = history[0].clone();
+                    row.id = 200 - i;
+                    row.date -= i64::from(i / 6) * 90 * 86_400;
+                    photos.push(row);
+                }
+                let mut gallery = SharedMediaList::default();
+                gallery.apply(Ok(photos.clone()));
+                gallery.done = true;
+                app.shared_media.insert((peer, SharedMediaTab::Photos), gallery);
+                app.info_media_page = Some(SharedMediaTab::Photos);
+                history = photos.into_iter().rev().collect();
+            }
             app.peer = Some(peer);
             app.dialogs = vec![dialog];
             app.history = history;
@@ -15623,6 +16192,7 @@ impl CacheChat {
             can_post: false,
             can_send_text: false,
             can_send_media: false,
+            can_send_polls: false,
         });
         self.filter();
     }
@@ -15705,45 +16275,17 @@ impl CacheChat {
     }
 
     fn filter(&mut self) {
-        let query = self.search.trim().to_owned();
-        let archived = self.archived;
-        let chat_filter = self.chat_filter;
         let folder = self
             .active_folder
             .and_then(|id| self.folders.iter().find(|folder| folder.id == id));
-        self.filtered = self
-            .dialogs
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                chat_list_includes(row, archived, folder, chat_filter)
-                    && self.dialog_matches(row, &query)
-            })
-            .map(|(index, _)| index)
-            .collect();
-    }
-
-    /// The chat-list filter: title, or the contact's username or phone for
-    /// the chat, all case-insensitive.
-    fn dialog_matches(&self, row: &DialogRow, query: &str) -> bool {
-        if query.is_empty() {
-            return true;
-        }
-        let query = query.to_lowercase();
-        if dialog_title(row).to_lowercase().contains(&query) {
-            return true;
-        }
-        self.contacts
-            .iter()
-            .find(|contact| contact.id == row.id)
-            .is_some_and(|contact| {
-                contact.username.as_deref().is_some_and(|name| {
-                    name.trim_start_matches('@').to_lowercase().contains(&query)
-                }) || contact
-                    .phone
-                    .as_deref()
-                    .is_some_and(|phone| phone.contains(query.trim_start_matches('+')))
-            })
+        self.filtered = filter_dialog_indices(
+            &self.dialogs,
+            &self.contacts,
+            &self.search,
+            self.archived,
+            folder,
+            self.chat_filter,
+        );
     }
 
     fn update_window_title(&mut self, ctx: &egui::Context) {
@@ -15789,6 +16331,9 @@ impl CacheChat {
     }
 
     fn open(&mut self, peer: i64) {
+        // Read before `self.peer` moves on: the stash below keys the
+        // outgoing chat's page by it.
+        let previous = self.peer;
         self.masked_link_confirmation = None;
         self.masked_link_confirmation_fresh = false;
         if self
@@ -15830,6 +16375,11 @@ impl CacheChat {
         self.chat_epoch = self.chat_epoch.wrapping_add(1);
         self.poll_vote_sequences.clear();
         self.peer = Some(peer);
+        // tdesktop focuses the composer when a conversation opens.
+        self.composer_focus_pending = true;
+        self.info_modal = false;
+        self.info_menu_open = false;
+        self.chat_menu_open = false;
         let _ = self.request.send(Request::ActiveChat(Some(peer)));
         self.info_media_tab = SharedMediaTab::default();
         self.info_media_page = None;
@@ -15840,6 +16390,8 @@ impl CacheChat {
         self.scroll_to_message = None;
         self.newer_cursor = None;
         self.jump_motion = None;
+        self.checked_targets.clear();
+        self.reply_previews.clear();
         self.reading_return = None;
         self.pinned = Pinned::default();
         // A chat opened from the list is not a discussion view; the header is
@@ -15863,7 +16415,7 @@ impl CacheChat {
         self.revision += 1;
         // Keep the outgoing chat's page so switching back renders it at once;
         // the SQLite page and the network refresh merge over it by id.
-        if let Some(old) = self.peer
+        if let Some(old) = previous
             && old != peer
             && self.history_established
             && !self.history.is_empty()
@@ -15913,8 +16465,19 @@ impl CacheChat {
         // chat opens filled instead of blank until the async page lands
         // (tdesktop reads its local storage inline). The worker's CachedPage
         // and network refresh still merge over these rows by id.
+        let opened_at = Instant::now();
+        self.open_probe = Some((peer, opened_at, false));
+        self.pictures.redecodes = 0;
+        if restored {
+            rustgram_core::timing::mark(&format!("open {peer}: restored stash ({} rows)", self.history.len()), opened_at);
+        }
         if !restored && self.live && !self.locked {
-            if let Ok(mut rows) = self.sync_cached_page(peer)
+            let sync_page = self.sync_cached_page(peer);
+            rustgram_core::timing::mark(
+                &format!("open {peer}: sync cached page ({} rows)", sync_page.as_ref().map_or(0, Vec::len)),
+                opened_at,
+            );
+            if let Ok(mut rows) = sync_page
                 && !rows.is_empty()
             {
                 self.more = rows.len() == PAGE_SIZE;
@@ -16006,38 +16569,63 @@ impl CacheChat {
         }
     }
 
-    /// Count label for one tab, or None while the index has no answer yet.
+    /// Count label for one tab: the server's totals from the peer info when
+    /// loaded (the local index only knows cached messages), else the index,
+    /// else None.
     fn media_count_for(&self, peer: i64, tab: SharedMediaTab) -> Option<i64> {
+        if let Some(info) = self.peer_info.get(&peer) {
+            let counts: Vec<_> = info
+                .media
+                .iter()
+                .map(|media| {
+                    let kind = if media.kind == "file" { "document" } else { media.kind };
+                    (kind.to_owned(), i64::from(media.count))
+                })
+                .collect();
+            return Some(tab.matches_kind(&counts));
+        }
         let counts = self.media_counts.get(&peer)?;
         Some(tab.matches_kind(counts))
     }
 
-    fn load_shared_media(&mut self, peer: i64, tab: SharedMediaTab) {
+    /// Requests the first page of a gallery, or with `more` the page older
+    /// than what it holds. One request per (peer, tab) in flight; nothing
+    /// after the end or after an error until `Tentar novamente` clears it.
+    fn load_shared_media(&mut self, peer: i64, tab: SharedMediaTab, more: bool) {
         self.load_media_counts(peer);
         if !self.connected {
             return;
         }
         let key = (peer, tab);
-        if self.shared_media.contains_key(&key) || self.shared_media_pending.contains_key(&key) {
+        if self.shared_media_pending.contains_key(&key) {
             return;
+        }
+        if !self.shared_media.contains_key(&key) {
+            evict_shared_media(&mut self.shared_media, &self.shared_media_pending, SHARED_MEDIA_KEEP - 1);
         }
         self.shared_media_sequence = self.shared_media_sequence.wrapping_add(1);
         let sequence = self.shared_media_sequence;
+        let list = self.shared_media.entry(key).or_default();
+        list.touched = sequence;
+        if !list.wants_page(more) {
+            return;
+        }
+        let before_id = list.next_before();
         self.shared_media_pending.insert(key, sequence);
         if self
             .request
             .send(Request::SharedMedia {
                 peer,
                 tab,
+                before_id,
                 sequence,
             })
             .is_err()
         {
             self.shared_media_pending.remove(&key);
-            self.shared_media.insert(
-                key,
-                Err("Não foi possível iniciar a busca de mídia.".into()),
-            );
+            if let Some(list) = self.shared_media.get_mut(&key) {
+                list.apply(Err("Não foi possível iniciar a busca de mídia.".into()));
+            }
         }
     }
 
@@ -16072,6 +16660,21 @@ impl CacheChat {
             return None;
         }
         Some((id, message))
+    }
+
+    fn follow_message_link(&mut self, ctx: &egui::Context, url: String, masked: bool) {
+        if let Some((peer, message)) = self.internal_telegram_target(&url) {
+            if self.peer != Some(peer) {
+                self.open(peer);
+            }
+            if let Some(id) = message {
+                self.navigate_to_message(peer, id, ctx);
+            }
+        } else if masked {
+            self.ask_before_opening_masked_link(&url);
+        } else if crate::rich_text::mention_user_id(&url).is_none() {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
     }
 
     fn ask_before_opening_masked_link(&mut self, url: &str) {
@@ -16186,6 +16789,11 @@ impl CacheChat {
             } else {
                 None
             };
+            // A checked target may have existed only in the discarded page.
+            // Keep reusable previews, but let visible replies fetch missing ones.
+            let referenced: HashSet<_> = rows.iter().filter_map(|row| row.reply_to_id).collect();
+            self.reply_previews.retain(|id, _| referenced.contains(id));
+            self.checked_targets.retain(|id| self.reply_previews.contains_key(id));
             self.history = rows;
             self.layout.clear();
             self.offsets.truncate(1);
@@ -16476,6 +17084,7 @@ impl CacheChat {
                 can_post: true,
                 can_send_text: true,
                 can_send_media: true,
+                can_send_polls: true,
             });
         }
         self.filter();
@@ -17579,10 +18188,15 @@ impl CacheChat {
         self.offsets.push(0.0);
         self.reply_highlight = None;
         self.pending_replies.clear();
+        self.deleted_pending.clear();
+        self.deleted_cooldown.clear();
+        self.deleted_ids.clear();
         self.pending_jump = None;
         self.scroll_to_message = None;
         self.newer_cursor = None;
         self.jump_motion = None;
+        self.checked_targets.clear();
+        self.reply_previews.clear();
         self.pinned = Pinned::default();
         self.revealed_spoilers.clear();
         self.history_established = false;
@@ -17611,6 +18225,7 @@ impl CacheChat {
         self.signing_out = false;
         self.wallpaper_menu_open = false;
         self.info_open = false;
+        self.info_modal = false;
         self.shortcuts_open = false;
         self.chat_menu_open = false;
         self.info_menu_open = false;
@@ -18334,6 +18949,14 @@ impl CacheChat {
                     before,
                     rows,
                 } if revision == self.revision && self.peer == Some(peer) => {
+                    if let Some((probe, at, landed)) = &mut self.open_probe
+                        && *probe == peer
+                        && !*landed
+                        && before.is_none()
+                    {
+                        *landed = true;
+                        rustgram_core::timing::mark(&format!("open {peer}: network page"), *at);
+                    }
                     self.pending = false;
                     self.connection_activity = None;
                     match rows {
@@ -18505,6 +19128,10 @@ impl CacheChat {
                     }
                 }
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                Update::ClipPrefetched(_) => {
+                    self.clip_prefetch_inflight = self.clip_prefetch_inflight.saturating_sub(1);
+                }
                 Update::Clip(key, result) => {
                     self.pending_clip = None;
                     self.download_progress.remove(&key);
@@ -18623,7 +19250,10 @@ impl CacheChat {
                     rows,
                 } if self.shared_media_pending.get(&(peer, tab)) == Some(&sequence) => {
                     self.shared_media_pending.remove(&(peer, tab));
-                    self.shared_media.insert((peer, tab), rows);
+                    // A list evicted meanwhile is dropped with its page.
+                    if let Some(list) = self.shared_media.get_mut(&(peer, tab)) {
+                        list.apply(rows);
+                    }
                 }
                 Update::MediaCounts {
                     peer,
@@ -18673,30 +19303,45 @@ impl CacheChat {
                         self.error = Some(error);
                     }
                 },
-                Update::CheckedDeleted { peer, found, missing, cool_seconds } if self.peer == Some(peer) => {
+                Update::CheckedDeleted { peer, found, missing, cool_seconds } => {
+                    if !self.deleted_pending.remove(&peer) {
+                        continue;
+                    }
                     if cool_seconds > 0 {
-                        let base = self
-                            .deleted_cooldown
-                            .get(&peer)
-                            .map_or(60, |(_, secs)| *secs);
-                        let secs = base.min(600).saturating_mul(2).max(60).max(u64::from(cool_seconds) + 5);
-                        self.deleted_cooldown
-                            .insert(peer, (std::time::Instant::now(), secs));
-                        // The failed batch never answered: let those ids be
-                        // asked again once the cooldown ends.
-                        self.deleted_pending.retain(|(p, _)| *p != peer);
+                        let base = self.deleted_cooldown.get(&peer).map_or(30, |(_, secs)| *secs);
+                        let secs = (base.min(600) * 2).max(u64::from(cool_seconds) + 5);
+                        self.deleted_cooldown.insert(peer, (Instant::now(), secs));
+                        continue;
                     }
-                    if !missing.is_empty() {
-                        self.deleted_ids.entry(peer).or_default().extend(missing.iter().copied());
+                    self.deleted_cooldown.remove(&peer);
+                    if self.peer != Some(peer) {
+                        continue;
                     }
-                    self.deleted_pending.retain(|(p, id)| {
-                        !(p == &peer && (missing.contains(id) || found.iter().any(|(fid, _)| fid == id)))
-                    });
-                    if !missing.is_empty() {
+                    let deleted = self.deleted_ids.entry(peer).or_default();
+                    let mut changed = false;
+                    for id in missing {
+                        changed |= deleted.insert(id);
+                        self.reply_previews.remove(&id);
+                    }
+                    for (id, row) in found {
+                        self.checked_targets.insert(id);
+                        if deleted.contains(&id) {
+                            continue;
+                        }
+                        match self.history.binary_search_by_key(&id, |r| r.id) {
+                            Ok(index) if self.history[index] != row => {
+                                self.history[index] = row;
+                                changed = true;
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                self.reply_previews.insert(id, row);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
                         self.layout.clear();
-                    }
-                    for (_, row) in found {
-                        self.upsert(row);
                     }
                 }
                 Update::DiscussionRoot {
@@ -19685,7 +20330,18 @@ impl CacheChat {
                     self.upsert(message);
                 }
             }
-            UiEvent::Edited { message } => self.upsert(message),
+            UiEvent::Edited { message } => {
+                if self.peer == Some(message.peer_id)
+                    && self.history.binary_search_by_key(&message.id, |r| r.id).is_err()
+                {
+                    if let Some(preview) = self.reply_previews.get_mut(&message.id) {
+                        *preview = message;
+                        self.layout.clear();
+                    }
+                } else {
+                    self.upsert(message);
+                }
+            }
             UiEvent::Pinned { peer_id } if self.peer == Some(peer_id) => {
                 self.pinned = Pinned::default();
                 self.load_pinned(peer_id);
@@ -19754,6 +20410,7 @@ impl CacheChat {
                 }
             }
             UiEvent::Presence { peer_id, presence } => {
+                apply_member_presence(&mut self.group_members, peer_id, &presence);
                 if let Some(dialog) = self.dialogs.iter_mut().find(|d| d.id == peer_id) {
                     dialog.presence = Some(presence);
                 }
@@ -20266,9 +20923,12 @@ impl CacheChat {
             ),
             Action::Edit => {
                 self.composing = Some((row.id, true));
+                self.composer_focus_pending = true;
+                let end = row.text.chars().count();
                 self.editing_draft = ComposerDraft {
                     text: row.text.clone(),
                     entities: row.entities.clone(),
+                    selection: (end, end),
                     ..Default::default()
                 };
             }
@@ -20285,13 +20945,14 @@ impl CacheChat {
                 }
             }
             Action::OpenUrl => {
-                if let Some(url) = row
-                    .web
-                    .as_ref()
-                    .map(|web| web.url.as_str())
-                    .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
-                {
-                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                if let Some(url) = preview_url(row) {
+                    let masked = masked_text_url(url, &row.text, &row.entities);
+                    self.follow_message_link(ctx, url.to_owned(), masked);
+                }
+            }
+            Action::CopyUrl => {
+                if !row.protected && let Some(url) = preview_url(row) {
+                    ctx.copy_text(url.to_owned());
                 }
             }
             Action::Save | Action::CopyImage => {
@@ -20516,11 +21177,7 @@ impl CacheChat {
     fn show_music_mini_player(&mut self, ui: &mut Ui) {
         let playing = self.audio_playing.as_ref().map(|(k, p)| (*k, p));
         let cover = playing.and_then(|(k, _)| self.pictures.cached(k));
-        let action = if crate::theme::is_visual_v2(ui.ctx()) {
-            None
-        } else {
-            crate::chat_playback::show_mini_player(ui, &self.music_queue, playing, cover)
-        };
+        let action = crate::chat_playback::show_mini_player(ui, &self.music_queue, playing, cover);
         self.handle_player_action(ui, action);
     }
 
@@ -20528,7 +21185,10 @@ impl CacheChat {
     fn show_top_player_v2(&mut self, ui: &mut Ui) {
         let Some((key, player)) = &self.audio_playing else { return };
         let key = *key;
-        let row = self.history.iter().find(|row| (row.peer_id, row.id) == key);
+        let row = self.history.binary_search_by_key(&key.1, |row| row.id)
+            .ok()
+            .map(|index| &self.history[index])
+            .filter(|row| row.peer_id == key.0);
         let queue = self.music_queue.state(key);
         let (title, subtitle) = match (self.music_queue.meta(key), row) {
             (Some(meta), _) if queue.is_some() => (meta.title.clone(), meta.performer.clone()),
@@ -20639,6 +21299,30 @@ impl CacheChat {
                 .map(|row| (row.peer_id, row.id))
         })
         .flatten();
+        // Only one clip plays at a time; download the other visible ones in
+        // the background (two at once) so each starts from disk when its
+        // turn comes, like tdesktop's autoload of visible media.
+        if self.connected && self.autoplay {
+            let wanted_files: Vec<_> = visible_rows()
+                .filter(|row| {
+                    row.playable
+                        && row.file_size <= 20 * 1024 * 1024
+                        && matches!(row.kind.as_str(), "video" | "gif" | "round")
+                        && self.auto_download.allows(&row.kind, row.file_size.max(0) as u64)
+                        && !self.clip_prefetched.contains(&(row.peer_id, row.id))
+                })
+                .map(|row| (row.peer_id, row.id))
+                .collect();
+            for key in wanted_files {
+                if self.clip_prefetch_inflight >= CLIP_PREFETCH_IN_FLIGHT {
+                    break;
+                }
+                if self.request.send(Request::PrefetchClip(key)).is_ok() {
+                    self.clip_prefetched.insert(key);
+                    self.clip_prefetch_inflight += 1;
+                }
+            }
+        }
         let wanted = requested.or(automatic);
         if wanted != self.wanted_clip {
             self.wanted_clip = wanted;
@@ -21000,6 +21684,23 @@ impl CacheChat {
         }
     }
 
+    fn overlay_owns_shortcuts(&self, ctx: &egui::Context) -> bool {
+        self.peer.is_some_and(|peer| self.attachments.get(&peer).is_some_and(|files| !files.is_empty()))
+            || egui::Popup::is_any_open(ctx)
+            || ctx.memory(|memory| memory.top_modal_layer().is_some())
+    }
+
+    fn composer_modal_open(&self) -> bool {
+        self.confirm_delete.is_some()
+            || self.forward.is_some()
+            || self.schedule_dialog.is_some()
+            || self.masked_link_confirmation.is_some()
+            || self.media_viewer.is_some()
+            || self.info_modal
+            || self.settings_open
+            || self.folder_editor.is_some()
+    }
+
     fn composer(&mut self, ui: &mut Ui, chat: Rect) {
         if let Some(peer) = self.peer
             && self.dialogs.iter().any(|d| d.id == peer && d.can_send_media)
@@ -21057,6 +21758,7 @@ impl CacheChat {
                         .insert(peer, self.editing_draft.clone());
                 }
                 self.composing = None;
+                self.composer_focus_pending = true;
             }
         }
         let editing = self.composing.is_some_and(|(_, edit)| edit);
@@ -21109,7 +21811,14 @@ impl CacheChat {
         let autocomplete_visible_before = !suggestions_before.is_empty()
             && self.autocomplete_dismissed.as_deref() != signature_before.as_deref();
         let editor_id = ui.make_persistent_id(("composer-editor", peer));
-        let editor_has_focus = ui.ctx().memory(|memory| memory.focused() == Some(editor_id));
+        // An open message/context menu owns Enter and the arrows: the editor
+        // must leave those events available for the menu drawn later.
+        let menu_open = composer_menu_owns_keys(
+            ui.ctx(),
+            ui.make_persistent_id("composer-picker"),
+        );
+        let editor_has_focus = !menu_open
+            && ui.ctx().memory(|memory| memory.focused() == Some(editor_id));
         let latest_editable = (draft_before.text.trim().is_empty()
             && self.composing.is_none()
             && self
@@ -21179,7 +21888,17 @@ impl CacheChat {
                 .checked_sub(1)
                 .unwrap_or(suggestions_before.len() - 1);
         }
-        let focus_pending = take_composer_focus_pending(&mut self.composer_focus_pending);
+        // The editor is non-interactive while a send is in flight or a voice
+        // note is open, which would swallow the request: keep it pending
+        // until the editor is usable again.
+        let focus_pending = self.sending != Some(peer)
+            && !voice_active
+            && take_composer_focus_pending(&mut self.composer_focus_pending)
+            && composer_focus_allowed(
+                ui.ctx().memory(|memory| memory.focused()),
+                editor_id,
+                self.composer_modal_open(),
+            );
         let draft = if editing {
             &mut self.editing_draft
         } else if let Some(draft) = self.closed_edit_drafts.get_mut(&peer) {
@@ -21468,7 +22187,6 @@ impl CacheChat {
             );
             egui::Popup::menu(&attach).show(|ui| {
                 ui.set_min_width(210.0);
-                let queue_idle = self.sending.is_none();
                 if drawer_row(
                     ui,
                     "at-media",
@@ -21507,13 +22225,13 @@ impl CacheChat {
                     });
                     ui.close();
                 }
-                let poll_enabled = !matches!(self.composing, Some((_, true))) && queue_idle;
-                if drawer_row(
+                if self.dialogs.iter().any(|d| d.id == peer && can_create_poll(d))
+                    && drawer_row(
                     ui,
                     "at-poll",
                     Icon::Poll,
                     "Enquete…",
-                    poll_enabled,
+                    self.connected && self.sending.is_none() && !matches!(self.composing, Some((_, true))),
                     None,
                     false,
                     1.0,
@@ -21589,27 +22307,29 @@ impl CacheChat {
                 .max_width(text_width)
                 .max_height(max_draft_height)
                 .show(ui, |ui| {
-                    egui::TextEdit::multiline(&mut draft.text)
-                        .id(editor_id)
-                        .interactive(enabled)
-                        .return_key(egui::KeyboardShortcut::new(
-                            composer_key_modifiers(self.send_on_enter).1,
-                            egui::Key::Enter,
-                        ))
-                        .layouter(&mut layouter)
-                        .hint_text(if queued_attachments.len() > 1 {
-                            "Legenda compartilhada…"
-                        } else if !queued_attachments.is_empty() {
-                            "Legenda do anexo…"
-                        } else {
-                            "Escreva uma mensagem…"
-                        })
-                        .frame(egui::Frame::NONE)
-                        .align(Align2::LEFT_CENTER)
-                        .desired_rows(1)
-                        .min_size(vec2(0.0, composer_height - 12.0))
-                        .desired_width(text_width)
-                        .show(ui)
+                    with_composer_input(ui, menu_open, |ui| {
+                        egui::TextEdit::multiline(&mut draft.text)
+                            .id(editor_id)
+                            .interactive(enabled)
+                            .return_key(egui::KeyboardShortcut::new(
+                                composer_key_modifiers(self.send_on_enter).1,
+                                egui::Key::Enter,
+                            ))
+                            .layouter(&mut layouter)
+                            .hint_text(if queued_attachments.len() > 1 {
+                                "Legenda compartilhada…"
+                            } else if !queued_attachments.is_empty() {
+                                "Legenda do anexo…"
+                            } else {
+                                "Escreva uma mensagem…"
+                            })
+                            .frame(egui::Frame::NONE)
+                            .align(Align2::LEFT_CENTER)
+                            .desired_rows(1)
+                            .min_size(vec2(0.0, composer_height - 12.0))
+                            .desired_width(text_width)
+                            .show(ui)
+                    })
                 })
                 .inner;
             {
@@ -21831,7 +22551,7 @@ impl CacheChat {
                 }
             }
 
-            let send_shortcut = output.response.has_focus()
+            let send_shortcut = !menu_open && output.response.has_focus()
                 && ui.input_mut(|input| {
                     let modifiers = composer_key_modifiers(self.send_on_enter).0;
                     input.modifiers.matches_exact(modifiers)
@@ -22419,6 +23139,7 @@ impl CacheChat {
                         .insert(peer, self.editing_draft.clone());
                 }
                 self.composing = None;
+                self.composer_focus_pending = true;
             }
             cursor_y += V2_COMPOSER_PREVIEW_HEIGHT + 1.0;
         }
@@ -22506,7 +23227,14 @@ impl CacheChat {
         let autocomplete_visible_before = !suggestions_before.is_empty()
             && self.autocomplete_dismissed.as_deref() != signature_before.as_deref();
         let editor_id = ui.make_persistent_id(("composer-editor", peer));
-        let editor_has_focus = ui.ctx().memory(|memory| memory.focused() == Some(editor_id));
+        // An open message/context menu owns Enter and the arrows: the editor
+        // must leave those events available for the menu drawn later.
+        let menu_open = composer_menu_owns_keys(
+            ui.ctx(),
+            ui.make_persistent_id("composer-picker"),
+        );
+        let editor_has_focus = !menu_open
+            && ui.ctx().memory(|memory| memory.focused() == Some(editor_id));
         let latest_editable = (draft_before.text.trim().is_empty()
             && self.composing.is_none()
             && self
@@ -22576,7 +23304,17 @@ impl CacheChat {
                 .checked_sub(1)
                 .unwrap_or(suggestions_before.len() - 1);
         }
-        let focus_pending = take_composer_focus_pending(&mut self.composer_focus_pending);
+        // The editor is non-interactive while a send is in flight or a voice
+        // note is open, which would swallow the request: keep it pending
+        // until the editor is usable again.
+        let focus_pending = self.sending != Some(peer)
+            && !voice_active
+            && take_composer_focus_pending(&mut self.composer_focus_pending)
+            && composer_focus_allowed(
+                ui.ctx().memory(|memory| memory.focused()),
+                editor_id,
+                self.composer_modal_open(),
+            );
         let draft = if editing {
             &mut self.editing_draft
         } else if let Some(draft) = self.closed_edit_drafts.get_mut(&peer) {
@@ -22811,7 +23549,6 @@ impl CacheChat {
         );
         egui::Popup::menu(&attach).show(|ui| {
             ui.set_min_width(210.0);
-            let queue_idle = self.sending.is_none();
             if drawer_row(
                 ui,
                 "at-media",
@@ -22850,13 +23587,13 @@ impl CacheChat {
                 });
                 ui.close();
             }
-            let poll_enabled = !matches!(self.composing, Some((_, true))) && queue_idle;
-            if drawer_row(
+            if self.dialogs.iter().any(|d| d.id == peer && can_create_poll(d))
+                && drawer_row(
                 ui,
                 "at-poll",
                 Icon::Poll,
                 "Enquete…",
-                poll_enabled,
+                self.connected && self.sending.is_none() && !matches!(self.composing, Some((_, true))),
                 None,
                 false,
                 1.0,
@@ -23119,26 +23856,28 @@ impl CacheChat {
                     .max_width(input_rect.width())
                     .max_height(input_rect.height())
                     .show(ui, |ui| {
-                        egui::TextEdit::multiline(&mut draft.text)
-                            .id(editor_id)
-                            .interactive(enabled)
-                            .return_key(egui::KeyboardShortcut::new(
-                                composer_key_modifiers(self.send_on_enter).1,
-                                egui::Key::Enter,
-                            ))
-                            .layouter(&mut layouter)
-                            .font(msg_font.clone())
-                            .hint_text(
-                                egui::RichText::new(hint_label)
-                                    .font(msg_font)
-                                    .color(colors.placeholder_fg),
-                            )
-                            .frame(egui::Frame::NONE)
-                            .align(Align2::LEFT_CENTER)
-                            .desired_rows(1)
-                            .min_size(vec2(0.0, input_rect.height()))
-                            .desired_width(input_rect.width())
-                            .show(ui)
+                        with_composer_input(ui, menu_open, |ui| {
+                            egui::TextEdit::multiline(&mut draft.text)
+                                .id(editor_id)
+                                .interactive(enabled)
+                                .return_key(egui::KeyboardShortcut::new(
+                                    composer_key_modifiers(self.send_on_enter).1,
+                                    egui::Key::Enter,
+                                ))
+                                .layouter(&mut layouter)
+                                .font(msg_font.clone())
+                                .hint_text(
+                                    egui::RichText::new(hint_label)
+                                        .font(msg_font)
+                                        .color(colors.placeholder_fg),
+                                )
+                                .frame(egui::Frame::NONE)
+                                .align(Align2::LEFT_CENTER)
+                                .desired_rows(1)
+                                .min_size(vec2(0.0, input_rect.height()))
+                                .desired_width(input_rect.width())
+                                .show(ui)
+                        })
                     })
                     .inner
             })
@@ -23345,7 +24084,7 @@ impl CacheChat {
             }
         }
 
-        let send_shortcut = output.response.has_focus()
+        let send_shortcut = !menu_open && output.response.has_focus()
             && ui.input_mut(|input| {
                 let modifiers = composer_key_modifiers(self.send_on_enter).0;
                 input.modifiers.matches_exact(modifiers)
@@ -23553,8 +24292,32 @@ impl CacheChat {
             .filter(|queue| !queue.is_empty())
             .cloned()
         else {
+            ctx.data_mut(|data| data.remove_temp::<usize>(egui::Id::new(("attachment-caption-focus", peer))));
             return;
         };
+        // tdesktop moves what was typed in the field into the caption of the
+        // box; a draft that already equals the caption is just cleared.
+        if let Some(draft) = self.drafts.get(&peer).filter(|draft| !draft.text.is_empty()) {
+            let caption_empty = self
+                .attachment_captions
+                .get(&peer)
+                .and_then(|captions| captions.first())
+                .is_none_or(|caption| caption.is_empty());
+            let same = self
+                .attachment_captions
+                .get(&peer)
+                .and_then(|captions| captions.first())
+                .is_some_and(|caption| *caption == draft.text);
+            if caption_empty || same {
+                let text = draft.text.clone();
+                self.drafts.remove(&peer);
+                if caption_empty {
+                    let captions = self.attachment_captions.entry(peer).or_default();
+                    captions.resize(paths.len().max(1), String::new());
+                    captions[0] = text;
+                }
+            }
+        }
         let mut caption = self
             .attachment_captions
             .get(&peer)
@@ -23582,20 +24345,27 @@ impl CacheChat {
         let mut send = false;
         let mut add_more = false;
         let mut cancel = false;
+        let send_on_enter = self.send_on_enter;
+        let caption_send_ready = !sending && can_attach && !video_metadata_unavailable;
 
+        let single_photo = paths.len() == 1 && attachment_is_photo(&paths[0]);
+        let padding = if single_photo { 28 } else { 16 };
+        let content_width = if single_photo { 308.0 } else { 370.0 };
         let modal = egui::Modal::new(egui::Id::new(("send-files-box", peer)))
             .frame(
                 egui::Frame::popup(&ctx.global_style())
                     .fill(theme.colors.window_bg)
-                    .inner_margin(egui::Margin::same(16))
-                    .corner_radius(10)
-                    .stroke(egui::Stroke::new(1.0, theme.colors.border)),
+                    .inner_margin(egui::Margin::symmetric(padding, 0))
+                    .corner_radius(8)
+                    .stroke(egui::Stroke::NONE),
             )
             .backdrop_color(Color32::from_black_alpha(160))
             .show(ctx, |ui| {
                 // tdesktop's SendFilesBox: a narrow box titled by the media
                 // type, with the album options under a kebab menu.
-                ui.set_width((ctx.content_rect().width() - 48.0).clamp(180.0, 370.0));
+                ui.set_width((ctx.content_rect().width() - 2.0 * f32::from(padding) - 16.0)
+                    .clamp(160.0, content_width));
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 let all_photos = paths.iter().all(|path| attachment_is_photo(path));
                 let all_media = paths.iter().all(|path| {
                     attachment_is_photo(path) || attachment_is_video(path)
@@ -23611,9 +24381,15 @@ impl CacheChat {
                     "Enviar um arquivo"
                 };
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(title).strong());
+                    ui.set_height(49.0);
+                    let mut title_font = appearance::themed_font(ctx, appearance::STYLE_TITLE);
+                    title_font.size = 16.0;
+                    ui.label(egui::RichText::new(title).font(title_font).color(theme.colors.window_fg));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let kebab = ui.add(egui::Button::new("⋮").fill(Color32::TRANSPARENT));
+                        let (_, rect) = ui.allocate_space(vec2(24.0, 32.0));
+                        let kebab = crate::widgets::icon_button(
+                            ui, rect, "attachment-options", Icon::MoreVertical, 19.0, !sending,
+                        ).on_hover_text("Mais opções");
                         egui::Popup::menu(&kebab)
                             .id(egui::Id::new(("send-files-kebab", peer)))
                             .show(|ui| {
@@ -23656,11 +24432,10 @@ impl CacheChat {
                             });
                     });
                 });
-                ui.add_space(8.0);
-
+                let max_preview = (ctx.content_rect().height() - 270.0).clamp(90.0, 310.0);
                 egui::ScrollArea::vertical()
                     .id_salt(("send-files-tiles", peer))
-                    .max_height(310.0)
+                    .max_height(max_preview)
                     .show(ui, |ui| {
                         let columns = attachment_mosaic_columns(paths.len(), ui.available_width());
                         let gaps = 6.0 * (columns.saturating_sub(1) as f32);
@@ -23670,7 +24445,7 @@ impl CacheChat {
                             .and_then(|preview| preview.dimensions)
                             .map(|[width, height]| tile_width * height as f32 / width.max(1) as f32)
                             .unwrap_or(tile_width * 0.68)
-                            .clamp(112.0, 260.0);
+                            .clamp(40.0, max_preview.min(260.0));
                         let tile_size = if paths.len() == 1 {
                             vec2(tile_width, single_height)
                         } else {
@@ -23687,11 +24462,10 @@ impl CacheChat {
                                             egui::Sense::hover(),
                                         );
                                         let painter = ui.painter();
-                                        painter.rect_filled(
-                                            tile_rect,
-                                            10.0,
-                                            theme.colors.filter_input_inactive_bg,
-                                        );
+                                        if !single_photo {
+                                            painter.rect_filled(tile_rect, 8, theme.colors.filter_input_inactive_bg);
+                                        }
+                                        let mut photo_rect = tile_rect;
                                         if let Some(texture) = attachment_thumbnail(
                                             ui,
                                             &mut self.attachment_thumbnails,
@@ -23704,16 +24478,13 @@ impl CacheChat {
                                             } else {
                                                 tile_rect
                                             };
-                                            painter.image(
-                                                texture.id(),
-                                                image_rect,
-                                                if paths.len() == 1 {
-                                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
-                                                } else {
-                                                    attachment_crop_uv(texture.size_vec2(), tile_rect.size())
-                                                },
-                                                Color32::WHITE,
-                                            );
+                                            let mut image = egui::Image::new(&texture).corner_radius(5);
+                                            if paths.len() > 1 {
+                                                image = image.uv(attachment_crop_uv(texture.size_vec2(), tile_rect.size()));
+                                            } else if single_photo {
+                                                photo_rect = image_rect;
+                                            }
+                                            image.paint_at(ui, image_rect);
                                         } else {
                                             crate::icons::draw(
                                                 painter,
@@ -23786,12 +24557,6 @@ impl CacheChat {
                                                 Color32::from_white_alpha(205),
                                             );
                                         }
-                                        painter.rect_stroke(
-                                            tile_rect,
-                                            10.0,
-                                            egui::Stroke::new(1.0, theme.colors.border),
-                                            egui::StrokeKind::Inside,
-                                        );
                                         if let Some(play_rect) = play_rect
                                             && ui
                                                 .put(
@@ -23807,7 +24572,7 @@ impl CacheChat {
                                         }
 
                                         let remove_rect = Rect::from_min_size(
-                                            pos2(tile_rect.right() - 32.0, tile_rect.top() + 6.0),
+                                            pos2(photo_rect.right() - 31.0, photo_rect.top() + 5.0),
                                             vec2(26.0, 26.0),
                                         );
                                         let up_rect = Rect::from_min_size(
@@ -23819,8 +24584,8 @@ impl CacheChat {
                                             if ui
                                                 .put(
                                                     remove_rect,
-                                                    egui::Button::new("×")
-                                                        .fill(Color32::from_black_alpha(175))
+                                                    egui::Button::new(egui::RichText::new("×").size(19.0).color(Color32::WHITE))
+                                                        .fill(Color32::from_black_alpha(135))
                                                         .stroke(egui::Stroke::NONE)
                                                         .corner_radius(13.0),
                                                 )
@@ -23870,29 +24635,86 @@ impl CacheChat {
                             });
                     });
 
-                ui.add_space(8.0);
-                ui.add_space(6.0);
-                ui.add_enabled_ui(!sending, |ui| ui.horizontal(|ui| {
-                    if has_media {
-                        ui.checkbox(&mut options.send_as_document, "Enviar como documento")
+                if single_photo {
+                    ui.add_space(13.0);
+                    ui.label(egui::RichText::new("Clique em × para remover a foto.")
+                        .size(12.0).color(theme.colors.window_sub_text_fg));
+                }
+                if has_media {
+                    ui.add_space(19.0);
+                    ui.add_enabled_ui(!sending, |ui| {
+                        ui.spacing_mut().icon_width = 20.0;
+                        ui.spacing_mut().icon_spacing = 12.0;
+                        let checkbox = ui.checkbox(&mut options.send_as_document,
+                            egui::RichText::new("Enviar como documento").size(14.0)
+                                .color(theme.colors.window_fg))
                             .on_hover_text("Envia fotos e vídeos como arquivos");
-                    }
-                }));
-
-                ui.add_space(8.0);
-                ui.colored_label(theme.colors.window_active_text_fg, "Legenda");
-                ui.add_enabled_ui(!sending, |ui| ui.horizontal(|ui| {
-                    let caption_width = (ui.available_width() - 32.0).max(120.0);
+                        if !options.send_as_document {
+                            let outline = if checkbox.hovered() || checkbox.has_focus() {
+                                theme.colors.window_active_text_fg
+                            } else {
+                                theme.colors.window_sub_text_fg
+                            };
+                            let rect = Rect::from_center_size(
+                                checkbox.rect.left_center() + vec2(10.0, 0.0), vec2(20.0, 20.0),
+                            );
+                            ui.painter().rect(rect, 2, theme.colors.window_bg,
+                                egui::Stroke::new(1.5, outline), egui::StrokeKind::Inside);
+                        }
+                    });
+                }
+                ui.add_space(19.0);
+                let accent = theme.colors.window_active_text_fg;
+                ui.label(egui::RichText::new("Legenda").size(13.0).color(accent));
+                ui.add_space(5.0);
+                let caption_row = ui.add_enabled_ui(!sending, |ui| ui.horizontal(|ui| {
+                    let caption_width = (ui.available_width() - 34.0).max(90.0);
                     let caption_id = ui.make_persistent_id(("attachment-caption-text", peer));
+                    // One-shot focus with the cursor after any text already
+                    // typed, whenever the queue changes (paste, drop, pick).
+                    let focus_key = egui::Id::new(("attachment-caption-focus", peer));
+                    // The first (sizing) frame of the modal drops focus requests,
+                    // so keep asking until the field really holds the focus.
+                    if ui.memory(|memory| memory.has_focus(caption_id)) {
+                        ui.data_mut(|data| data.insert_temp(focus_key, paths.len()));
+                    } else if ui.data(|data| data.get_temp::<usize>(focus_key)) != Some(paths.len()) {
+                        let end = caption.chars().count();
+                        let mut state = egui::TextEdit::load_state(ui.ctx(), caption_id)
+                            .unwrap_or_default();
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(end),
+                        )));
+                        egui::TextEdit::store_state(ui.ctx(), caption_id, state);
+                        ui.memory_mut(|memory| memory.request_focus(caption_id));
+                    }
+                    // Send key by preference; the other combination breaks the line.
+                    if caption_send_ready
+                        && ui.memory(|memory| memory.has_focus(caption_id))
+                        && ui.input_mut(|input| {
+                            let modifiers = composer_key_modifiers(send_on_enter).0;
+                            input.modifiers.matches_exact(modifiers)
+                                && input.consume_key(modifiers, egui::Key::Enter)
+                        })
+                    {
+                        send = true;
+                    }
                     ui.add_sized(
                         [caption_width, 26.0],
-                        egui::TextEdit::singleline(&mut caption)
+                        egui::TextEdit::multiline(&mut caption)
                             .id(caption_id)
-                            .hint_text("Adicionar legenda…"),
+                            .desired_rows(1)
+                            .return_key(egui::KeyboardShortcut::new(
+                                composer_key_modifiers(send_on_enter).1,
+                                egui::Key::Enter,
+                            ))
+                            .font(FontId::proportional(14.0))
+                            .margin(egui::Margin::symmetric(0, 4))
+                            .frame(egui::Frame::NONE),
                     );
-                    let emoji_button = ui
-                        .add_sized([26.0, 26.0], egui::Button::new("☺"))
-                        .on_hover_text("Adicionar emoji");
+                    let (_, emoji_rect) = ui.allocate_space(vec2(26.0, 26.0));
+                    let emoji_button = crate::widgets::icon_button(
+                        ui, emoji_rect, "attachment-emoji", Icon::Emoji, 22.0, !sending,
+                    ).on_hover_text("Adicionar emoji");
                     if emoji_button.clicked() {
                         self.picker.tab = PickerTab::Emoji;
                     }
@@ -23942,6 +24764,9 @@ impl CacheChat {
                         });
                 }));
 
+                let line = caption_row.response.rect.bottom() + 4.0;
+                ui.painter().hline(ui.max_rect().x_range(), line, egui::Stroke::new(1.5, accent));
+                ui.add_space(5.0);
                 if video_metadata_unavailable {
                     ui.add_space(8.0);
                     let probe_failed = paths.iter().any(|path| {
@@ -23954,38 +24779,25 @@ impl CacheChat {
                         "Preparando vídeo…"
                     });
                 }
-                // tdesktop sends on Enter; Shift+Enter keeps editing.
-                if !sending
-                    && can_attach
-                    && !video_metadata_unavailable
-                    && ui.input(|input| {
-                        input.key_pressed(egui::Key::Enter) && !input.modifiers.shift
-                    })
-                {
-                    send = true;
-                }
+                // Enter is handled by the caption field; elsewhere it only
+                // activates the focused button.
 
-                ui.add_space(10.0);
+                let action = |ui: &mut Ui, label: &str, enabled: bool| {
+                    let mut font = appearance::themed_font(ctx, appearance::STYLE_BUTTON);
+                    font.size = 14.0;
+                    ui.add_enabled(enabled, egui::Button::new(
+                        egui::RichText::new(label).font(font).color(accent),
+                    ).frame(false).min_size(vec2(0.0, 34.0))).clicked()
+                };
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(can_attach && !sending, egui::Button::new("Adicionar"))
-                        .clicked()
-                    {
-                        add_more = true;
-                    }
+                    ui.set_height(51.0);
+                    add_more = action(ui, "Adicionar", can_attach && !sending);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                can_attach && !video_metadata_unavailable,
-                                egui::Button::new("Enviar"),
-                            )
-                            .clicked()
-                        {
-                            send = true;
+                        send |= action(ui, "Enviar", caption_send_ready);
+                        if ui.available_width() > 90.0 {
+                            ui.add_space(20.0);
                         }
-                        if ui.button("Cancelar").clicked() {
-                            cancel = true;
-                        }
+                        cancel = action(ui, "Cancelar", !sending);
                     });
                 });
             });
@@ -24019,7 +24831,14 @@ impl CacheChat {
             self.attachment_options.insert(peer, options);
             return;
         }
-        if !sending && let Some(index) = remove {
+        // Removing the last file is a cancellation, including restoring
+        // the caption and focus even if the composer recreated an empty draft.
+        if paths.len() == 1 && remove.is_some() {
+            cancel = true;
+        } else if !sending && let Some(index) = remove {
+            let entry = self.attachment_captions.entry(peer).or_default();
+            entry.resize(paths.len(), String::new());
+            entry[0] = caption.clone();
             drop_attachment(
                 &mut self.attachments,
                 &mut self.attachment_captions,
@@ -24049,6 +24868,20 @@ impl CacheChat {
             return;
         }
         if !sending && cancel {
+            // Cancelling hands the caption back to the conversation field.
+            if !caption.is_empty() && self.drafts.get(&peer).is_none_or(|draft| !draft.has_content()) {
+                let end = caption.chars().count();
+                self.drafts.insert(
+                    peer,
+                    ComposerDraft {
+                        text: caption.clone(),
+                        selection: (end, end),
+                        ..Default::default()
+                    },
+                );
+            }
+            self.composer_focus_pending = true;
+            ctx.data_mut(|data| data.remove_temp::<usize>(egui::Id::new(("attachment-caption-focus", peer))));
             self.attachments.remove(&peer);
             self.attachment_captions.remove(&peer);
             self.attachment_options.remove(&peer);
@@ -24109,6 +24942,8 @@ impl CacheChat {
                         .collect(),
                 });
                 self.sending_closed_edit_draft = None;
+                self.composer_focus_pending = true;
+                ctx.data_mut(|data| data.remove_temp::<usize>(egui::Id::new(("attachment-caption-focus", peer))));
                 // The upload leaves the box: the queue now lives in the
                 // optimistic chat bubbles until the session confirms it.
                 self.attachments.remove(&peer);
@@ -31564,7 +32399,8 @@ impl CacheChat {
         let mut open = None;
         let mut chat_action_confirmation = None;
         let open_fixture_context_menu =
-            self.chat_context_actions_fixture && self.chat_context_menu_preview_pending;
+            (self.chat_context_actions_fixture || self.mute_durations_fixture)
+            && self.chat_context_menu_preview_pending;
         self.chat_context_menu_preview_pending = false;
 
         let widgets = &mut ui.visuals_mut().widgets;
@@ -32044,30 +32880,28 @@ impl CacheChat {
                             }
                         }
 
-                        if self.mute_durations_fixture && self.peer == Some(row.id) {
-                            let popup_id = egui::Popup::default_response_id(&response);
-                            egui::Popup::open_id(ui.ctx(), popup_id);
-                        }
-                        if self.connected
+                        if self.live || self.connected
                             || self.mute_durations_fixture
                             || self.read_state_menu_fixture
                             || self.chat_context_actions_fixture
                         {
                             let connected = self.connected;
                             let context_preview = self.chat_context_actions_fixture;
+                            let show_actions = self.live || connected || context_preview;
+                            let mute_preview = self.mute_durations_fixture;
                             let context_peer = row.id;
-                            let context_title = dialog_title(row).to_owned();
-                            let context_kind = row.kind.clone();
-                            let preview_context_menu =
-                                open_fixture_context_menu && row.id == 901;
+                            let context_title = dialog_title(row);
+                            let context_kind = row.kind.as_str();
+                            let preview_context_menu = open_fixture_context_menu
+                                && if mute_preview { self.peer == Some(row.id) } else { row.id == 901 };
                             crate::widgets::menu(ui, &response, preview_context_menu, |items| {
-                                if connected || self.read_state_menu_fixture || context_preview {
+                                if show_actions || self.read_state_menu_fixture {
                                     let (icon, label) = if row.unread > 0 {
                                         (Icon::Read, "Marcar como lida")
                                     } else {
                                         (Icon::Unread, "Marcar como não lida")
                                     };
-                                    if items.item(icon, label) && connected {
+                                    if items.item_enabled(icon, label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
                                         let request = if row.unread > 0 {
                                             Request::Read(row.id)
                                         } else {
@@ -32076,7 +32910,7 @@ impl CacheChat {
                                         let _ = self.request.send(request);
                                     }
                                 }
-                                if connected || context_preview {
+                                if show_actions {
                                     let archive_label = if row.archived {
                                         "Desarquivar"
                                     } else {
@@ -32087,7 +32921,12 @@ impl CacheChat {
                                     } else {
                                         Icon::Archive
                                     };
-                                    if items.item(archive_icon, archive_label) && connected {
+                                    if items.item_enabled(
+                                        archive_icon,
+                                        archive_label,
+                                        connected,
+                                        OFFLINE_CHAT_ACTIONS_HINT,
+                                    ) {
                                         let _ = self.request.send(Request::Archive {
                                             peer: row.id,
                                             archived: !row.archived,
@@ -32095,48 +32934,15 @@ impl CacheChat {
                                     }
                                     let pin_label = if row.pinned { "Desafixar" } else { "Fixar" };
                                     let pin_icon = if row.pinned { Icon::Unpin } else { Icon::Pin };
-                                    if items.item(pin_icon, pin_label) && connected {
+                                    if items.item_enabled(pin_icon, pin_label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
                                         let _ = self.request.send(Request::PinDialog {
                                             peer: row.id,
                                             pinned: !row.pinned,
                                         });
                                     }
                                 }
-                                if row.muted {
-                                    if items.item(Icon::Unmute, "Ativar som") && connected {
-                                        let _ = self.request.send(Request::Mute {
-                                            peer: row.id,
-                                            mute_until: 0,
-                                        });
-                                    }
-                                } else {
-                                    let mut mute_until = None;
-                                    items.submenu("Silenciar por", |ui| {
-                                        for (label, until) in [
-                                            ("1 hora", mute_until_after(60 * 60)),
-                                            ("8 horas", mute_until_after(8 * 60 * 60)),
-                                            ("2 dias", mute_until_after(2 * 24 * 60 * 60)),
-                                            ("Para sempre", i32::MAX),
-                                        ] {
-                                            if ui
-                                                .add_enabled(connected, egui::Button::new(label))
-                                                .clicked()
-                                            {
-                                                mute_until = Some(until);
-                                                ui.close();
-                                            }
-                                        }
-                                        if !connected {
-                                            ui.separator();
-                                            ui.weak("Conecte-se para alterar notificações");
-                                        }
-                                    });
-                                    if let Some(mute_until) = mute_until {
-                                        let _ = self.request.send(Request::Mute {
-                                            peer: row.id,
-                                            mute_until,
-                                        });
-                                    }
+                                if show_actions || mute_preview {
+                                    dialog_notification_menu(items, row, connected, &self.request);
                                 }
                                 if connected || context_preview {
                                     items.separator();
@@ -32145,13 +32951,13 @@ impl CacheChat {
                                     {
                                         chat_action_confirmation = Some(ChatActionConfirmation {
                                             peer: context_peer,
-                                            title: context_title.clone(),
-                                            kind: context_kind.clone(),
+                                            title: context_title.to_owned(),
+                                            kind: context_kind.to_owned(),
                                             action: ChatListAction::ClearHistory,
                                         });
                                     }
                                     if context_kind != "saved" {
-                                        let (icon, label) = match context_kind.as_str() {
+                                        let (icon, label) = match context_kind {
                                             "group" | "supergroup" => {
                                                 (Icon::Leave, "Sair do grupo")
                                             }
@@ -32162,8 +32968,8 @@ impl CacheChat {
                                             chat_action_confirmation =
                                                 Some(ChatActionConfirmation {
                                                     peer: context_peer,
-                                                    title: context_title,
-                                                    kind: context_kind,
+                                                    title: context_title.to_owned(),
+                                                    kind: context_kind.to_owned(),
                                                     action: ChatListAction::DeleteChat,
                                                 });
                                         }
@@ -32874,7 +33680,9 @@ impl CacheChat {
         if let Some(id) = edit_folder {
             self.open_folder_editor(id);
         }
-        if !self.archived && self.search.is_empty() && self.dialogs.iter().any(|row| row.archived) {
+        if !self.archived && self.search.is_empty()
+            && let Some((archived, local_unread, heart)) = archive_preview(&self.dialogs)
+        {
             let (rect, response) = ui.allocate_exact_size(
                     vec2(ui.available_width(), metrics.dialog_row_height),
                     egui::Sense::click(),
@@ -32897,20 +33705,17 @@ impl CacheChat {
             );
             let unread = crate::rich_text::archived_badge_count(
                 self.archived_unread_server,
-                crate::rich_text::archived_unread_count(&self.dialogs),
+                local_unread,
             )
             .min(i32::MAX as usize) as i32;
             let unread_width =
                 crate::widgets::badge_width(ui.painter(), unread).map_or(0.0, |w| w + 5.0);
-            let heart = self.dialogs.iter().any(|row| row.archived && row.unread_reactions > 0);
             let badges_width =
                 10.0 + unread_width + if heart { 18.0 + 5.0 } else { 0.0 };
             // tdesktop lists the archived chats by recency, unread ones highlighted.
-            let mut archived: Vec<_> = self.dialogs.iter().filter(|row| row.archived).collect();
-            archived.sort_by_key(|row| std::cmp::Reverse(row.last_date));
             let font = appearance::themed_font(ui.ctx(), appearance::STYLE_DIALOG_PREVIEW);
             let mut parts = Vec::new();
-            for (i, row) in archived.iter().take(12).enumerate() {
+            for (i, row) in archived.iter().enumerate() {
                 if i > 0 {
                     parts.push((", ", font.clone(), colors.dialogs_text_fg));
                 }
@@ -32943,7 +33748,8 @@ impl CacheChat {
         let mut open = None;
         let mut chat_action_confirmation = None;
         let open_fixture_context_menu =
-            self.chat_context_actions_fixture && self.chat_context_menu_preview_pending;
+            (self.chat_context_actions_fixture || self.mute_durations_fixture)
+            && self.chat_context_menu_preview_pending;
         self.chat_context_menu_preview_pending = false;
         // tdesktop's list scrollbar: a `historyScrollBarBg` handle, thin while idle.
         let widgets = &mut ui.visuals_mut().widgets;
@@ -33423,30 +34229,28 @@ impl CacheChat {
                             theme,
                         );
                     }
-                    if self.mute_durations_fixture && self.peer == Some(row.id) {
-                        let popup_id = egui::Popup::default_response_id(&response);
-                        egui::Popup::open_id(ui.ctx(), popup_id);
-                    }
-                    if self.connected
+                    if self.live || self.connected
                         || self.mute_durations_fixture
                         || self.read_state_menu_fixture
                         || self.chat_context_actions_fixture
                     {
                         let connected = self.connected;
                         let context_preview = self.chat_context_actions_fixture;
+                        let show_actions = self.live || connected || context_preview;
+                        let mute_preview = self.mute_durations_fixture;
                         let context_peer = row.id;
-                        let context_title = dialog_title(row).to_owned();
-                        let context_kind = row.kind.clone();
-                        let preview_context_menu =
-                            open_fixture_context_menu && row.id == 901;
+                        let context_title = dialog_title(row);
+                        let context_kind = row.kind.as_str();
+                        let preview_context_menu = open_fixture_context_menu
+                            && if mute_preview { self.peer == Some(row.id) } else { row.id == 901 };
                         crate::widgets::menu(ui, &response, preview_context_menu, |items| {
-                            if connected || self.read_state_menu_fixture || context_preview {
+                            if show_actions || self.read_state_menu_fixture {
                                 let (icon, label) = if row.unread > 0 {
                                     (Icon::Read, "Marcar como lida")
                                 } else {
                                     (Icon::Unread, "Marcar como não lida")
                                 };
-                                if items.item(icon, label) && connected {
+                                if items.item_enabled(icon, label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
                                     let request = if row.unread > 0 {
                                         Request::Read(row.id)
                                     } else {
@@ -33455,7 +34259,7 @@ impl CacheChat {
                                     let _ = self.request.send(request);
                                 }
                             }
-                            if connected || context_preview {
+                            if show_actions {
                                 let archive_label = if row.archived {
                                     "Desarquivar"
                                 } else {
@@ -33466,7 +34270,12 @@ impl CacheChat {
                                 } else {
                                     Icon::Archive
                                 };
-                                if items.item(archive_icon, archive_label) && connected {
+                                if items.item_enabled(
+                                    archive_icon,
+                                    archive_label,
+                                    connected,
+                                    OFFLINE_CHAT_ACTIONS_HINT,
+                                ) {
                                     let _ = self.request.send(Request::Archive {
                                         peer: row.id,
                                         archived: !row.archived,
@@ -33474,48 +34283,15 @@ impl CacheChat {
                                 }
                                 let pin_label = if row.pinned { "Desafixar" } else { "Fixar" };
                                 let pin_icon = if row.pinned { Icon::Unpin } else { Icon::Pin };
-                                if items.item(pin_icon, pin_label) && connected {
+                                if items.item_enabled(pin_icon, pin_label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
                                     let _ = self.request.send(Request::PinDialog {
                                         peer: row.id,
                                         pinned: !row.pinned,
                                     });
                                 }
                             }
-                            if row.muted {
-                                if items.item(Icon::Unmute, "Ativar som") && connected {
-                                    let _ = self.request.send(Request::Mute {
-                                        peer: row.id,
-                                        mute_until: 0,
-                                    });
-                                }
-                            } else {
-                                let mut mute_until = None;
-                                items.submenu("Silenciar por", |ui| {
-                                    for (label, until) in [
-                                        ("1 hora", mute_until_after(60 * 60)),
-                                        ("8 horas", mute_until_after(8 * 60 * 60)),
-                                        ("2 dias", mute_until_after(2 * 24 * 60 * 60)),
-                                        ("Para sempre", i32::MAX),
-                                    ] {
-                                        if ui
-                                            .add_enabled(connected, egui::Button::new(label))
-                                            .clicked()
-                                        {
-                                            mute_until = Some(until);
-                                            ui.close();
-                                        }
-                                    }
-                                    if !connected {
-                                        ui.separator();
-                                        ui.weak("Conecte-se para alterar notificações");
-                                    }
-                                });
-                                if let Some(mute_until) = mute_until {
-                                    let _ = self.request.send(Request::Mute {
-                                        peer: row.id,
-                                        mute_until,
-                                    });
-                                }
+                            if show_actions || mute_preview {
+                                dialog_notification_menu(items, row, connected, &self.request);
                             }
                             if connected || context_preview {
                                 items.separator();
@@ -33524,13 +34300,13 @@ impl CacheChat {
                                 {
                                     chat_action_confirmation = Some(ChatActionConfirmation {
                                         peer: context_peer,
-                                        title: context_title.clone(),
-                                        kind: context_kind.clone(),
+                                        title: context_title.to_owned(),
+                                        kind: context_kind.to_owned(),
                                         action: ChatListAction::ClearHistory,
                                     });
                                 }
                                 if context_kind != "saved" {
-                                    let (icon, label) = match context_kind.as_str() {
+                                    let (icon, label) = match context_kind {
                                         "group" | "supergroup" => {
                                             (Icon::Leave, "Sair do grupo")
                                         }
@@ -33540,8 +34316,8 @@ impl CacheChat {
                                     if items.danger(icon, label) {
                                         chat_action_confirmation = Some(ChatActionConfirmation {
                                             peer: context_peer,
-                                            title: context_title,
-                                            kind: context_kind,
+                                            title: context_title.to_owned(),
+                                            kind: context_kind.to_owned(),
                                             action: ChatListAction::DeleteChat,
                                         });
                                     }
@@ -33567,17 +34343,150 @@ impl CacheChat {
         }
     }
 
-    /// The ⋯ items for an open chat, as in tdesktop's conversation menu:
-    /// mute, search, then the destructive actions behind confirmations. The
-    /// sync item stays at the bottom for the connectivity controls.
+    /// Explicit menu and avatar actions always open the profile. The title,
+    /// sidebar button and keyboard shortcut also allow closing it.
+    fn show_peer_info(&mut self, can_open_info: bool, toggle: bool) {
+        self.info_menu_open = false;
+        if can_open_info {
+            self.info_modal = false;
+            self.info_open = !toggle || !self.info_open;
+        } else {
+            self.info_open = false;
+            self.info_modal = !toggle || !self.info_modal;
+        }
+    }
+
+    fn chat_header_menu(&mut self, menu: &egui::Response, dialog: Option<&DialogRow>, can_open_info: bool) {
+        let mut open = self.chat_menu_open;
+        if menu.clicked() {
+            open = !open;
+        }
+        let progress = if menu.ctx.global_style().animation_time > 0.0 {
+            crate::motion::menu_progress(&menu.ctx, menu.id.with("chat-reveal"), open)
+        } else {
+            1.0
+        };
+        let anchor = menu.rect.center();
+        // Rows fill the available width, so without a width egui's sizing pass
+        // stretches the menu to `default_area_size` (600px) and, in a narrow
+        // window, pushes it off the left edge.
+        let margin = egui::Frame::menu(&menu.ctx.global_style()).total_margin().sum().x;
+        egui::Popup::menu(menu)
+            .align(egui::RectAlign::BOTTOM_END)
+            .width(210.0 + margin)
+            .open_bool(&mut open)
+            .frame(egui::Frame::NONE)
+            .show(|ui| {
+                // The area's max rect is where egui actually placed the menu
+                // this frame, after flipping or clamping it to the window. The
+                // clip also keeps rows that are not revealed yet from taking clicks.
+                if progress < 1.0 {
+                    ui.shrink_clip_rect(photo_menu::directional_reveal_rect(ui.max_rect(), anchor, progress));
+                }
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    if let Some(dialog) = dialog {
+                        if let Some(confirmation) = self.chat_menu_contents(ui, dialog, Some(can_open_info)) {
+                            self.confirm_chat_action = Some(confirmation);
+                            self.confirm_chat_action_pending = true;
+                        }
+                    } else {
+                        self.chat_menu_sync_item(ui);
+                    }
+                });
+            });
+        self.chat_menu_open = open;
+    }
+
     fn chat_menu_contents(
         &mut self,
         ui: &mut Ui,
         dialog: &DialogRow,
+        header_info: Option<bool>,
     ) -> Option<ChatActionConfirmation> {
         ui.set_min_width(210.0);
         let connected = self.connected;
         let mut confirmation = None;
+        if dialog.kind != "saved" && dialog.muted {
+            if drawer_row(
+                ui,
+                "cm-sound-on",
+                Icon::Unmute,
+                "Ativar som",
+                connected,
+                None,
+                false,
+                1.0,
+                None,
+            )
+            .clicked()
+            {
+                let _ = self.request.send(Request::Mute {
+                    peer: dialog.id,
+                    mute_until: 0,
+                });
+                ui.close();
+            }
+        } else if dialog.kind != "saved" {
+            let mut mute_until = None;
+            ui.menu_button("Silenciar por", |ui| {
+                for (id, icon, label, until) in [
+                    ("cm-mute-1h", Icon::Mute, "1 hora", mute_until_after(60 * 60)),
+                    (
+                        "cm-mute-8h",
+                        Icon::Mute,
+                        "8 horas",
+                        mute_until_after(8 * 60 * 60),
+                    ),
+                    (
+                        "cm-mute-2d",
+                        Icon::Mute,
+                        "2 dias",
+                        mute_until_after(2 * 24 * 60 * 60),
+                    ),
+                    (
+                        "cm-mute-forever",
+                        Icon::Mute,
+                        "Para sempre",
+                        i32::MAX,
+                    ),
+                ] {
+                    if drawer_row(ui, id, icon, label, connected, None, false, 1.0, None)
+                        .clicked()
+                    {
+                        mute_until = Some(until);
+                        ui.close();
+                    }
+                }
+                if !connected {
+                    ui.weak("Conecte-se para alterar notificações");
+                }
+            });
+            if let Some(mute_until) = mute_until {
+                let _ = self.request.send(Request::Mute {
+                    peer: dialog.id,
+                    mute_until,
+                });
+                ui.close();
+            }
+        }
+        if let Some(can_open_info) = header_info {
+            let label = match dialog.kind.as_str() {
+                "group" | "supergroup" => "Ver informações do grupo",
+                "channel" => "Ver informações do canal",
+                _ => "Ver informações",
+            };
+            if drawer_row(ui, "cm-info", Icon::Info, label, true, None, false, 1.0, None).clicked() {
+                self.show_peer_info(can_open_info, false);
+                ui.close();
+            }
+            if can_create_poll(dialog) {
+                let enabled = self.connected && self.sending.is_none() && !matches!(self.composing, Some((_, true)));
+                if drawer_row(ui, "cm-poll", Icon::Poll, "Criar enquete", enabled, None, false, 1.0, None).clicked() {
+                    self.poll_composer = Some(PollComposer::new());
+                    ui.close();
+                }
+            }
+        }
         // tdesktop keeps the wallpaper picker in the chat menu, not the header.
         ui.menu_button("Papel de parede", |ui| {
             if drawer_row(
@@ -33621,89 +34530,7 @@ impl CacheChat {
                 }
             }
         });
-        if drawer_row(
-            ui,
-            "cm-info",
-            Icon::Info,
-            if dialog.kind == "group" || dialog.kind == "supergroup" {
-                "Ver informações do grupo"
-            } else {
-                "Ver informações"
-            },
-            true,
-            None,
-            false,
-            1.0,
-            None,
-        )
-        .clicked()
-        {
-            self.info_open = true;
-            ui.close();
-        }
-        if dialog.muted {
-            if drawer_row(
-                ui,
-                "cm-sound-on",
-                Icon::Unmute,
-                "Ativar som",
-                connected,
-                None,
-                false,
-                1.0,
-                None,
-            )
-            .clicked()
-            {
-                let _ = self.request.send(Request::Mute {
-                    peer: dialog.id,
-                    mute_until: 0,
-                });
-                ui.close();
-            }
-        } else {
-            let mut mute_until = None;
-            ui.menu_button("Silenciar por", |ui| {
-                for (id, icon, label, until) in [
-                    ("cm-mute-1h", Icon::Mute, "1 hora", mute_until_after(60 * 60)),
-                    (
-                        "cm-mute-8h",
-                        Icon::Mute,
-                        "8 horas",
-                        mute_until_after(8 * 60 * 60),
-                    ),
-                    (
-                        "cm-mute-2d",
-                        Icon::Mute,
-                        "2 dias",
-                        mute_until_after(2 * 24 * 60 * 60),
-                    ),
-                    (
-                        "cm-mute-forever",
-                        Icon::Mute,
-                        "Para sempre",
-                        i32::MAX,
-                    ),
-                ] {
-                    if drawer_row(ui, id, icon, label, connected, None, false, 1.0, None)
-                        .clicked()
-                    {
-                        mute_until = Some(until);
-                        ui.close();
-                    }
-                }
-                if !connected {
-                    ui.weak("Conecte-se para alterar notificações");
-                }
-            });
-            if let Some(mute_until) = mute_until {
-                let _ = self.request.send(Request::Mute {
-                    peer: dialog.id,
-                    mute_until,
-                });
-                ui.close();
-            }
-        }
+        ui.separator();
         if dialog.kind != "channel" {
             let clear = drawer_row(
                 ui,
@@ -34516,21 +35343,13 @@ impl CacheChat {
                     ui.scope_id().with("chat-peer-avatar"),
                     egui::Sense::click(),
                 ),
-                if can_open_info {
-                    "Abrir informações"
-                } else {
-                    "Amplie a janela para abrir Informações"
-                },
+                "Abrir informações",
             );
             if avatar.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if avatar.clicked() {
-                if can_open_info {
-                    self.info_open = true;
-                } else {
-                    self.notify("Amplie a janela para mostrar Informações.");
-                }
+                self.show_peer_info(can_open_info, false);
             }
             (avatar_rect.right() - header.left()) + 10.0
         } else if show_back {
@@ -34553,25 +35372,7 @@ impl CacheChat {
             colors.menu_icon_fg,
             true,
         );
-        if menu.clicked() {
-            self.chat_menu_open = !self.chat_menu_open;
-        }
-        let mut chat_menu_open = self.chat_menu_open;
-        let mut chat_menu_confirmation = None;
-        egui::Popup::menu(&menu)
-            .open_bool(&mut chat_menu_open)
-            .show(|ui| {
-                if let Some(dialog) = selected_dialog.as_ref() {
-                    chat_menu_confirmation = self.chat_menu_contents(ui, dialog);
-                } else {
-                    self.chat_menu_sync_item(ui);
-                }
-            });
-        self.chat_menu_open = chat_menu_open;
-        if let Some(confirmation) = chat_menu_confirmation {
-            self.confirm_chat_action = Some(confirmation);
-            self.confirm_chat_action_pending = true;
-        }
+        self.chat_header_menu(&menu, selected_dialog.as_ref(), can_open_info);
         right_edge = menu_rect.left() - 2.0;
 
         let search_open = self.search_open && self.connected && self.peer.is_some();
@@ -34684,11 +35485,7 @@ impl CacheChat {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if title_resp.clicked() {
-                if can_open_info {
-                    self.info_open = !self.info_open;
-                } else {
-                    self.notify("Amplie a janela para mostrar Informações.");
-                }
+                self.show_peer_info(can_open_info, true);
             }
         }
 
@@ -35076,30 +35873,71 @@ impl CacheChat {
         }
 
         let tab = self.info_media_tab;
-        self.load_shared_media(peer, tab);
+        self.load_shared_media(peer, tab, false);
         let key = (peer, tab);
-        let remote = self.shared_media.get(&key).cloned();
-        let mut cached_rows = self
-            .history
-            .iter()
-            .filter(|row| row.peer_id == peer && tab.includes(row))
-            .cloned()
-            .collect::<Vec<_>>();
-        cached_rows.reverse();
-        let rows = remote
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .cloned()
-            .unwrap_or_else(|| cached_rows.clone());
+        // The gallery is moved out for the frame and put back below, so its
+        // rows are lent to the painters instead of cloned.
+        let mut remote = self.shared_media.remove(&key);
+        let loaded = remote.as_ref().is_some_and(|list| list.loaded);
+        let error = remote.as_ref().and_then(|list| list.error.clone());
+        let done = remote.as_ref().is_some_and(|list| list.done);
+        // Until the first page arrives, the chat's loaded history stands in.
+        let cached_rows = if loaded {
+            Vec::new()
+        } else {
+            self.history
+                .iter()
+                .rev()
+                .filter(|row| row.peer_id == peer && tab.includes(row))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut fallback_grid = None;
+        let (rows, grid) = match remote.as_mut() {
+            Some(list) if loaded => (&list.rows, &mut list.grid),
+            _ => (&cached_rows, &mut fallback_grid),
+        };
         let pending = self.shared_media_pending.contains_key(&key);
+        let action = self.shared_media_rows(ui, peer, tab, rows, grid, colors, loaded, pending, error, done);
+        if let Some(list) = remote {
+            self.shared_media.insert(key, list);
+        }
+        match action {
+            Some(PageAction::Retry) => {
+                if let Some(list) = self.shared_media.get_mut(&key) {
+                    list.error = None;
+                }
+                self.load_shared_media(peer, tab, true);
+            }
+            Some(PageAction::More) => self.load_shared_media(peer, tab, true),
+            None => {}
+        }
+    }
 
-        if pending && !rows.is_empty() {
+    /// Body of `shared_media_section`: status, rows, and the paging footer.
+    /// Paging is returned, not started, since the gallery is out of its map.
+    #[allow(clippy::too_many_arguments)]
+    fn shared_media_rows(
+        &mut self,
+        ui: &mut Ui,
+        peer: i64,
+        tab: SharedMediaTab,
+        rows: &[MessageRow],
+        grid: &mut Option<media_grid::GridLayout>,
+        colors: crate::theme::Palette,
+        loaded: bool,
+        pending: bool,
+        error: Option<String>,
+        done: bool,
+    ) -> Option<PageAction> {
+        if pending && !loaded && !rows.is_empty() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Atualizando mídia…");
             });
         }
-        if let Some(Err(error)) = remote.as_ref() {
+        // First-page failure; later failures show in the footer, under rows.
+        if let Some(error) = error.as_ref().filter(|_| !loaded) {
             let message = if rows.is_empty() {
                 format!("Mídia indisponível: {error}")
             } else {
@@ -35107,13 +35945,12 @@ impl CacheChat {
             };
             ui.colored_label(colors.dialogs_text_fg, message);
             if ui.button("Tentar novamente").clicked() {
-                self.shared_media.remove(&key);
-                self.load_shared_media(peer, tab);
+                return Some(PageAction::Retry);
             }
         }
 
         if rows.is_empty() {
-            if pending || (remote.is_none() && self.pending) {
+            if pending || (!loaded && self.pending) {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(if pending {
@@ -35122,24 +35959,39 @@ impl CacheChat {
                         "Carregando histórico…"
                     });
                 });
-            } else if matches!(remote.as_ref(), Some(Ok(_))) {
+            } else if loaded {
                 ui.label("Nenhum item encontrado.");
-            } else if remote.is_none() && self.more {
+            } else if error.is_none() && self.more {
                 ui.label("Nenhuma mídia nesta parte do histórico.");
-            } else if remote.is_none() {
+            } else if error.is_none() {
                 ui.label("Nenhuma mídia no histórico carregado.");
             }
-            return;
+            return None;
         }
 
         // Photos and GIFs fill a 3-column tile grid, as in tdesktop; the
         // other tabs keep their list rows.
         if matches!(tab, SharedMediaTab::Photos | SharedMediaTab::Videos | SharedMediaTab::Gifs) {
-            self.shared_media_grid(ui, peer, tab, &rows, colors);
-            return;
+            self.shared_media_grid(ui, peer, tab, rows, grid, colors);
+        } else {
+            self.shared_media_list(ui, peer, tab, rows, colors);
         }
+        if !loaded || done {
+            return None;
+        }
+        shared_media_footer(ui, colors, pending, error)
+    }
 
-        for row in &rows {
+    /// Non-grid tabs (files, links, music, voice, pinned) as list rows.
+    fn shared_media_list(
+        &mut self,
+        ui: &mut Ui,
+        peer: i64,
+        tab: SharedMediaTab,
+        rows: &[MessageRow],
+        colors: crate::theme::Palette,
+    ) {
+        for row in rows {
             let (rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 52.0), egui::Sense::hover());
             let response = ui.interact(
@@ -35220,52 +36072,92 @@ impl CacheChat {
         }
     }
 
-    /// Photos and GIFs as a 3-column square tile grid, as in tdesktop's
-    /// shared media, with the date shown on hover.
+    /// Photos, videos and GIFs as a 3-column square tile grid grouped by local
+    /// month and year (newest first), with the date shown on hover. The whole
+    /// height is reserved up front and only the tile lines intersecting the
+    /// clip rect are painted or asked for thumbnails, so the surrounding
+    /// scroll area keeps owning scrolling and footer-based pagination.
     fn shared_media_grid(
         &mut self,
         ui: &mut Ui,
         peer: i64,
         tab: SharedMediaTab,
         rows: &[MessageRow],
+        grid: &mut Option<media_grid::GridLayout>,
         colors: crate::theme::Palette,
     ) {
-        let gap = 2.0;
-        let tile = ((ui.available_width() - 2.0 * gap) / 3.0).max(48.0);
+        use media_grid::{build_layout, center_crop_uv, duration_label, local_month_key, month_title};
+
+        // Pages invalidate the layout on merge. Ordinary scroll frames only
+        // need the visible sections, irrespective of the number of years loaded.
+        let width = ui.available_width();
+        if grid.as_ref().is_some_and(|layout| layout.tile != media_grid::tile_size(width)) {
+            *grid = None;
+        }
+        let layout = grid.get_or_insert_with(|| {
+            // The fixed gallery header was drawn before this rebuild; paint
+            // once more so its month menu reappears without waiting for input.
+            ui.ctx().request_repaint();
+            let keys: Vec<_> = rows.iter().map(|row| local_month_key(row.date)).collect();
+            build_layout(&keys, width)
+        });
+
+        let jump_id = egui::Id::new(("gallery-month", peer, tab));
+        let mut jump = ui.data_mut(|data| data.remove_temp::<usize>(jump_id));
+        // Inline galleries and offline history have no fixed gallery header.
+        if layout.sections.len() > 1 && (self.info_media_page.is_none() || !self.connected) {
+            jump = gallery_month_menu(ui, layout);
+        }
+
+        let (area, _) = ui.allocate_exact_size(
+            vec2(ui.available_width(), layout.height),
+            egui::Sense::hover(),
+        );
+        if let Some(section) = jump.and_then(|index| layout.sections.get(index)) {
+            let target = Rect::from_min_size(
+                area.min + vec2(0.0, section.header_top),
+                vec2(area.width(), media_grid::HEADER_HEIGHT),
+            );
+            ui.scroll_to_rect(target, Some(egui::Align::TOP));
+        }
+
+        let clip = ui.clip_rect();
+        let (top, bottom) = (clip.top() - area.top(), clip.bottom() - area.top());
+        let header_font = appearance::themed_font(ui.ctx(), appearance::STYLE_DIALOG_NAME);
+        let small_font = appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL);
         let mut opened = None;
-        for chunk in rows.chunks(3) {
-            ui.horizontal(|ui| {
-                for row in chunk {
-                    let (rect, _) =
-                        ui.allocate_exact_size(vec2(tile, tile), egui::Sense::hover());
+        for section in &layout.sections[layout.visible_sections(top, bottom)] {
+            ui.painter().text(
+                area.min + vec2(4.0, section.header_top + media_grid::HEADER_HEIGHT - 6.0),
+                Align2::LEFT_BOTTOM,
+                month_title(section.key),
+                header_font.clone(),
+                colors.window_fg,
+            );
+            for line in layout.visible_lines(section, top, bottom) {
+                let first = section.rows.start + line * media_grid::COLUMNS;
+                let last = (first + media_grid::COLUMNS).min(section.rows.end);
+                for index in first..last {
+                    let row = &rows[index];
+                    let (x, y) = layout.tile_rect_min(section, index);
+                    let rect = Rect::from_min_size(
+                        area.min + vec2(x, y),
+                        vec2(layout.tile, layout.tile),
+                    );
                     let response = ui.interact(
                         rect,
                         ui.make_persistent_id(("info-shared-media", peer, row.id)),
                         egui::Sense::click(),
                     );
-                    let texture = shared_media_thumbnail(
-                        ui,
-                        rect,
-                        &mut self.pictures,
-                        &self.request,
-                        row,
-                    );
-                    let hovered = response.hovered();
+                    let texture =
+                        shared_media_thumbnail(ui, rect, &mut self.pictures, &self.request, row);
                     if let Some(texture) = texture {
+                        let size = texture.size_vec2();
+                        let [u0, v0, u1, v1] = center_crop_uv(size.x, size.y);
                         egui::Image::new((texture.id(), rect.size()))
+                            .uv(Rect::from_min_max(pos2(u0, v0), pos2(u1, v1)))
                             .corner_radius(2)
                             .paint_at(ui, rect);
-                        if hovered {
-                            ui.painter()
-                                .rect_filled(rect, 2, colors.msg_date_img_bg);
-                            ui.painter().text(
-                                rect.right_bottom() - vec2(6.0, 5.0),
-                                Align2::RIGHT_BOTTOM,
-                                dialog_date(row.date),
-                                appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL),
-                                colors.msg_date_img_fg,
-                            );
-                        }
                     } else {
                         ui.painter()
                             .rect_filled(rect, 2, colors.shared_media_placeholder_bg);
@@ -35277,6 +36169,31 @@ impl CacheChat {
                             colors.window_active_text_fg,
                         );
                     }
+                    if row.kind == "video" && row.duration > 0 {
+                        let label = duration_label(row.duration);
+                        let galley = ui.painter().layout_no_wrap(
+                            label,
+                            small_font.clone(),
+                            colors.msg_date_img_fg,
+                        );
+                        let badge = Rect::from_min_size(
+                            rect.left_bottom() - vec2(-4.0, galley.size().y + 8.0),
+                            galley.size() + vec2(8.0, 4.0),
+                        );
+                        ui.painter().rect_filled(badge, 4, colors.msg_date_img_bg);
+                        ui.painter()
+                            .galley(badge.min + vec2(4.0, 2.0), galley, colors.msg_date_img_fg);
+                    }
+                    if response.hovered() {
+                        ui.painter().rect_filled(rect, 2, colors.msg_date_img_bg);
+                        ui.painter().text(
+                            rect.right_top() + vec2(-6.0, 5.0),
+                            Align2::RIGHT_TOP,
+                            dialog_date(row.date),
+                            small_font.clone(),
+                            colors.msg_date_img_fg,
+                        );
+                    }
                     if response
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text("Abrir esta mensagem no histórico")
@@ -35285,9 +36202,13 @@ impl CacheChat {
                         opened = Some(row.id);
                     }
                 }
-            });
+            }
         }
         if let Some(id) = opened {
+            if self.info_modal {
+                self.info_modal = false;
+                self.info_menu_open = false;
+            }
             self.navigate_to_message(peer, id, ui.ctx());
         }
     }
@@ -35298,6 +36219,7 @@ impl CacheChat {
         let colors = crate::theme::current(ctx).colors;
         let screen = ctx.content_rect();
         let size = vec2(391.0_f32.min(screen.width() - 24.0), (screen.height() - 78.0).max(200.0));
+        let menu_was_open = self.info_menu_open;
         let modal = egui::Modal::new(egui::Id::new("chat-info-layer"))
             .frame(egui::Frame::new().fill(colors.window_bg).corner_radius(10).inner_margin(0.0))
             .show(ctx, |ui| {
@@ -35305,12 +36227,124 @@ impl CacheChat {
                 ui.set_max_size(size);
                 self.info_panel(ui);
             });
-        if modal.should_close() || self.peer.is_none() {
+        // The first Escape or outside click dismisses only the nested menu.
+        if self.peer.is_none() || (!menu_was_open && modal.should_close()) {
             self.info_modal = false;
+        }
+        if !self.info_modal {
+            self.info_menu_open = false;
+            self.info_media_page = None;
         }
     }
 
+    /// Back arrow, tab title and count (when the index has one), then the
+    /// tab's list in a scroll area of its own per peer and tab. Esc goes back
+    /// to the profile unless a popup or another modal owns the key.
+    fn info_media_page_view(&mut self, ui: &mut Ui, peer: i64, tab: SharedMediaTab) {
+        let theme = crate::theme::current(ui.ctx());
+        let colors = theme.colors;
+        ui.painter().rect_filled(ui.max_rect(), if self.info_modal { 10 } else { 0 }, colors.window_bg);
+        let (header, _) = ui.allocate_exact_size(
+            vec2(ui.available_width(), theme.metrics.top_bar_height),
+            egui::Sense::hover(),
+        );
+        let back = icon_button(
+            ui,
+            Rect::from_center_size(header.left_center() + vec2(27.0, 0.0), vec2(36.0, 36.0)),
+            "info-media-back",
+            Icon::Back,
+            colors.menu_icon_fg,
+            true,
+        )
+        .on_hover_text("Voltar ao perfil");
+        let title = ui.painter().text(
+            header.left_center() + vec2(56.0, 0.0),
+            Align2::LEFT_CENTER,
+            tab.label(),
+            appearance::themed_font(ui.ctx(), appearance::STYLE_DIALOG_NAME_STRONG),
+            colors.window_fg,
+        );
+        if let Some(count) = self.media_count_for(peer, tab) {
+            ui.painter().text(
+                pos2(title.right() + 8.0, header.center().y),
+                Align2::LEFT_CENTER,
+                count.to_string(),
+                appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL),
+                colors.dialogs_text_fg,
+            );
+        }
+        // Keep month navigation available even thousands of photos down.
+        if self.connected
+            && let Some(grid) = self.shared_media.get(&(peer, tab)).and_then(|list| list.grid.as_ref())
+            && grid.sections.len() > 1
+        {
+            let menu_rect = Rect::from_center_size(
+                header.right_center() - vec2(60.0, 0.0), vec2(112.0, 32.0),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(menu_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                if let Some(index) = gallery_month_menu(ui, grid) {
+                    ui.data_mut(|data| data.insert_temp(egui::Id::new(("gallery-month", peer, tab)), index));
+                }
+            });
+        }
+        let ctx = ui.ctx().clone();
+        let layer = ui.layer_id();
+        let escape = !ctx.text_edit_focused()
+            && !egui::Popup::is_any_open(&ctx)
+            && ctx.memory(|memory| memory.top_modal_layer().is_none_or(|top| top == layer))
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if back.clicked() || escape {
+            self.info_media_page = None;
+        }
+        self.info_media_tab = tab;
+        egui::ScrollArea::vertical()
+            .id_salt(("info-media-page", peer, tab))
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
+                    self.shared_media_section(ui, peer, colors, false);
+                });
+            });
+    }
+
+    /// Photo gallery entry that works before (or without) the server's media
+    /// counts; shows the count once the index has one.
+    fn info_gallery_row(&self, ui: &mut Ui, peer: i64, colors: crate::theme::Palette) -> bool {
+        let (row, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 37.5), egui::Sense::click());
+        if response.hovered() {
+            ui.painter().rect_filled(row, 0, colors.window_bg_over);
+        }
+        crate::icons::draw(
+            ui.painter(),
+            pos2(row.left() + 35.0, row.center().y),
+            Icon::Photo,
+            20.0,
+            colors.menu_icon_fg,
+        );
+        let label = match self.media_count_for(peer, SharedMediaTab::Photos) {
+            Some(count) if count > 0 => format!("{count} {}", if count == 1 { "foto" } else { "fotos" }),
+            _ => "Galeria de fotos".to_owned(),
+        };
+        ui.painter().text(
+            pos2(row.left() + 78.0, row.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            appearance::themed_font(ui.ctx(), appearance::STYLE_DIALOG_PREVIEW),
+            colors.window_fg,
+        );
+        response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    }
+
     fn info_panel(&mut self, ui: &mut Ui) {
+        // tdesktop's shared-media section page, shared by both profile styles.
+        if let Some(tab) = self.info_media_page
+            && let Some(peer) = self.peer.filter(|peer| self.dialogs.iter().any(|row| row.id == *peer))
+        {
+            self.info_media_page_view(ui, peer, tab);
+            return;
+        }
         if crate::theme::is_visual_v2(ui.ctx()) {
             self.info_panel_v2(ui);
             return;
@@ -35332,62 +36366,19 @@ impl CacheChat {
         if self.connected && has_members && self.group_members_requested.insert(dialog.id) {
             let _ = self.request.send(Request::GroupMembers(dialog.id));
         }
-        ui.painter().rect_filled(ui.max_rect(), 0, colors.window_bg);
-
-        // tdesktop's shared-media section page: back arrow + title, then the list.
-        if let Some(tab) = self.info_media_page {
-            let (header, _) = ui.allocate_exact_size(
-                vec2(ui.available_width(), theme.metrics.top_bar_height),
-                egui::Sense::hover(),
-            );
-            let back = icon_button(
-                ui,
-                Rect::from_center_size(header.left_center() + vec2(27.0, 0.0), vec2(36.0, 36.0)),
-                "info-media-back",
-                Icon::Back,
-                colors.menu_icon_fg,
-                true,
-            );
-            ui.painter().text(
-                header.left_center() + vec2(56.0, 0.0),
-                Align2::LEFT_CENTER,
-                tab.label(),
-                appearance::themed_font(ui.ctx(), appearance::STYLE_DIALOG_NAME_STRONG),
-                colors.window_fg,
-            );
-            if back.clicked() {
-                self.info_media_page = None;
-            }
-            self.info_media_tab = tab;
-            egui::ScrollArea::vertical()
-                .id_salt(("info-media-page", dialog.id))
-                .show(ui, |ui| {
-                    egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
-                        self.shared_media_section(ui, dialog.id, colors, false);
-                    });
-                });
-            return;
-        }
+        ui.painter().rect_filled(ui.max_rect(), if self.info_modal { 10 } else { 0 }, colors.window_bg);
 
         let info = self.peer_info.get(&dialog.id).cloned();
         let channel = info.as_ref().is_some_and(|info| info.kind == "channel" && !info.is_group);
         let can_manage = info.as_ref().is_some_and(|info| info.can_manage);
         let avatar_photo = self.request_avatar(&dialog);
-        let mut members = self.group_members.get(&dialog.id).cloned().unwrap_or_default();
-        // tdesktop sorts the list by last seen: the account (in use) and the
-        // online members first, then the most recently seen.
-        let now = chrono::Utc::now().timestamp();
-        members.sort_by_key(|member| member_visibility_order(member, now));
-        let member_avatars: Vec<Option<TextureHandle>> = members
-            .iter()
-            .map(|member| {
-                member
-                    .photo_id
-                    .as_deref()
-                    .and_then(|id| id.parse::<i64>().ok())
-                    .and_then(|photo| self.request_avatar_photo(member.id, photo))
-            })
-            .collect();
+        // Borrowed out of the map for this frame (put back below) instead of
+        // cloned; sorted in place only when a presence change or an expired
+        // "online" broke tdesktop's last-seen order.
+        let loaded_members = self.group_members.remove(&dialog.id);
+        let members_loaded = loaded_members.is_some();
+        let mut members = loaded_members.unwrap_or_default();
+        prepare_member_list(ui.ctx(), &mut members);
 
         let mut close_clicked = false;
         let mut mute_clicked = false;
@@ -35410,7 +36401,12 @@ impl CacheChat {
                 let (cover, _) = ui.allocate_exact_size(vec2(width, 229.0), egui::Sense::hover());
                 let p = ui.painter().clone();
                 let p = &p;
-                p.rect_filled(cover, 0, colors.window_bg_over);
+                let rounding = if self.info_modal && cover.top() >= ui.clip_rect().top() {
+                    egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }
+                } else {
+                    egui::CornerRadius::ZERO
+                };
+                p.rect_filled(cover, rounding, colors.window_bg_over);
                 let close = Rect::from_center_size(cover.right_top() + vec2(-24.0, 20.0), vec2(32.0, 32.0));
                 close_clicked = icon_button(ui, close, "close-chat-info", Icon::Close, colors.menu_icon_fg, true)
                     .clicked();
@@ -35465,10 +36461,12 @@ impl CacheChat {
                     if group_like { (Icon::Leave, "Sair") } else { (Icon::More, "Mais") },
                 ];
                 let gap = 8.0;
-                let box_w = ((width - 24.0 - gap * 2.0) / 3.0).max(40.0);
-                for (index, (icon, label)) in buttons.into_iter().enumerate() {
+                let skip = usize::from(dialog.kind == "saved");
+                let count = (buttons.len() - skip) as f32;
+                let box_w = ((width - 24.0 - gap * (count - 1.0)) / count).max(40.0);
+                for (index, (icon, label)) in buttons.into_iter().enumerate().skip(skip) {
                     let rect = Rect::from_min_size(
-                        pos2(cover.left() + 12.0 + index as f32 * (box_w + gap), cover.top() + 161.0),
+                        pos2(cover.left() + 12.0 + (index - skip) as f32 * (box_w + gap), cover.top() + 161.0),
                         vec2(box_w, 52.0),
                     );
                     let response = ui.interact(rect, ui.id().with(("info-action", index)), egui::Sense::click());
@@ -35537,10 +36535,16 @@ impl CacheChat {
                     ui.add_space(8.0);
                 }
 
-                // Shared media rows: icon, "N kind", server counts.
+                // Shared media rows: icon, "N kind", server counts. The photo
+                // gallery stays reachable while the counts are unavailable.
                 let media = info.as_ref().map(|info| info.media.clone()).unwrap_or_default();
-                if !media.is_empty() {
+                {
                     ui.add_space(if details.is_empty() { 8.0 } else { 0.0 });
+                    if !media.iter().any(|count| count.kind == "photo")
+                        && self.info_gallery_row(ui, dialog.id, colors)
+                    {
+                        open_tab = Some(SharedMediaTab::Photos);
+                    }
                     for count in &media {
                         let Some((icon, one, many, tab)) = info_media_row(count.kind) else {
                             continue;
@@ -35599,8 +36603,14 @@ impl CacheChat {
                         font(appearance::STYLE_DIALOG_NAME_STRONG),
                         colors.window_fg,
                     );
-                    for (member, avatar) in members.iter().zip(&member_avatars) {
+                    for member in &members {
                         let (row, response) = ui.allocate_exact_size(vec2(width, 57.0), egui::Sense::click());
+                        if !ui.is_rect_visible(row) {
+                            continue;
+                        }
+                        let avatar = member.photo_id.as_deref()
+                            .and_then(|id| id.parse::<i64>().ok())
+                            .and_then(|photo| self.request_avatar_photo(member.id, photo));
                         let p = ui.painter();
                         if response.hovered() {
                             p.rect_filled(row, 0, colors.window_bg_over);
@@ -35689,6 +36699,9 @@ impl CacheChat {
                     ui.add_space(8.0);
                 }
             });
+        if members_loaded {
+            self.group_members.insert(dialog.id, members);
+        }
 
         if close_clicked {
             if self.info_modal {
@@ -35707,16 +36720,15 @@ impl CacheChat {
             });
         }
         let group_like = has_members || channel || dialog.kind == "group";
-        let mut info_menu_open = self.info_menu_open;
+        let mut info_menu_open = self.info_menu_open && !close_clicked;
         if let Some(response) = middle_clicked.as_ref() {
-            if group_like && !can_manage {
+            if (group_like && !can_manage)
+                || (!group_like && response.rect.left() < ui.max_rect().center().x)
+            {
                 self.info_open = false;
-                self.search_open = true;
-                self.message_search_focus = true;
-            } else if !group_like && response.rect.left() < ui.max_rect().center().x {
-                self.info_open = false;
-                self.search_open = true;
-                self.message_search_focus = true;
+                self.info_modal = false;
+                info_menu_open = false;
+                self.open_message_search();
             } else {
                 info_menu_open = !info_menu_open;
                 self.info_menu_anchor = Some(response.rect);
@@ -35724,19 +36736,19 @@ impl CacheChat {
         }
         if info_menu_open && let Some(anchor) = self.info_menu_anchor {
             let mut confirmation = None;
-            let area = egui::Area::new(ui.id().with("info-more-menu"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(anchor.left_bottom() + vec2(0.0, 4.0))
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::menu(ui.style()).show(ui, |ui| {
-                        confirmation = self.chat_menu_contents(ui, &dialog);
-                    });
+            // Same width as `chat_header_menu`: the justified rows would
+            // otherwise stretch the menu to egui's 600px default area size and
+            // push it past the left edge of a narrow profile modal.
+            let margin = egui::Frame::menu(ui.style()).total_margin().sum().x;
+            egui::Popup::new(ui.id().with("info-more-menu"), ui.ctx().clone(), anchor, ui.layer_id())
+                .kind(egui::PopupKind::Menu)
+                .align(egui::RectAlign::BOTTOM_END)
+                .width(210.0 + margin)
+                .layout(egui::Layout::top_down_justified(egui::Align::Min))
+                .open_bool(&mut info_menu_open)
+                .show(|ui| {
+                    confirmation = self.chat_menu_contents(ui, &dialog, None);
                 });
-            if confirmation.is_some()
-                || (area.response.clicked_elsewhere() && middle_clicked.is_none())
-            {
-                info_menu_open = false;
-            }
             if let Some(confirmation) = confirmation {
                 self.confirm_chat_action = Some(confirmation);
                 self.confirm_chat_action_pending = true;
@@ -35801,6 +36813,7 @@ impl CacheChat {
                 );
                 if close.clicked() {
                     self.info_open = false;
+                    self.info_modal = false;
                 }
 
                 let Some(dialog) = dialog else {
@@ -35845,15 +36858,23 @@ impl CacheChat {
                     .peer_info
                     .get(&dialog.id)
                     .and_then(|info| info.invite_link.clone());
-                let group_members = self.group_members.get(&dialog.id).map(|members| {
-                    members
-                        .iter()
-                        .map(|m| (m.name.clone(), m.rank.clone(), m.creator, m.administrator))
-                        .collect::<Vec<_>>()
-                });
+                // Taken for the frame and put back below, not cloned.
+                let mut group_members = self.group_members.remove(&dialog.id);
+                if let Some(members) = group_members.as_mut() {
+                    prepare_member_list(ui.ctx(), members);
+                }
 
+                // Pinned above the scroll area: the gallery is one click away
+                // without scrolling past a long member list.
+                if self.info_gallery_row(ui, dialog.id, colors) {
+                    self.info_media_page = Some(SharedMediaTab::Photos);
+                }
+                // Each peer and tab (and media sub-tab) keeps its own offset.
+                let tab_state_id = egui::Id::new(("info-panel-v2-tab", dialog.id));
+                let scroll_tab = ui.ctx().data(|d| d.get_temp::<u8>(tab_state_id)).unwrap_or(0);
+                let scroll_media = (scroll_tab == 1).then_some(self.info_media_tab);
                 egui::ScrollArea::vertical()
-                    .id_salt("info-panel-v2-scroll")
+                    .id_salt(("info-panel-v2-scroll", dialog.id, scroll_tab, scroll_media))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // Large centered avatar + name + status
@@ -35917,9 +36938,9 @@ impl CacheChat {
 
                         ui.add_space(14.0);
 
-                        // 3 horizontal action cards (border-radius: 16px)
                         let card_gap = 8.0;
-                        let card_width = ((ui.available_width() - 2.0 * card_gap) / 3.0).max(64.0);
+                        let count = if dialog.kind == "saved" { 2.0 } else { 3.0 };
+                        let card_width = ((ui.available_width() - (count - 1.0) * card_gap) / count).max(64.0);
                         let action_card = |ui: &mut Ui, icon: Icon, label: &str| -> bool {
                             let (rect, resp) = ui.allocate_exact_size(
                                 vec2(card_width, 58.0),
@@ -35954,13 +36975,16 @@ impl CacheChat {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = card_gap;
                             let mute_label = if dialog.muted { "Ativar" } else { "Silenciar" };
-                            if action_card(ui, Icon::Mute, mute_label) {
+                            let mute_icon = if dialog.muted { Icon::Unmute } else { Icon::Mute };
+                            if dialog.kind != "saved" && action_card(ui, mute_icon, mute_label) {
                                 let _ = self.request.send(Request::Mute {
                                     peer: dialog.id,
                                     mute_until: if dialog.muted { 0 } else { i32::MAX },
                                 });
                             }
                             if action_card(ui, Icon::Search, "Buscar") {
+                                self.info_modal = false;
+                                self.info_open = false;
                                 self.open_message_search();
                             }
                             let pin_label = if dialog.pinned { "Desafixar" } else { "Fixar" };
@@ -36027,7 +37051,6 @@ impl CacheChat {
 
                         // Pill tab bar (height: 48px, border-radius: 24px)
                         ui.add_space(12.0);
-                        let tab_state_id = ui.make_persistent_id(("info-panel-v2-tab", dialog.id));
                         let mut active_tab = ui
                             .ctx()
                             .data(|d| d.get_temp::<u8>(tab_state_id))
@@ -36102,7 +37125,7 @@ impl CacheChat {
                             ui.set_width(ui.available_width());
                             if active_tab == 0 {
                                 if let Some(members) = &group_members {
-                                    for (name, rank, creator, admin) in members {
+                                    for online::GroupMember { name, rank, creator, administrator: admin, .. } in members {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 egui::RichText::new(name)
@@ -36140,6 +37163,9 @@ impl CacheChat {
                             }
                         });
                     });
+                if let Some(members) = group_members {
+                    self.group_members.insert(dialog.id, members);
+                }
             });
     }
 
@@ -36215,7 +37241,9 @@ impl CacheChat {
         }
         self.request_peer_presence(selected_dialog.as_ref());
         let title = selected_dialog.as_ref().map_or("Rustgram", dialog_title);
-        let status = if self.connected {
+        let status = if selected_dialog.as_ref().is_some_and(|row| row.kind == "saved") {
+            String::new()
+        } else if self.connected {
             if selected_dialog.as_ref().is_some_and(|row| row.bot) {
                 "bot".to_owned()
             } else if let Some(presence) =
@@ -36305,18 +37333,10 @@ impl CacheChat {
                     ui.scope_id().with("chat-peer-avatar"),
                     egui::Sense::click(),
                 ),
-                if can_open_info {
-                    "Abrir informações"
-                } else {
-                    "Amplie a janela para abrir Informações"
-                },
+                "Abrir informações",
             );
             if avatar.clicked() {
-                if can_open_info {
-                    self.info_open = true;
-                } else {
-                    self.notify("Amplie a janela para mostrar Informações.");
-                }
+                self.show_peer_info(can_open_info, false);
             }
         }
         // tdesktop packs the top-bar buttons: search sits beside info when
@@ -36332,7 +37352,7 @@ impl CacheChat {
         let title_font = appearance::themed_font(ui.ctx(), appearance::STYLE_DIALOG_NAME_STRONG); // tdesktop topBar name: semibold 13px
         list_line(
             ui,
-            header.left_top() + vec2(title_left, 8.0),
+            header.left_top() + vec2(title_left, if status.is_empty() { (header.height() - title_font.size) * 0.5 } else { 8.0 }),
             title_width,
             title,
             title_font.clone(),
@@ -36391,15 +37411,8 @@ impl CacheChat {
                 .interact(title_area, ui.scope_id().with("chat-title-info"), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if title_click.clicked() {
-                if can_open_info {
-                    self.info_open = !self.info_open;
-                } else {
-                    self.info_modal = true;
-                }
+                self.show_peer_info(can_open_info, true);
             }
-        }
-        if self.info_modal && !crate::theme::is_visual_v2(ui.ctx()) {
-            self.info_modal_layer(ui.ctx());
         }
         let menu_rect =
             Rect::from_center_size(header.right_center() - vec2(24.0, 0.0), vec2(36.0, 36.0));
@@ -36410,25 +37423,7 @@ impl CacheChat {
         for dy in [-6.0, 0.0, 6.0] {
             ui.painter().circle_filled(menu_rect.center() + vec2(0.0, dy), 2.0, dots);
         }
-        if menu.clicked() {
-            self.chat_menu_open = !self.chat_menu_open;
-        }
-        let mut chat_menu_open = self.chat_menu_open;
-        let mut chat_menu_confirmation = None;
-        egui::Popup::menu(&menu)
-            .open_bool(&mut chat_menu_open)
-            .show(|ui| {
-                if let Some(dialog) = selected_dialog.as_ref() {
-                    chat_menu_confirmation = self.chat_menu_contents(ui, dialog);
-                } else {
-                    self.chat_menu_sync_item(ui);
-                }
-            });
-        self.chat_menu_open = chat_menu_open;
-        if let Some(confirmation) = chat_menu_confirmation {
-            self.confirm_chat_action = Some(confirmation);
-            self.confirm_chat_action_pending = true;
-        }
+        self.chat_header_menu(&menu, selected_dialog.as_ref(), can_open_info);
         if self.peer.is_some() {
             // tdesktop header, right to left: menu, info sidebar, call, search.
             // Wallpaper lives in the chat menu.
@@ -36444,18 +37439,10 @@ impl CacheChat {
                     colors.menu_icon_fg,
                     true,
                 ),
-                if can_open_info {
-                    "Informações (Ctrl+])"
-                } else {
-                    "Amplie a janela para abrir Informações"
-                },
+                "Informações (Ctrl+])",
             );
             if info.clicked() {
-                if can_open_info {
-                    self.info_open = !self.info_open;
-                } else {
-                    self.info_modal = true;
-                }
+                self.show_peer_info(can_open_info, true);
             }
             // Call button on private user chats, like tdesktop.
             // ponytail: no voip stack yet — click notifies; wire a call UI when calls land.
@@ -36694,12 +37681,14 @@ impl CacheChat {
             }
         }
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        self.show_music_mini_player(ui);
+        if !is_v2 {
+            self.show_music_mini_player(ui);
+        }
         if self.history.is_empty() {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             {
                 self.music_queue
-                    .update_visibility(ui.ctx(), None, &[], &[], Rect::NOTHING);
+                    .update_visibility(ui.ctx(), None, &[]);
                 self.animate(ui.ctx(), 0..0);
             }
             ui.label(if self.pending {
@@ -36799,11 +37788,10 @@ impl CacheChat {
             self.layout_message_text_size = self.message_text_size;
             self.layout_large_emoji = self.large_emoji;
             let revealed = &self.revealed_spoilers;
-            let deleted = self
-                .deleted_ids
-                .get(&self.peer.unwrap_or_default())
-                .cloned()
-                .unwrap_or_default();
+            let replies = crate::bubble::ReplyLookup {
+                deleted: self.deleted_ids.get(&self.peer.unwrap_or_default()),
+                previews: Some(&self.reply_previews),
+            };
             let full_rebuild = resize || self.layout.is_empty() || unread_index.is_some();
             let mut rebuild_end = if full_rebuild {
                 self.history.len()
@@ -36856,7 +37844,7 @@ impl CacheChat {
                         self.large_emoji,
                         unread_index,
                         search.as_ref(),
-                        &deleted,
+                        &replies,
                     );
                     measured.push(album.clone());
                     measured
@@ -36876,7 +37864,7 @@ impl CacheChat {
                         self.large_emoji,
                         unread_index,
                         search.as_ref(),
-                        &deleted,
+                        &replies,
                     ));
                     index += 1;
                 }
@@ -36894,48 +37882,6 @@ impl CacheChat {
             for layout in &self.layout {
                 self.offsets
                     .push(self.offsets.last().unwrap() + layout.extent());
-            }
-        }
-        // Reply targets absent from the local store (deleted elsewhere, or
-        // never synced): ask the server once per id so the chip can say
-        // "Mensagem apagada" instead of a generic fallback. Webpage rows
-        // saved before the embed-size fix carry degenerate dims and get
-        // re-described the same way.
-        if self.live && self.connected {
-            let peer = self.peer.unwrap_or_default();
-            let mut ids: Vec<i32> = self
-                .history
-                .iter()
-                .filter(|row| {
-                    row.kind == "text"
-                        && row.duration > 0
-                        && (row.image_w <= 0 || (row.image_w <= 320 && row.image_h <= 320))
-                })
-                .map(|row| row.id)
-                .collect();
-            ids.extend(
-                self.history
-                    .iter()
-                    .filter_map(|row| row.reply_to_id)
-                    .filter(|id| {
-                        // Re-check every reply target: rows cached before the
-                        // original was deleted keep living in the local store.
-                        !self
-                            .deleted_ids
-                            .get(&peer)
-                            .is_some_and(|set| set.contains(id))
-                    }),
-            );
-            ids.retain(|id| self.deleted_pending.insert((peer, *id)));
-            ids.truncate(50);
-            let cooled = self
-                .deleted_cooldown
-                .get(&peer)
-                .is_some_and(|(at, secs)| {
-                    at.elapsed() < std::time::Duration::from_secs(*secs)
-                });
-            if !ids.is_empty() && !cooled {
-                self.request.send(Request::CheckDeleted { peer, ids });
             }
         }
         if self.more && self.pending_jump.is_none() && self.scroll_to_message.is_none()
@@ -37079,6 +38025,25 @@ impl CacheChat {
             let (rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), total), egui::Sense::hover());
             let visible_rows = visible(&self.offsets, viewport.min.y, viewport.max.y);
+            if self.live && self.connected && let Some(peer) = self.peer
+                && !self.deleted_pending.contains(&peer)
+            {
+                let remaining = self.deleted_cooldown.get(&peer)
+                    .map(|(at, secs)| Duration::from_secs(*secs).saturating_sub(at.elapsed()))
+                    .unwrap_or_default();
+                if remaining.is_zero() {
+                    let ids = repair_targets(
+                        &self.history[visible_rows.clone()],
+                        &self.checked_targets,
+                        self.deleted_ids.get(&peer),
+                    );
+                    if !ids.is_empty() && self.request.send(Request::CheckDeleted { peer, ids }).is_ok() {
+                        self.deleted_pending.insert(peer);
+                    }
+                } else {
+                    ui.ctx().request_repaint_after(remaining);
+                }
+            }
             first_visible_date = visible_rows
                 .clone()
                 .filter(|index| !self.layout[*index].is_hidden())
@@ -37094,13 +38059,14 @@ impl CacheChat {
                 .flatten();
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             {
-                self.music_queue.update_visibility(
-                    ui.ctx(),
-                    self.audio_playing.as_ref().map(|(k, _)| *k),
-                    &self.history,
-                    &self.offsets,
-                    viewport,
-                );
+                // V2 keeps the player in the header regardless of scroll position.
+                if !is_v2 {
+                    self.music_queue.update_visibility(
+                        ui.ctx(),
+                        self.audio_playing.as_ref().map(|(k, _)| *k),
+                        &self.history[visible_rows.clone()],
+                    );
+                }
                 let mut animation_end = visible_rows.end;
                 for index in visible_rows.clone() {
                     animation_end = animation_end.max(album_end(&self.history, index));
@@ -37168,7 +38134,8 @@ impl CacheChat {
                         .history
                         .binary_search_by_key(&id, |item| item.id)
                         .ok()
-                        .map(|index| &self.history[index]);
+                        .map(|index| &self.history[index])
+                        .or_else(|| self.reply_previews.get(&id));
                     target
                         .filter(|target| {
                             target.kind == "sticker" || (target.image_w > 0 && target.image_h > 0)
@@ -37300,15 +38267,8 @@ impl CacheChat {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             let mut transcript_hit = false;
             let mut cancel_document_download = None;
-            let mut open_mention = None;
-            let mut open_mention_message = None;
-            let mut masked_confirmation_to_open = None;
+            let mut clicked_link = None;
             let selection_mode = self.selection_active();
-            let deleted = self
-                .deleted_ids
-                .get(&self.peer.unwrap_or_default())
-                .cloned()
-                .unwrap_or_default();
             'targets: for (index, output, has_spoiler) in interaction_targets {
                 let row = &self.history[index];
                 let row_id = row.id;
@@ -37648,18 +38608,7 @@ impl CacheChat {
                         )
                         .clicked()
                     {
-                        if masked_text_url(url, &row.text, &row.entities)
-                            && self.internal_telegram_target(url).is_none()
-                        {
-                            masked_confirmation_to_open = Some(url.clone());
-                            continue;
-                        }
-                        match self.internal_telegram_target(url) {
-                            Some((peer, Some(message))) => open_mention_message = Some((peer, message)),
-                            Some((peer, None)) => open_mention = Some(peer),
-                            None if crate::rich_text::mention_user_id(url).is_some() => {}
-                            None => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
-                        }
+                        clicked_link = Some((url.clone(), masked_text_url(url, &row.text, &row.entities)));
                     }
                 }
                 for (reaction_index, (reaction_rect, emoji)) in output.reactions.iter().enumerate()
@@ -38082,7 +39031,7 @@ impl CacheChat {
             // turns clicks into row toggles, like tdesktop.
             if let (Some(reply_rect), Some(reply_id)) = (output.reply_rect, row.reply_to_id)
                 && self.selection.is_empty()
-                && !deleted.contains(&reply_id)
+                && !self.deleted_ids.get(&key.0).is_some_and(|ids| ids.contains(&reply_id))
                 && appearance::on_hover_text(
                     ui.interact(
                         reply_rect,
@@ -38172,10 +39121,8 @@ impl CacheChat {
                         // including supergroups (which are marked as groups
                         // in PeerInfo but retain channel transport).
                         link: !fixture_select_only && channel,
-                        open_url: !fixture_select_only
-                            && row.web.as_ref().is_some_and(|web| {
-                                web.url.starts_with("https://") || web.url.starts_with("http://")
-                            }),
+                        open_url: !fixture_select_only && preview_url(row).is_some(),
+                        copy_url: !fixture_select_only && !row.protected && preview_url(row).is_some(),
                         forward: !fixture_select_only && !row.protected,
                         report: !fixture_select_only && !row.outgoing && can_report,
                         select: true,
@@ -38236,7 +39183,12 @@ impl CacheChat {
                                 _ => {}
                             }
                         } else if self.connected {
+                            // Following an internal link may replace the history.
+                            let follows_link = matches!(action, photo_menu::Action::OpenUrl);
                             self.photo_action(index, action, ui.ctx());
+                            if follows_link {
+                                break 'targets;
+                            }
                         }
                     }
                     if response.secondary_clicked() && self.connected {
@@ -38244,11 +39196,7 @@ impl CacheChat {
                     }
                     continue;
                 }
-                let web_url = row
-                    .web
-                    .as_ref()
-                    .map(|web| web.url.as_str())
-                    .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
+                let web_url = preview_url(row);
                 response.context_menu(|ui| {
                     if ui.button("Selecionar").clicked() {
                         self.selection.insert(row.id);
@@ -38267,16 +39215,20 @@ impl CacheChat {
                         }
                         ui.close();
                     }
-                    if !row.text.is_empty() && ui.button("Copiar texto").clicked() {
+                    if !row.protected && !row.text.is_empty() && ui.button("Copiar texto").clicked() {
                         ui.ctx()
                             .copy_text(chats::mask_spoilers(&row.text, &row.entities).into_owned());
                         ui.close();
                     }
-                    if let Some(url) = web_url
-                        && ui.button("Abrir link").clicked()
-                    {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                        ui.close();
+                    if let Some(url) = web_url {
+                        if ui.button("Abrir link").clicked() {
+                            clicked_link = Some((url.to_owned(), masked_text_url(url, &row.text, &row.entities)));
+                            ui.close();
+                        }
+                        if !row.protected && ui.button("Copiar endereço do link").clicked() {
+                            ui.ctx().copy_text(url.to_owned());
+                            ui.close();
+                        }
                     }
                 });
             }
@@ -38301,19 +39253,8 @@ impl CacheChat {
             {
                 self.transcript_open = None;
             }
-        if let Some(peer) = open_mention {
-                if self.peer != Some(peer) {
-                    self.open(peer);
-                }
-            }
-            if let Some((peer, message)) = open_mention_message {
-                if self.peer != Some(peer) {
-                    self.open(peer);
-                }
-                self.navigate_to_message(peer, message, ui.ctx());
-            }
-            if let Some(url) = masked_confirmation_to_open {
-                self.ask_before_opening_masked_link(&url);
+            if let Some((url, masked)) = clicked_link {
+                self.follow_message_link(ui.ctx(), url, masked);
             }
             if let Some(url) = self.masked_link_confirmation.clone() {
                 let opening = self.masked_link_confirmation_fresh;
@@ -38487,6 +39428,27 @@ impl CacheChat {
             self.retry_failed_send(peer);
         }
     }
+}
+
+/// Resolve only the quotes and stale web previews that are on screen.
+/// Successful lookups stay checked until the user leaves this conversation.
+fn repair_targets(rows: &[MessageRow], checked: &HashSet<i32>, deleted: Option<&HashSet<i32>>) -> Vec<i32> {
+    let mut ids = Vec::new();
+    for row in rows {
+        let stale = row.kind == "text" && row.duration > 0
+            && (row.image_w <= 0 || (row.image_w <= 320 && row.image_h <= 320));
+        for id in [row.reply_to_id, stale.then_some(row.id)].into_iter().flatten() {
+            if id > 0 && !checked.contains(&id) && !deleted.is_some_and(|set| set.contains(&id))
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+                if ids.len() == 50 {
+                    return ids;
+                }
+            }
+        }
+    }
+    ids
 }
 
 fn visible(offsets: &[f32], top: f32, bottom: f32) -> std::ops::Range<usize> {
@@ -39698,6 +40660,22 @@ impl CacheChat {
 
 impl eframe::App for CacheChat {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some((peer, at, landed)) = self.open_probe
+            && at.elapsed() > Duration::from_millis(50)
+            && self.pictures.pending.is_empty()
+            && (landed || at.elapsed() > Duration::from_secs(10))
+        {
+            self.open_probe = None;
+            rustgram_core::timing::mark(
+                &format!(
+                    "open {peer}: media settled (textures {}, {} MB, re-decodes {})",
+                    self.pictures.entries.len(),
+                    self.pictures.bytes_used() / (1024 * 1024),
+                    self.pictures.redecodes
+                ),
+                at,
+            );
+        }
         self.window_focused = ctx.input(|input| input.viewport().focused).unwrap_or(true);
         match (self.media_viewer.is_some(), self.viewer_fullscreen_restore) {
             (true, None) => {
@@ -39727,7 +40705,7 @@ impl eframe::App for CacheChat {
             .is_ok_and(|handle| matches!(handle.as_raw(), RawDisplayHandle::Wayland(_)));
         #[cfg(target_os = "linux")]
         if self.wayland_backend {
-            self.file_receiver.get_or_init(|| wayland_drop::Receiver::new(frame));
+            self.file_receiver.get_or_init(|| wayland_drop::Receiver::new(frame, ctx));
             if let Some(Some(receiver)) = self.file_receiver.get_mut() {
                 (self.drag_position, self.drag_files) = receiver.poll(ctx, self.peer);
             }
@@ -39805,6 +40783,10 @@ impl eframe::App for CacheChat {
             self.mcp = mcp::autostart(ctx);
         }
         mcp::dispatch(self, ctx);
+        // Keep relative timestamps current even when the desktop is idle.
+        if self.connected {
+            ctx.request_repaint_after(Duration::from_secs(60));
+        }
         self.drive_prefetch(ctx);
         self.advance_fixture_arrivals(ctx);
         if self
@@ -39838,13 +40820,16 @@ impl eframe::App for CacheChat {
             self.selection_anchor = None;
             self.selection_drag = None;
         }
-        let can_use_chat_shortcut = !self.search_open
+        let can_use_chat_shortcut = !self.overlay_owns_shortcuts(ctx)
+            && !self.search_open
             && !self.global_search_open
             && !self.shortcuts_open
             && !self.about_open
             && !self.settings_open
             && !self.drawer_open
             && !self.chat_menu_open
+            && !self.info_menu_open
+            && !self.info_modal
             && !self.wallpaper_menu_open
             && !self.confirm_clear_cache
             && self.confirm_chat_action.is_none()
@@ -39914,6 +40899,8 @@ impl eframe::App for CacheChat {
         if close_chat {
             self.peer = None;
             self.info_open = false;
+            self.info_modal = false;
+            self.info_menu_open = false;
             self.chat_menu_open = false;
         }
         let toggle_night_mode = can_use_global_shortcut
@@ -40237,11 +41224,7 @@ impl eframe::App for CacheChat {
         let toggle_info = can_use_global_shortcut
             && self.consume_shortcut(ui.ctx(), crate::shortcuts::ShortcutAction::ToggleInfo);
         if toggle_info && !self.contacts_open && self.peer.is_some() {
-            if can_open_info {
-                self.info_open = !self.info_open;
-            } else {
-                self.notify("Amplie a janela para mostrar Informações.");
-            }
+            self.show_peer_info(can_open_info, true);
         }
         let visual_v2 = crate::theme::is_visual_v2(ui.ctx());
         let v2_metrics = crate::visual_v2::WebV2Metrics::from_theme(&theme);
@@ -40599,6 +41582,9 @@ impl eframe::App for CacheChat {
                     }
                 }
             }
+        }
+        if self.info_modal {
+            self.info_modal_layer(ui.ctx());
         }
         self.action_windows(ui.ctx());
         self.navigation_drawer(ui.ctx());
@@ -41232,6 +42218,172 @@ mod tests {
     }
 
     #[test]
+    fn header_menu_clicks_open_profile_and_escape_dismisses_menu() {
+        use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
+        // Wide, and so narrow that egui clamps the menu to the window; then
+        // with reduced motion, where it must be usable on its first shown frame.
+        for (width, reduced) in [(1200.0, false), (360.0, false), (600.0, true)] {
+            let ctx = egui::Context::default();
+            if reduced {
+                ctx.global_style_mut(|style| style.animation_time = 0.0);
+            }
+            let mut app = make_visual_v2_test_app(&ctx, false, true);
+            let dialog = super::folder_fixture_dialog(7, "group", "Equipe", 0, false, false, false, 0);
+            let button = Rect::from_center_size(pos2(width - 30.0, 30.0), vec2(36.0, 36.0));
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 720.0));
+            let mut time = 0.0;
+            // Returns the profile entry's centre and whether the reveal clip shows it,
+            // after checking the reveal grows from the menu's real top-right corner.
+            let mut frame = |app: &mut super::CacheChat, events| {
+                time += 1.0 / 60.0;
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events, time: Some(time), ..Default::default()
+                };
+                let mut popup = egui::Id::NULL;
+                let mut output = ctx.run_ui(input, |ui| {
+                    let response = ui.interact(button, ui.id().with("menu"), egui::Sense::click());
+                    popup = egui::Popup::default_response_id(&response);
+                    app.chat_header_menu(&response, Some(&dialog), false);
+                });
+                output.textures_delta.clear();
+                let menu = ctx.memory(|memory| memory.area_rect(popup));
+                output.shapes.into_iter().find_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Ver informações do grupo" => {
+                        let menu = menu.expect("menu rect");
+                        let corner = menu.right_top();
+                        assert!(menu.width() < 260.0 && screen.contains_rect(menu), "{width}: menu {menu:?}");
+                        assert!(shape.clip_rect == screen || (shape.clip_rect.right_top() - corner).length() < 1.0,
+                            "{width}: reveal {:?} not anchored to menu {menu:?}", shape.clip_rect);
+                        let center = text.pos + text.galley.size() * 0.5;
+                        Some((center, shape.clip_rect.contains(center)))
+                    }
+                    _ => None,
+                })
+            };
+            let click = |pos| vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            ];
+            frame(&mut app, vec![]);
+            frame(&mut app, click(button.center()));
+            assert!(app.chat_menu_open);
+            frame(&mut app, vec![Event::Key {
+                key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+            }]);
+            assert!(!app.chat_menu_open);
+            // Let the closed reveal settle back to zero before reopening.
+            for _ in 0..20 {
+                frame(&mut app, vec![]);
+            }
+            frame(&mut app, click(button.center()));
+            let (info, shown) = frame(&mut app, vec![]).expect("profile menu entry");
+            assert!(screen.contains(info), "{width}: entry {info:?} off screen");
+            if reduced {
+                assert!(shown, "reduced motion must not reveal the menu gradually");
+            } else {
+                // The entry sits behind the reveal; a click there must not act on it.
+                assert!(!shown);
+                frame(&mut app, click(info));
+                assert!(!app.info_modal, "{width}: hidden entry took a click");
+                if !app.chat_menu_open {
+                    frame(&mut app, vec![]);
+                    frame(&mut app, click(button.center()));
+                }
+            }
+            let mut settled = None;
+            for _ in 0..20 {
+                settled = frame(&mut app, vec![]);
+            }
+            let (info, shown) = settled.expect("profile menu entry");
+            assert!(shown && screen.contains(info), "{width}: entry {info:?} not revealed");
+            frame(&mut app, vec![Event::PointerMoved(info)]);
+            frame(&mut app, click(info));
+            assert!(app.info_modal && !app.info_open && !app.chat_menu_open, "{width}");
+        }
+    }
+
+    #[test]
+    fn profile_more_menu_fits_modal_and_escape_closes_menu_then_profile() {
+        use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
+        for width in [300.0, 1200.0] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, false, true);
+            app.dialogs = vec![super::folder_fixture_dialog(7, "user", "Ana", 0, false, false, true, 0)];
+            app.peer = Some(7);
+            app.info_modal = true;
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 720.0));
+            let mut time = 0.0;
+            // Returns the centres of the "Mais" action and of a menu row, if drawn.
+            let mut frame = |app: &mut super::CacheChat, events| {
+                time += 1.0 / 60.0;
+                let input = egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    if app.info_modal {
+                        app.info_modal_layer(ui.ctx());
+                    }
+                });
+                output.textures_delta.clear();
+                let center = |label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                });
+                (center("Mais"), center("Limpar histórico"))
+            };
+            let key = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+            let click = |pos| vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            ];
+            // The modal is laid out off screen until its sizing pass settles.
+            for _ in 0..3 {
+                frame(&mut app, vec![]);
+            }
+            let (more, _) = frame(&mut app, vec![]);
+            let more = more.expect("more action");
+            frame(&mut app, vec![Event::PointerMoved(more)]);
+            frame(&mut app, click(more));
+            assert!(app.info_menu_open, "{width}");
+            let (_, row) = frame(&mut app, vec![]);
+            let row = row.expect("menu row");
+            // The menu is the smallest area holding its row; it must keep the
+            // header menu's width and stay inside the window.
+            let menu = ctx
+                .memory(|memory| memory.layer_ids().filter_map(|layer| memory.area_rect(layer.id)).collect::<Vec<_>>())
+                .into_iter()
+                .filter(|rect| rect.contains(row))
+                .min_by(|a, b| a.area().total_cmp(&b.area()))
+                .expect("menu area");
+            assert!(menu.width() < 260.0 && screen.contains_rect(menu), "{width}: menu {menu:?}");
+            frame(&mut app, key(egui::Key::Escape));
+            assert!(!app.info_menu_open && app.info_modal, "{width}: first Escape must close only the menu");
+            frame(&mut app, vec![]);
+            frame(&mut app, key(egui::Key::Escape));
+            assert!(!app.info_modal, "{width}: second Escape must close the profile");
+        }
+    }
+
+    #[test]
+    fn profile_actions_use_one_surface_and_explicit_open_is_idempotent() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        for wide in [false, true] {
+            app.show_peer_info(wide, false);
+            app.show_peer_info(wide, false);
+            assert_eq!((app.info_open, app.info_modal), (wide, !wide));
+            app.show_peer_info(wide, true);
+            assert!(!app.info_open && !app.info_modal);
+            app.show_peer_info(wide, true);
+            assert_eq!((app.info_open, app.info_modal), (wide, !wide));
+        }
+    }
+
+    #[test]
     fn context_menu_reply_requires_loaded_post_permission() {
         let (mut dialog, _, _) = super::pinned_fixture_data();
         assert!(can_reply_in_dialog(Some(&dialog)));
@@ -41344,6 +42496,73 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn visible_gifs_prefetch_two_at_a_time_and_only_once() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (sender, requests) = mpsc::channel();
+        app.request = sender;
+        app.connected = true;
+        app.autoplay = true;
+        app.history = (1..=4)
+            .map(|id| {
+                let mut row = fixture_message(1, id, "", 1_700_000_000 + i64::from(id));
+                row.kind = "gif".into();
+                row.playable = true;
+                row.file_size = 300_000;
+                row
+            })
+            .collect();
+        let prefetched = |requests: &mpsc::Receiver<Request>| {
+            requests
+                .try_iter()
+                .filter_map(|request| match request {
+                    Request::PrefetchClip(key) => Some(key.1),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        app.animate(&ctx, 0..4);
+        assert_eq!(prefetched(&requests), vec![1, 2], "two downloads at once");
+        app.animate(&ctx, 0..4);
+        assert!(prefetched(&requests).is_empty(), "nothing more until one finishes");
+        app.clip_prefetch_inflight -= 1;
+        app.animate(&ctx, 0..4);
+        assert_eq!(prefetched(&requests), vec![3]);
+    }
+
+    #[test]
+    fn switching_chats_stashes_the_outgoing_page_and_restores_it() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        app.peer = Some(1);
+        app.history = (1..=3).map(|id| fixture_message(1, id, "oi", 1_700_000_000 + i64::from(id))).collect();
+        app.history_established = true;
+        app.open(2);
+        assert!(app.page_stashes.contains_key(&1), "the chat being left keeps its page");
+        app.open(1);
+        assert_eq!(app.history.iter().map(|row| row.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!(app.history_established);
+    }
+
+    #[test]
+    fn media_counts_prefer_server_totals_over_local_index() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        app.media_counts.insert(5, vec![("photo".into(), 53), ("document".into(), 2)]);
+        assert_eq!(app.media_count_for(5, SharedMediaTab::Photos), Some(53));
+        let mut info = peer_info_with_online(5, None);
+        info.media = vec![
+            rustgram_core::chats::MediaCount { kind: "photo", count: 1840 },
+            rustgram_core::chats::MediaCount { kind: "file", count: 7 },
+        ];
+        app.peer_info.insert(5, info);
+        assert_eq!(app.media_count_for(5, SharedMediaTab::Photos), Some(1840));
+        assert_eq!(app.media_count_for(5, SharedMediaTab::Files), Some(7));
+        assert_eq!(app.media_count_for(5, SharedMediaTab::Videos), Some(0));
+    }
+
     #[test]
     fn online_count_hides_zero_and_discards_delayed_responses() {
         assert_eq!(positive_online_count(None), None);
@@ -41373,6 +42592,62 @@ mod tests {
         let clear = clear.expect("a non-empty query has a clear button");
         assert!(pill.contains(clear.center()));
         assert!(edit.right() < clear.left());
+    }
+
+    #[test]
+    fn archive_preview_preserves_ties_and_counts_hidden_badges() {
+        let mut dialogs = vec![super::folder_fixture_dialog(99, "user", "outside", 1, false, false, false, 0)];
+        assert!(super::archive_preview(&dialogs).is_none());
+        for id in 1..=30 {
+            let mut row = super::folder_fixture_dialog(id, "user", "chat", 0, true, false, false, id);
+            row.last_date = (id / 4) as _;
+            dialogs.push(row);
+        }
+        dialogs[1].unread = 5;
+        dialogs[1].unread_reactions = 1;
+        let (preview, unread, heart) = super::archive_preview(&dialogs).unwrap();
+        let mut expected: Vec<_> = dialogs.iter().filter(|row| row.archived).collect();
+        expected.sort_by_key(|row| std::cmp::Reverse(row.last_date));
+        assert_eq!(preview.iter().map(|r| r.id).collect::<Vec<_>>(),
+                   expected[..12].iter().map(|r| r.id).collect::<Vec<_>>());
+        assert_eq!(unread, 1);
+        assert!(heart);
+    }
+
+    #[test]
+    fn chat_list_filter_matches_title_username_and_phone_case_insensitively() {
+        let dialogs = vec![
+            super::folder_fixture_dialog(1, "user", "Marina Costa", 0, false, false, false, 3),
+            super::folder_fixture_dialog(2, "user", "Bruno", 0, false, false, false, 2),
+            super::folder_fixture_dialog(3, "group", "Equipe", 0, false, false, false, 1),
+            super::folder_fixture_dialog(4, "user", "Arquivada", 0, true, false, false, 0),
+        ];
+        let contact = |id, username: Option<&str>, phone: Option<&str>| super::actions::Contact {
+            id,
+            title: String::new(),
+            username: username.map(str::to_owned),
+            phone: phone.map(str::to_owned),
+            photo_id: None,
+            presence: None,
+        };
+        let contacts = vec![
+            contact(2, Some("@BrunoDev"), Some("5511987654321")),
+            // A later duplicate must not shadow the first entry, as before.
+            contact(2, None, None),
+            contact(3, Some("equipe"), None),
+        ];
+        let all = super::ChatListFilter::All;
+        let run = |query| super::filter_dialog_indices(&dialogs, &contacts, query, false, None, all);
+        assert_eq!(run(""), [0, 1, 2]);
+        assert_eq!(run("  MARINA "), [0]);
+        assert_eq!(run("brunodev"), [1]);
+        assert_eq!(run("+55119876"), [1]);
+        assert_eq!(run("zzz"), Vec::<usize>::new());
+        // The archive view filters within archived chats only.
+        assert_eq!(
+            super::filter_dialog_indices(&dialogs, &contacts, "arq", true, None, all),
+            [3]
+        );
     }
 
     #[test]
@@ -41727,11 +43002,12 @@ mod tests {
             egui::ColorImage::new([512, 512], vec![egui::Color32::GRAY; 512 * 512]),
             egui::TextureOptions::LINEAR,
         );
-        for id in 0..50 {
+        let budget_mib = (super::PICTURE_BUDGET_BYTES / (1024 * 1024)) as i64;
+        for id in 0..budget_mib + 2 {
             pictures.keep((100 + id, 1), filler.clone());
         }
         assert!(!pictures.entries.contains_key(&key), "oldest entries trim first");
-        assert_eq!(pictures.entries.len(), 48, "50 MiB of fillers trim to the 48 MiB budget");
+        assert_eq!(pictures.entries.len() as i64, budget_mib, "fillers trim to the budget");
         assert!(pictures.bytes_used() <= super::PICTURE_BUDGET_BYTES);
     }
 
@@ -41754,15 +43030,16 @@ mod tests {
         let context = egui::Context::default();
         let mut pictures = super::Pictures::new();
 
-        // Four 16 MiB entries = 64 MiB: over the 48 MiB budget, so the
-        // oldest dies and three exactly fill it.
+        // 16 MiB entries, one more than the budget holds: the oldest dies
+        // and the rest exactly fill it.
+        let fit = (super::PICTURE_BUDGET_BYTES / (16 * 1024 * 1024)) as i64;
         let mega = egui::ColorImage::new([2048, 2048], vec![egui::Color32::WHITE; 2048 * 2048]);
-        for id in 1..=4 {
+        for id in 1..=fit + 1 {
             pictures.finish(&context, (id, 1), Some(mega.clone()));
         }
 
         assert!(!pictures.entries.contains_key(&(1, 1)), "oldest entries evict first");
-        assert_eq!(pictures.entries.len(), 3);
+        assert_eq!(pictures.entries.len() as i64, fit);
         assert_eq!(pictures.bytes_used(), super::PICTURE_BUDGET_BYTES);
     }
 
@@ -41840,9 +43117,9 @@ mod tests {
                                 egui::Sense::hover(),
                             );
                             let mut row = super::fixture_message(42, id, "photo", 0);
-                            row.kind = "photo".into();
+                            row.kind = if id % 2 == 0 { "photo" } else { "video" }.into();
                             if ui.is_rect_visible(rect) {
-                                visible_keys.push((row.peer_id, row.id));
+                                visible_keys.push(((row.peer_id, row.id), row.kind == "photo"));
                             }
                             let _ = super::shared_media_thumbnail(
                                 ui,
@@ -41860,7 +43137,7 @@ mod tests {
         let requested_keys = requests
             .try_iter()
             .filter_map(|request| match request {
-                super::Request::Image { key, .. } => Some(key),
+                super::Request::Image { key, original } => Some((key, original)),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -42292,6 +43569,9 @@ mod tests {
         app.updates = rx;
         let peer = app.peer.unwrap();
         let source = (peer, 2000);
+        app.checked_targets.insert(2000);
+        app.checked_targets.insert(1999);
+        app.reply_previews.insert(1999, super::fixture_message(peer, 1999, "old", 99));
         app.history = vec![super::fixture_message(peer, source.1, "resposta", 100)];
         let page = |revision, id, ids: Vec<i32>| super::Update::Page {
             window: super::PageWindow::Around(id),
@@ -42312,12 +43592,15 @@ mod tests {
         assert_eq!(app.history[0].id, 2000);
         assert!(app.pending_jump.is_none());
         app.jump_to_replied(source, 23, &ctx);
+        assert!(app.checked_targets.contains(&2000));
         let mut ids = vec![23, 14, 7];
         ids.extend((1..=40).map(|i| 23 + i * 2));
         tx.send(page(app.revision, 23, ids)).unwrap();
         app.receive(&ctx);
         assert_eq!(app.history[2].id, 23);
         assert_eq!(app.newer_cursor, Some(103));
+        assert!(!app.checked_targets.contains(&2000));
+        assert!(!app.reply_previews.contains_key(&1999));
         assert!(app.history.windows(2).all(|pair| pair[0].id < pair[1].id));
         assert_eq!(app.scroll_to_message.unwrap().0, (peer, 23));
         app.return_to_reading_point(&ctx);
@@ -42337,7 +43620,7 @@ mod tests {
             app.force_latest = true;
             app.more = false;
             let frame = |app: &mut CacheChat| {
-                let _ = ctx.run_ui(egui::RawInput {
+                let mut result = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 520.0))),
                     ..Default::default()
                 }, |ui| {
@@ -42345,6 +43628,7 @@ mod tests {
                         app.conversation(ui, false, false);
                     });
                 });
+                result.textures_delta.clear();
             };
             frame(&mut app);
             frame(&mut app);
@@ -42369,6 +43653,49 @@ mod tests {
             frame(&mut app);
             assert!((app.previous_top - landed).abs() < 1.0);
         }
+    }
+
+    #[test]
+    fn reply_repairs_skip_successes_and_keep_overflow_for_the_next_batch() {
+        let mut rows = (1..=55).map(|id| {
+            let mut row = super::fixture_message(7, 100 + id, "", 0);
+            row.reply_to_id = Some(id);
+            row
+        }).collect::<Vec<_>>();
+        rows.push(rows[0].clone());
+        let deleted = std::collections::HashSet::from([3]);
+        let mut checked = std::collections::HashSet::new();
+        let first = super::repair_targets(&rows, &checked, Some(&deleted));
+        assert_eq!(first.len(), 50);
+        assert!(!first.contains(&3));
+        checked.extend(first);
+        let rest = super::repair_targets(&rows, &checked, Some(&deleted));
+        assert_eq!(rest, [52, 53, 54, 55]);
+        checked.extend(rest);
+        assert!(super::repair_targets(&rows, &checked, Some(&deleted)).is_empty());
+    }
+
+    #[test]
+    fn reply_preview_does_not_splice_a_distant_row_into_history() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let peer = app.peer.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.updates = rx;
+        app.history = vec![super::fixture_message(peer, 500, "reply", 100)];
+        app.history[0].reply_to_id = Some(12);
+        app.deleted_pending.insert(peer);
+        tx.send(super::Update::CheckedDeleted {
+            peer,
+            found: vec![(12, super::fixture_message(peer, 12, "original", 0))],
+            missing: vec![],
+            cool_seconds: 0,
+        }).unwrap();
+        app.receive(&ctx);
+        assert_eq!(app.history.len(), 1);
+        assert_eq!(app.reply_previews[&12].text, "original");
+        assert!(super::repair_targets(&app.history, &app.checked_targets, None).is_empty());
+        assert!(!app.deleted_pending.contains(&peer));
     }
 
     #[test]
@@ -42511,6 +43838,31 @@ mod tests {
         assert_eq!(parse_telegram_link("https://t.me/channel_name/42?start=payload"), None);
         assert_eq!(parse_telegram_link("https://t.me/channel_name/42?comment=9&thread=2"), None);
         assert_eq!(parse_telegram_link("https://example.com/channel_name/42"), None);
+    }
+
+    #[test]
+    fn preview_menu_confirms_masked_links_and_respects_copy_protection() {
+        use super::photo_menu::Action;
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (_, mut rows) = super::link_preview_fixture_data();
+        let mut row = rows.remove(1);
+        let url = super::preview_url(&row).unwrap().to_owned();
+        row.text = "Visitar".into();
+        row.entities = vec![chats::Entity {
+            kind: "textUrl".into(), offset: 0, length: 7, target: Some(url.clone()),
+        }];
+        app.history = vec![row];
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            app.photo_action(0, Action::OpenUrl, &ctx);
+            app.photo_action(0, Action::CopyUrl, &ctx);
+            app.history[0].protected = true;
+            app.photo_action(0, Action::CopyUrl, &ctx);
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.masked_link_confirmation.as_ref(), Some(&url));
+        assert!(matches!(out.platform_output.commands.as_slice(),
+            [egui::OutputCommand::CopyText(text)] if text == &url));
     }
 
     #[test]
@@ -43378,6 +44730,299 @@ mod tests {
         )
     }
 
+    /// Drives the chat list of the classic or V2 sidebar with pointer and
+    /// key events, returning every painted text with its centre.
+    struct ChatListMenuDriver {
+        ctx: egui::Context,
+        app: CacheChat,
+        requests: mpsc::Receiver<Request>,
+        time: f64,
+    }
+
+    impl ChatListMenuDriver {
+        fn new(visual_v2: bool, connected: bool) -> Self {
+            let ctx = egui::Context::default();
+            let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
+            app.peer = None;
+            app.connected = connected;
+            let (tx, requests) = mpsc::channel();
+            app.request = tx;
+            Self { ctx, app, requests, time: 0.0 }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, Pos2)> {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 720.0))),
+                events,
+                time: Some(self.time),
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| app.chats(ui));
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text().to_owned(), text.pos + text.galley.size() * 0.5))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn settle(&mut self) -> Vec<(String, Pos2)> {
+            self.frame(vec![]);
+            self.frame(vec![])
+        }
+
+        fn hover(&mut self, pos: Pos2) -> Vec<(String, Pos2)> {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![])
+        }
+
+        fn click(&mut self, pos: Pos2, button: egui::PointerButton) -> Vec<(String, Pos2)> {
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![press(true), press(false)]);
+            self.frame(vec![])
+        }
+
+        fn escape(&mut self) -> Vec<(String, Pos2)> {
+            self.frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.frame(vec![])
+        }
+
+        /// Right-clicks the first row and returns the painted menu.
+        fn open_menu(&mut self) -> Vec<(String, Pos2)> {
+            let texts = self.settle();
+            let title = dialog_title(&self.app.dialogs[0]).to_owned();
+            let row = painted(&texts, &title).expect("row title painted");
+            self.click(row, egui::PointerButton::Secondary)
+        }
+
+        fn mutes(&self) -> Vec<(i64, i32)> {
+            self.requests
+                .try_iter()
+                .filter_map(|request| match request {
+                    Request::Mute { peer, mute_until } => Some((peer, mute_until)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    fn painted(texts: &[(String, Pos2)], label: &str) -> Option<Pos2> {
+        texts.iter().find(|(text, _)| text == label).map(|(_, pos)| *pos)
+    }
+
+    #[test]
+    fn chat_list_mute_submenu_opens_on_hover_and_closes_after_a_choice() {
+        for v2 in [false, true] {
+            let mut list = ChatListMenuDriver::new(v2, true);
+            let peer = list.app.dialogs[0].id;
+            let menu = list.open_menu();
+            let mute = painted(&menu, "Silenciar por").expect("mute submenu row");
+            assert!(painted(&menu, "1 hora").is_none(), "v2={v2}: submenu opened by itself");
+
+            let submenu = list.hover(mute);
+            let hour = painted(&submenu, "1 hora").expect("hover opens the durations");
+            list.hover(hour);
+            let after = list.click(hour, egui::PointerButton::Primary);
+            assert!(
+                painted(&after, "Silenciar por").is_none() && painted(&after, "1 hora").is_none(),
+                "v2={v2}: picking a duration must close the menu and its submenu"
+            );
+            let mutes = list.mutes();
+            assert_eq!(mutes.len(), 1, "v2={v2}");
+            assert_eq!(mutes[0].0, peer);
+            assert!(i64::from(mutes[0].1) > chrono_now_for_test(), "v2={v2}: mute ends in the future");
+
+            // Escape and a click outside both close the menu with the submenu open.
+            for close_outside in [false, true] {
+                let menu = list.open_menu();
+                list.hover(painted(&menu, "Silenciar por").expect("mute row"));
+                let closed = if close_outside {
+                    list.click(pos2(410.0, 710.0), egui::PointerButton::Primary)
+                } else {
+                    list.escape()
+                };
+                assert!(
+                    painted(&closed, "Silenciar por").is_none() && painted(&closed, "1 hora").is_none(),
+                    "v2={v2} outside={close_outside}: menu stayed open"
+                );
+                // Reopening starts with the submenu closed.
+                let reopened = list.open_menu();
+                assert!(painted(&reopened, "Silenciar por").is_some());
+                assert!(painted(&reopened, "1 hora").is_none(), "v2={v2}: stale submenu");
+                list.escape();
+            }
+            assert!(list.mutes().is_empty(), "v2={v2}: closing must not mute");
+        }
+    }
+
+    fn chrono_now_for_test() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+    }
+
+    #[test]
+    fn chat_list_notification_actions_are_inert_and_explained_offline() {
+        for v2 in [false, true] {
+            // Muted chat in the offline context-actions preview: "Ativar som"
+            // is shown but cannot be clicked, so the menu stays open.
+            let mut list = ChatListMenuDriver::new(v2, false);
+            list.app.chat_context_actions_fixture = true;
+            list.app.dialogs[0].muted = true;
+            let menu = list.open_menu();
+            let unmute = painted(&menu, "Ativar som").expect("unmute row");
+            let after = list.click(unmute, egui::PointerButton::Primary);
+            assert!(painted(&after, "Ativar som").is_some(), "v2={v2}: inert row closed the menu");
+            list.escape();
+
+            // Unmuted: the durations are disabled and the reason is shown.
+            list.app.dialogs[0].muted = false;
+            let menu = list.open_menu();
+            let submenu = list.hover(painted(&menu, "Silenciar por").expect("mute row"));
+            assert!(painted(&submenu, OFFLINE_NOTIFICATIONS_HINT).is_some(), "v2={v2}");
+            let hour = painted(&submenu, "1 hora").expect("durations listed");
+            list.hover(hour);
+            list.click(hour, egui::PointerButton::Primary);
+            assert!(list.mutes().is_empty(), "v2={v2}: offline mute was sent");
+
+            // The read-state preview has no notification actions to fake.
+            let mut list = ChatListMenuDriver::new(v2, false);
+            list.app.read_state_menu_fixture = true;
+            let menu = list.open_menu();
+            assert!(painted(&menu, "Marcar como não lida").is_some(), "v2={v2}");
+            assert!(painted(&menu, "Silenciar por").is_none() && painted(&menu, "Ativar som").is_none());
+        }
+    }
+
+    #[test]
+    fn chat_list_keeps_actions_visible_when_live_connection_drops() {
+        for v2 in [false, true] {
+            let mut list = ChatListMenuDriver::new(v2, false);
+            list.app.live = true;
+            let menu = list.open_menu();
+            let archive = painted(&menu, "Arquivar").expect("offline archive row");
+            assert!(painted(&menu, "Fixar").is_some());
+            assert!(painted(&menu, "Silenciar por").is_some());
+            let after = list.click(archive, egui::PointerButton::Primary);
+            assert!(painted(&after, "Arquivar").is_some());
+            assert!(!list.requests.try_iter().any(|req| matches!(req, super::Request::Archive { .. })));
+        }
+    }
+
+    #[test]
+    fn chat_list_state_actions_are_inert_offline_and_send_once_online() {
+        for v2 in [false, true] {
+            for unread in [0, 3] {
+                for (archived, pinned) in [(false, false), (true, true)] {
+                    let read_label = if unread > 0 { "Marcar como lida" } else { "Marcar como não lida" };
+                    let archive_label = if archived { "Desarquivar" } else { "Arquivar" };
+                    let pin_label = if pinned { "Desafixar" } else { "Fixar" };
+                    let labels = [read_label, archive_label, pin_label];
+                    let setup = |list: &mut ChatListMenuDriver| {
+                        let row = &mut list.app.dialogs[0];
+                        row.unread = unread;
+                        row.archived = archived;
+                        row.pinned = pinned;
+                        let peer = row.id;
+                        // Archived chats only show in the Archive view.
+                        list.app.archived = archived;
+                        list.app.filter();
+                        peer
+                    };
+
+                    // Offline preview: rows are visible, inert, and send nothing.
+                    let mut list = ChatListMenuDriver::new(v2, false);
+                    list.app.chat_context_actions_fixture = true;
+                    setup(&mut list);
+                    for label in labels {
+                        let menu = list.open_menu();
+                        let item = painted(&menu, label).unwrap_or_else(|| panic!("v2={v2}: {label} row"));
+                        list.hover(item);
+                        let after = list.click(item, egui::PointerButton::Primary);
+                        assert!(painted(&after, label).is_some(), "v2={v2}: inert {label} closed the menu");
+                        list.escape();
+                    }
+                    let sent: Vec<_> = list.requests.try_iter().collect();
+                    assert!(sent.is_empty(), "v2={v2}: offline menu sent {} requests", sent.len());
+
+                    // Online: each row sends exactly its own request once.
+                    let mut list = ChatListMenuDriver::new(v2, true);
+                    let peer = setup(&mut list);
+                    for label in labels {
+                        let menu = list.open_menu();
+                        let item = painted(&menu, label).unwrap_or_else(|| panic!("v2={v2}: {label} row"));
+                        list.hover(item);
+                        let after = list.click(item, egui::PointerButton::Primary);
+                        assert!(painted(&after, label).is_none(), "v2={v2}: {label} kept the menu open");
+                        list.settle();
+                        let sent: Vec<_> = list.requests.try_iter().collect();
+                        assert_eq!(sent.len(), 1, "v2={v2}: {label} sent {} requests", sent.len());
+                        let ok = match &sent[0] {
+                            Request::Read(p) => label == "Marcar como lida" && *p == peer,
+                            Request::Unread(p) => label == "Marcar como não lida" && *p == peer,
+                            Request::Archive { peer: p, archived: a } => {
+                                label == archive_label && *p == peer && *a == !archived
+                            }
+                            Request::PinDialog { peer: p, pinned: a } => {
+                                label == pin_label && *p == peer && *a == !pinned
+                            }
+                            _ => false,
+                        };
+                        assert!(ok, "v2={v2}: {label} sent the wrong request");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chat_list_menu_hides_notifications_for_saved_messages() {
+        for v2 in [false, true] {
+            let mut list = ChatListMenuDriver::new(v2, true);
+            list.app.dialogs[0].kind = "saved".to_owned();
+            let menu = list.open_menu();
+            assert!(painted(&menu, "Limpar histórico").is_some(), "v2={v2}: menu not open");
+            assert!(painted(&menu, "Silenciar por").is_none() && painted(&menu, "Ativar som").is_none());
+        }
+    }
+
+    #[test]
+    fn mute_durations_preview_opens_once_and_can_be_closed() {
+        for v2 in [false, true] {
+            let mut list = ChatListMenuDriver::new(v2, false);
+            list.app.mute_durations_fixture = true;
+            list.app.chat_context_menu_preview_pending = true;
+            list.app.peer = Some(list.app.dialogs[0].id);
+            let menu = list.settle();
+            assert!(painted(&menu, "Silenciar por").is_some(), "v2={v2}: preview did not open");
+            let closed = list.escape();
+            assert!(painted(&closed, "Silenciar por").is_none(), "v2={v2}: preview reopened");
+            assert!(painted(&list.settle(), "Silenciar por").is_none(), "v2={v2}");
+        }
+    }
+
     #[test]
     fn member_subtitle_uses_pt_br_counts() {
         assert_eq!(member_subtitle("group", Some(13), None), "13 membros");
@@ -43885,6 +45530,238 @@ mod tests {
         }
     }
 
+    /// Drives the whole conversation (classic or V2) with simulated input and
+    /// a mock request channel to check composer focus and plain-text sending.
+    struct ComposerDriver {
+        ctx: egui::Context,
+        app: CacheChat,
+        requests: mpsc::Receiver<Request>,
+        peer: i64,
+        time: f64,
+        search_field: bool,
+    }
+
+    impl ComposerDriver {
+        fn new(visual_v2: bool) -> Self {
+            let ctx = egui::Context::default();
+            let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
+            let peer = app.peer.expect("fixture opens chat");
+            app.connected = true;
+            let (tx, requests) = mpsc::channel();
+            app.request = tx;
+            let mut driver = Self { ctx, app, requests, peer, time: 0.0, search_field: false };
+            driver.frames(3);
+            driver
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                events,
+                time: Some(self.time),
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let search = self.search_field;
+            let mut search_text = String::new();
+            let mut output = self.ctx.run_ui(input, |ui| {
+                if search {
+                    egui::Panel::top("test-search").show(ui, |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut search_text).id(egui::Id::new("test-search-field")));
+                    });
+                }
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    app.conversation(ui, false, true);
+                });
+            });
+            output.textures_delta.clear();
+        }
+
+        fn frames(&mut self, count: usize) {
+            for _ in 0..count {
+                self.frame(vec![]);
+            }
+        }
+
+        fn focused(&self) -> Option<egui::Id> {
+            self.ctx.memory(|memory| memory.focused())
+        }
+
+        fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+            self.frame(vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ]);
+            self.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+            self.frames(2);
+        }
+
+        fn type_text(&mut self, text: &str) {
+            self.frame(vec![egui::Event::Text(text.to_owned())]);
+            self.frames(1);
+        }
+
+        fn sends(&self) -> Vec<(i64, String, Option<i32>)> {
+            self.requests
+                .try_iter()
+                .filter_map(|request| match request {
+                    Request::Send { peer, text, reply, .. } => Some((peer, text, reply)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn draft(&self) -> String {
+            self.app.drafts.get(&self.peer).map(|d| d.text.clone()).unwrap_or_default()
+        }
+
+        fn focus_editor(&mut self) {
+            self.app.composer_focus_pending = true;
+            self.frames(3);
+            assert!(self.focused().is_some(), "composer takes the pending focus");
+        }
+    }
+
+    #[test]
+    fn composer_enter_sends_once_and_keeps_focus_in_classic_and_v2() {
+        for visual_v2 in [false, true] {
+            let mut d = ComposerDriver::new(visual_v2);
+            d.app.send_on_enter = true;
+            d.focus_editor();
+            let editor = d.focused();
+            d.type_text("olá");
+            assert_eq!(d.draft(), "olá", "v2={visual_v2}");
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            assert_eq!(d.sends(), vec![(d.peer, "olá".to_owned(), None)], "v2={visual_v2}");
+            assert_eq!(d.draft(), "", "draft cleared after send, v2={visual_v2}");
+            // The session has not confirmed yet: another Enter must not resend.
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            assert!(d.sends().is_empty(), "no send while one is in flight, v2={visual_v2}");
+            // The editor is disabled while sending; once the send settles the
+            // kept one-shot request returns the keyboard to it.
+            d.app.sending = None;
+            d.frames(3);
+            assert_eq!(d.focused(), editor, "focus back after send, v2={visual_v2}");
+            d.type_text("dois");
+            assert_eq!(d.draft(), "dois", "v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn composer_shift_enter_inserts_newline_without_sending() {
+        for visual_v2 in [false, true] {
+            let mut d = ComposerDriver::new(visual_v2);
+            d.app.send_on_enter = true;
+            d.focus_editor();
+            d.type_text("a");
+            d.key(egui::Key::Enter, egui::Modifiers::SHIFT);
+            d.type_text("b");
+            assert!(d.sends().is_empty(), "v2={visual_v2}");
+            assert_eq!(d.draft(), "a\nb", "v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn composer_ctrl_enter_mode_sends_only_with_ctrl() {
+        for visual_v2 in [false, true] {
+            let mut d = ComposerDriver::new(visual_v2);
+            d.app.send_on_enter = false;
+            d.focus_editor();
+            d.type_text("x");
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            assert!(d.sends().is_empty(), "plain Enter only breaks the line, v2={visual_v2}");
+            assert_eq!(d.draft(), "x\n", "v2={visual_v2}");
+            d.key(egui::Key::Enter, egui::Modifiers::CTRL);
+            assert_eq!(d.sends(), vec![(d.peer, "x\n".to_owned(), None)], "v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn composer_reply_and_cancel_focus_editor_and_send_reply_id() {
+        for visual_v2 in [false, true] {
+            let mut d = ComposerDriver::new(visual_v2);
+            d.app.send_on_enter = true;
+            let id = d.app.history.last().map(|row| row.id).expect("fixture history");
+            begin_composer_reply(&mut d.app.composing, &mut d.app.composer_focus_pending, id);
+            d.frames(3);
+            assert!(d.focused().is_some(), "reply focuses the composer, v2={visual_v2}");
+            d.type_text("resposta");
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            assert_eq!(
+                d.sends(),
+                vec![(d.peer, "resposta".to_owned(), Some(id))],
+                "v2={visual_v2}"
+            );
+        }
+    }
+
+    #[test]
+    fn composer_focus_request_never_steals_from_other_fields_or_modals() {
+        let editor = egui::Id::new("editor");
+        let search = egui::Id::new("search");
+        assert!(composer_focus_allowed(None, editor, false));
+        assert!(composer_focus_allowed(Some(editor), editor, false));
+        assert!(!composer_focus_allowed(Some(search), editor, false));
+        assert!(!composer_focus_allowed(None, editor, true));
+        for visual_v2 in [false, true] {
+            let mut d = ComposerDriver::new(visual_v2);
+            d.search_field = true;
+            d.frames(2);
+            let search_id = egui::Id::new("test-search-field");
+            d.ctx.memory_mut(|memory| memory.request_focus(search_id));
+            d.frames(2);
+            d.app.composer_focus_pending = true;
+            d.frames(3);
+            assert_eq!(d.focused(), Some(search_id), "search keeps focus, v2={visual_v2}");
+            assert!(!d.app.composer_focus_pending, "request consumed, v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn open_menu_keeps_enter_and_arrows_away_from_the_composer() {
+        for visual_v2 in [false, true] {
+            let mut d = ComposerDriver::new(visual_v2);
+            d.app.send_on_enter = true;
+            d.focus_editor();
+            d.type_text("rascunho");
+            // A menu popup opened elsewhere (message context menu).
+            let menu = egui::Id::new("test-message-menu");
+            egui::Popup::open_id(&d.ctx, menu);
+            d.frames(1);
+            for key in [egui::Key::Enter, egui::Key::ArrowLeft, egui::Key::ArrowUp, egui::Key::ArrowDown] {
+                d.frame(vec![egui::Event::Key {
+                    key, physical_key: None, pressed: true, repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+                assert!(d.ctx.input(|input| input.key_pressed(key)),
+                    "the menu must still receive {key:?}, v2={visual_v2}");
+            }
+            assert!(d.sends().is_empty(), "Enter in a menu must not send, v2={visual_v2}");
+            assert_eq!(d.draft(), "rascunho", "v2={visual_v2}");
+            egui::Popup::close_all(&d.ctx);
+            d.frames(2);
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            assert_eq!(d.sends().len(), 1, "sends again once the menu closed, v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn opening_a_conversation_requests_composer_focus() {
+        let mut d = ComposerDriver::new(false);
+        d.app.composer_focus_pending = false;
+        let peer = d.peer;
+        d.app.open(peer);
+        assert!(d.app.composer_focus_pending);
+    }
+
     #[test]
     fn media_viewer_keeps_natural_size_and_only_shrinks_to_fit() {
         let screen = vec2(1920.0, 1200.0);
@@ -43912,5 +45789,556 @@ mod tests {
             Some(other_inline_video)
         ));
         assert!(!should_silence_viewer_clip(None, Some(other_inline_video)));
+    }
+}
+
+#[cfg(test)]
+mod poll_eligibility_tests {
+    use super::{can_create_poll, folder_fixture_dialog};
+
+    fn dialog(kind: &str) -> rustgram_core::store::chats::DialogRow {
+        folder_fixture_dialog(1, kind, "Chat", 0, false, false, false, 0)
+    }
+
+    #[test]
+    fn private_chats_take_polls_only_in_saved_messages_and_bots() {
+        assert!(can_create_poll(&dialog("saved")));
+        assert!(!can_create_poll(&dialog("user")));
+        let mut bot = dialog("user");
+        bot.bot = true;
+        assert!(can_create_poll(&bot));
+    }
+
+    #[test]
+    fn groups_and_channels_follow_the_poll_right_not_text_or_media() {
+        for kind in ["group", "supergroup", "channel"] {
+            let mut chat = dialog(kind);
+            assert!(can_create_poll(&chat), "{kind}");
+            // Text banned, media (polls) allowed: tdesktop still offers polls.
+            chat.can_send_text = false;
+            assert!(can_create_poll(&chat), "{kind}");
+            // Every media right banned (polls included): no poll action.
+            chat.can_send_text = true;
+            chat.can_send_media = false;
+            chat.can_send_polls = false;
+            assert!(!can_create_poll(&chat), "{kind}");
+            // Only send_polls banned: other media stay, the poll action goes.
+            chat.can_send_media = true;
+            assert!(!can_create_poll(&chat), "{kind}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod attachment_caption_tests {
+    use super::tests::make_visual_v2_test_app;
+    use super::*;
+    use eframe::egui::{Pos2, Rect, vec2};
+
+    /// Drives the whole conversation (classic or V2) with simulated input and
+    /// a mock request channel to check the attachment box and its caption.
+    struct BoxDriver {
+        ctx: egui::Context,
+        app: CacheChat,
+        requests: mpsc::Receiver<Request>,
+        peer: i64,
+        time: f64,
+        modifiers: egui::Modifiers,
+        texts: Vec<(String, Pos2)>,
+    }
+
+    impl BoxDriver {
+        fn new(visual_v2: bool, send_on_enter: bool) -> Self {
+            let ctx = egui::Context::default();
+            let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
+            let peer = app.peer.expect("fixture opens chat");
+            app.connected = true;
+            app.send_on_enter = send_on_enter;
+            let (tx, requests) = mpsc::channel();
+            app.request = tx;
+            let mut driver = Self { ctx, app, requests, peer, time: 0.0, modifiers: egui::Modifiers::NONE, texts: Vec::new() };
+            driver.frames(3);
+            driver
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                events,
+                time: Some(self.time),
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    app.conversation(ui, false, true);
+                });
+            });
+            output.textures_delta.clear();
+            self.texts = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text().to_owned(), text.pos + text.galley.size() * 0.5))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+
+        fn frames(&mut self, count: usize) {
+            for _ in 0..count {
+                self.frame(vec![]);
+            }
+        }
+
+        fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+            self.modifiers = modifiers;
+            self.frame(vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]);
+            self.modifiers = egui::Modifiers::NONE;
+            self.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+            self.frames(1);
+        }
+
+        fn type_text(&mut self, text: &str) {
+            self.frame(vec![egui::Event::Text(text.to_owned())]);
+            self.frames(1);
+        }
+
+        fn click_label(&mut self, label: &str) {
+            let pos = self
+                .texts
+                .iter()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("`{label}` is not painted"))
+                .1;
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![press(true), press(false)]);
+            self.frames(2);
+        }
+
+        fn caption_id(&self) -> egui::Id {
+            // The id is derived inside the modal's ui; look it up by focus.
+            self.ctx.memory(|memory| memory.focused()).expect("caption has focus")
+        }
+
+        fn box_open(&self) -> bool {
+            self.app.attachments.get(&self.peer).is_some_and(|queue| !queue.is_empty())
+        }
+
+        fn caption(&self) -> String {
+            self.app
+                .attachment_captions
+                .get(&self.peer)
+                .and_then(|captions| captions.first())
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn draft(&self) -> String {
+            self.app.drafts.get(&self.peer).map(|d| d.text.clone()).unwrap_or_default()
+        }
+
+        /// Outgoing sends and uploads; background traffic is ignored.
+        fn requests(&self) -> Vec<Request> {
+            self.requests
+                .try_iter()
+                .filter(|request| matches!(request, Request::Send { .. } | Request::Attach { .. }))
+                .collect()
+        }
+
+        /// Waits for the background preview decode: it resizes the tile and
+        /// moves the labels under a click aimed from the previous frame.
+        fn settle_previews(&mut self) {
+            let paths = self.app.attachments.get(&self.peer).cloned().unwrap_or_default();
+            for _ in 0..400 {
+                if paths.iter().all(|path| self.app.attachment_media.get(path).is_some_and(|p| p.dimensions.is_some() || p.error.is_some())) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.frames(1);
+            }
+            self.frames(3);
+        }
+
+        /// Types in the conversation field, then pastes an image.
+        fn paste_with_typed_text(&mut self, typed: &str) {
+            self.app.composer_focus_pending = true;
+            self.frames(3);
+            if !typed.is_empty() {
+                self.type_text(typed);
+                assert_eq!(self.draft(), typed);
+            }
+            let image = egui::ColorImage::filled([2, 2], Color32::RED);
+            self.frame(vec![egui::Event::PasteImage(Arc::new(image))]);
+            self.frames(3);
+            assert!(self.box_open(), "the paste opens the attachment box");
+        }
+    }
+
+    fn attach_requests(requests: Vec<Request>) -> Vec<(i64, usize, String, Vec<String>)> {
+        requests
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::Attach { peer, paths, caption, captions, .. } => {
+                    Some((peer, paths.len(), caption, captions))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn no_plain_send(requests: &[Request]) -> bool {
+        !requests.iter().any(|request| matches!(request, Request::Send { .. }))
+    }
+
+    #[test]
+    fn pasted_image_moves_typed_text_into_focused_caption_and_enter_sends_once() {
+        for visual_v2 in [false, true] {
+            let mut d = BoxDriver::new(visual_v2, true);
+            d.paste_with_typed_text("olá");
+            assert_eq!(d.caption(), "olá", "v2={visual_v2}");
+            assert_eq!(d.draft(), "", "text leaves the field, v2={visual_v2}");
+            let caption_id = d.caption_id();
+            // Typing continues after the existing text.
+            d.type_text(" mundo");
+            assert_eq!(d.ctx.memory(|m| m.focused()), Some(caption_id), "v2={visual_v2}");
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            let requests = d.requests();
+            assert!(no_plain_send(&requests), "no separate text send, v2={visual_v2}");
+            let attached = attach_requests(requests);
+            assert_eq!(attached.len(), 1, "v2={visual_v2}");
+            assert_eq!(attached[0].0, d.peer, "v2={visual_v2}");
+            assert_eq!(attached[0].1, 1);
+            assert_eq!(attached[0].2, "olá mundo", "v2={visual_v2}");
+            assert_eq!(attached[0].3, vec!["olá mundo".to_owned()]);
+            assert!(!d.box_open(), "the box closes on send, v2={visual_v2}");
+            assert_eq!(d.draft(), "", "no duplicate text left behind, v2={visual_v2}");
+            // A second Enter reaches the composer: nothing is sent twice.
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            assert!(d.requests().is_empty(), "v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn shift_enter_breaks_line_and_ctrl_mode_sends_only_with_ctrl() {
+        for visual_v2 in [false, true] {
+            let mut d = BoxDriver::new(visual_v2, true);
+            d.paste_with_typed_text("");
+            d.type_text("a");
+
+            d.key(egui::Key::Enter, egui::Modifiers::SHIFT);
+            d.type_text("b");
+            assert_eq!(d.caption(), "a\nb", "v2={visual_v2}");
+            assert!(d.requests().is_empty(), "v2={visual_v2}");
+
+            let mut d = BoxDriver::new(visual_v2, false);
+            d.paste_with_typed_text("");
+            d.type_text("x");
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            assert!(d.requests().is_empty(), "plain Enter only breaks the line, v2={visual_v2}");
+            d.key(egui::Key::Enter, egui::Modifiers::CTRL);
+            let attached = attach_requests(d.requests());
+            assert_eq!(attached.len(), 1, "v2={visual_v2}");
+            assert_eq!(attached[0].2, "x\n", "v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn send_button_sends_caption_once_and_returns_focus_to_the_conversation_field() {
+        for visual_v2 in [false, true] {
+            let mut d = BoxDriver::new(visual_v2, true);
+            d.paste_with_typed_text("legenda");
+            d.click_label("Enviar");
+            let requests = d.requests();
+            assert!(no_plain_send(&requests), "v2={visual_v2}");
+            let attached = attach_requests(requests);
+            assert_eq!(attached.len(), 1, "v2={visual_v2}");
+            assert_eq!(attached[0].2, "legenda");
+            assert!(!d.box_open());
+            // The composer keeps the pending focus while the upload is in
+            // flight, then takes it once the session confirms.
+            assert!(d.app.composer_focus_pending, "v2={visual_v2}");
+            d.app.sending = None;
+            d.frames(3);
+            assert!(d.ctx.memory(|m| m.focused()).is_some(), "composer refocused, v2={visual_v2}");
+            assert!(!d.app.composer_focus_pending, "v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn escape_in_caption_keeps_chat_and_resumes_typing_at_end() {
+        for v2 in [false, true] {
+            let mut d = BoxDriver::new(v2, true);
+            d.paste_with_typed_text("oxi");
+            d.type_text("a");
+            assert!(d.app.overlay_owns_shortcuts(&d.ctx));
+            d.key(egui::Key::Escape, egui::Modifiers::NONE);
+            d.frames(3);
+            assert!(!d.box_open(), "v2={v2}");
+            assert_eq!(d.app.peer, Some(d.peer));
+            assert!(!d.app.overlay_owns_shortcuts(&d.ctx));
+            d.type_text("b");
+            assert_eq!(d.draft(), "oxiab", "v2={v2}");
+            assert!(d.requests().is_empty());
+        }
+    }
+
+    #[test]
+    fn cancel_returns_caption_to_the_field_and_sends_nothing() {
+        for visual_v2 in [false, true] {
+            let mut d = BoxDriver::new(visual_v2, true);
+            d.paste_with_typed_text("rascunho");
+            d.type_text("!");
+            d.click_label("Cancelar");
+            assert!(d.requests().is_empty(), "v2={visual_v2}");
+            assert!(!d.box_open(), "v2={visual_v2}");
+            assert_eq!(d.draft(), "rascunho!", "no loss on cancel, v2={visual_v2}");
+            d.frames(3);
+            assert!(d.ctx.memory(|m| m.focused()).is_some(), "composer refocused, v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn dropped_or_picked_files_focus_the_caption_and_keep_the_typed_text() {
+        for visual_v2 in [false, true] {
+            let mut d = BoxDriver::new(visual_v2, true);
+            d.app.composer_focus_pending = true;
+            d.frames(3);
+            d.type_text("antes");
+            let peer = d.peer;
+            d.app.queue_attachments(peer, vec![PathBuf::from("fixtures/preview.jpg")]);
+            d.frames(3);
+            assert_eq!(d.caption(), "antes", "v2={visual_v2}");
+            assert_eq!(d.draft(), "", "v2={visual_v2}");
+            d.type_text("+");
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            let attached = attach_requests(d.requests());
+            assert_eq!(attached.len(), 1, "v2={visual_v2}");
+            assert_eq!(attached[0].0, peer);
+            assert_eq!(attached[0].2, "antes+", "v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn send_as_document_toggle_keeps_the_caption_and_sends_as_file() {
+        for visual_v2 in [false, true] {
+            let mut d = BoxDriver::new(visual_v2, true);
+            d.paste_with_typed_text("legenda");
+            d.settle_previews();
+            d.click_label("Enviar como documento");
+            assert!(d.box_open(), "v2={visual_v2}");
+            let options = d.app.attachment_options.get(&d.peer).copied().unwrap_or_default();
+            assert!(options.send_as_document, "toggled on, v2={visual_v2}");
+            assert_eq!(d.caption(), "legenda", "caption survives the toggle, v2={visual_v2}");
+            // Toggling back and forth never touches the caption.
+            d.click_label("Enviar como documento");
+            assert!(!d.app.attachment_options.get(&d.peer).copied().unwrap_or_default().send_as_document);
+            d.click_label("Enviar como documento");
+            assert_eq!(d.caption(), "legenda", "v2={visual_v2}");
+            assert!(d.requests().is_empty(), "toggling sends nothing, v2={visual_v2}");
+            d.click_label("Enviar");
+            let requests = d.requests();
+            assert!(no_plain_send(&requests), "v2={visual_v2}");
+            let sent: Vec<_> = requests
+                .into_iter()
+                .filter_map(|request| match request {
+                    Request::Attach { caption, send_as_document, .. } => Some((caption, send_as_document)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sent, vec![("legenda".to_owned(), true)], "v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn removing_the_only_photo_returns_the_caption_to_the_field() {
+        for visual_v2 in [false, true] {
+            let mut d = BoxDriver::new(visual_v2, true);
+            d.paste_with_typed_text("texto");
+            d.type_text("!");
+            d.settle_previews();
+            d.click_label("×");
+            assert!(!d.box_open(), "the box closes with its last photo, v2={visual_v2}");
+            assert!(d.requests().is_empty(), "v2={visual_v2}");
+            assert_eq!(d.draft(), "texto!", "caption goes back to the field, v2={visual_v2}");
+            assert!(d.app.attachment_captions.get(&d.peer).is_none_or(|c| c.iter().all(String::is_empty)));
+            d.frames(3);
+            assert!(d.ctx.memory(|m| m.focused()).is_some(), "composer refocused, v2={visual_v2}");
+            // Typing resumes at the end of the recovered text.
+            d.type_text("?");
+            assert_eq!(d.draft(), "texto!?", "v2={visual_v2}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod info_media_page_tests {
+    use super::tests::make_visual_v2_test_app;
+    use super::*;
+    use eframe::egui::{Event, Modifiers, PointerButton};
+
+    #[test]
+    fn gallery_jump_near_end_fetches_next_page_once_and_keeps_dates() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let peer = app.peer.unwrap();
+        let tab = SharedMediaTab::Photos;
+        app.info_media_page = Some(tab);
+        app.connected = true;
+        let (tx, requests) = mpsc::channel();
+        app.request = tx;
+        let (updates, rx) = mpsc::channel();
+        app.updates = rx;
+        let pages = || requests.try_iter().filter_map(|r| match r {
+            Request::SharedMedia { peer: p, tab: t, sequence, before_id } if (p, t) == (peer, tab) =>
+                Some((sequence, before_id)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let mut time = 0.0;
+        let mut frames = |app: &mut CacheChat, count| {
+            for _ in 0..count {
+                time += 0.05;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 600.0))),
+                    time: Some(time), ..Default::default()
+                }, |ui| app.info_media_page_view(ui, peer, tab));
+                out.textures_delta.clear();
+            }
+        };
+        let page = |sequence, ids: std::ops::RangeInclusive<i32>| {
+            let rows = ids.rev().map(|id| {
+                let mut row = fixture_message(peer, id, "", 1_500_000_000 + i64::from(id) * 86400 * 12);
+                row.kind = "photo".into();
+                row
+            }).collect();
+            updates.send(Update::SharedMedia { peer, tab, sequence, rows: Ok(rows) }).unwrap();
+        };
+        frames(&mut app, 3);
+        let initial = pages();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].1, None);
+        page(initial[0].0, 81..=160);
+        app.receive(&ctx);
+        frames(&mut app, 3);
+        assert!(pages().is_empty(), "do not fetch the entire gallery at once");
+        let grid = app.shared_media[&(peer, tab)].grid.as_ref().unwrap();
+        let last = grid.sections.len() - 1;
+        let first_month = grid.sections[0].key;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(("gallery-month", peer, tab)), last));
+        frames(&mut app, 20);
+        let older = pages();
+        assert_eq!(older.len(), 1);
+        assert_eq!(older[0].1, Some(81));
+        page(older[0].0, 1..=80);
+        app.receive(&ctx);
+        frames(&mut app, 3);
+        let list = &app.shared_media[&(peer, tab)];
+        assert_eq!(list.rows.len(), 160);
+        let sections = &list.grid.as_ref().unwrap().sections;
+        assert_eq!(sections[0].key, first_month);
+        assert!(sections.last().unwrap().key.year < first_month.year);
+        assert!(pages().is_empty(), "appending must not pull the viewport down");
+    }
+
+    /// Both profile styles, narrow and wide modal, with no server counts and a
+    /// long member list: the gallery entry is on screen, opens the photo page,
+    /// and Esc steps back to the profile before a second Esc closes it.
+    #[test]
+    fn photo_gallery_reachable_without_counts_and_escape_steps_back() {
+        let member = |index: i64| online::GroupMember {
+            id: -9100 - index,
+            name: format!("Membro {index}"),
+            username: String::new(),
+            rank: String::new(),
+            administrator: false,
+            creator: false,
+            is_self: false,
+            photo_id: None,
+            presence: rustgram_core::store::chats::Presence { kind: "recently", at: 0 },
+        };
+        for visual_v2 in [false, true] {
+            for width in [300.0, 1200.0] {
+                let label = format!("v2={visual_v2} width={width}");
+                let ctx = egui::Context::default();
+                ctx.global_style_mut(|style| style.animation_time = 0.0);
+                let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
+                app.dialogs = vec![folder_fixture_dialog(7, "group", "Grupo", 0, false, false, true, 0)];
+                app.peer = Some(7);
+                app.info_modal = true;
+                app.group_members.insert(7, (0..80).map(member).collect());
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 720.0));
+                let mut time = 0.0;
+                // Returns every drawn text with its centre.
+                let mut frame = |app: &mut CacheChat, events| {
+                    time += 1.0 / 60.0;
+                    let input = egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        if app.info_modal {
+                            app.info_modal_layer(ui.ctx());
+                        }
+                    });
+                    output.textures_delta.clear();
+                    output
+                        .shapes
+                        .into_iter()
+                        .filter_map(|shape| match shape.shape {
+                            egui::Shape::Text(text) => {
+                                Some((text.galley.text().to_owned(), text.pos + text.galley.size() * 0.5))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let find = |texts: &[(String, Pos2)], wanted: &str| {
+                    texts.iter().find(|(text, _)| text == wanted).map(|(_, pos)| *pos)
+                };
+                let key = || vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+                let click = |pos| vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+                ];
+                for _ in 0..3 {
+                    frame(&mut app, vec![]);
+                }
+                let texts = frame(&mut app, vec![]);
+                let entry = find(&texts, "Galeria de fotos").unwrap_or_else(|| panic!("{label}: no gallery entry"));
+                assert!(screen.contains(entry), "{label}: entry {entry:?} off screen");
+                frame(&mut app, vec![Event::PointerMoved(entry)]);
+                frame(&mut app, click(entry));
+                assert_eq!(app.info_media_page, Some(SharedMediaTab::Photos), "{label}");
+
+                // Simulated index answer: the header shows the count.
+                app.media_counts.insert(7, vec![("photo".to_owned(), 12)]);
+                let texts = frame(&mut app, vec![]);
+                let title = find(&texts, "Fotos").unwrap_or_else(|| panic!("{label}: no page title"));
+                let count = find(&texts, "12").unwrap_or_else(|| panic!("{label}: no count"));
+                assert!(screen.contains(title) && count.x > title.x, "{label}");
+                assert!(find(&texts, "Galeria de fotos").is_none() && find(&texts, "12 fotos").is_none(), "{label}");
+
+                frame(&mut app, key());
+                assert!(app.info_modal && app.info_media_page.is_none(), "{label}: Esc must only leave the gallery");
+                let texts = frame(&mut app, vec![]);
+                assert!(find(&texts, "12 fotos").is_some(), "{label}: profile not back");
+                frame(&mut app, key());
+                assert!(!app.info_modal, "{label}: second Esc must close the profile");
+            }
+        }
     }
 }

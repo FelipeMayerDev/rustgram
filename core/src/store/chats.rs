@@ -53,6 +53,9 @@ pub struct DialogRow {
     /// separate from `can_post` because `send_plain` restrictions still allow
     /// media. Not cached for the same compatibility reason.
     pub can_send_media: bool,
+    /// The send-polls right, which can be banned alone while other media stay
+    /// allowed. Not cached; see `can_post`.
+    pub can_send_polls: bool,
 }
 
 impl DialogRow {
@@ -654,6 +657,7 @@ pub fn load_dialogs(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
             can_post: true,
             can_send_text: true,
             can_send_media: true,
+            can_send_polls: true,
         })
     })?
     .map(|row| {
@@ -661,6 +665,7 @@ pub fn load_dialogs(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
             row.can_post = row.kind != "channel";
             row.can_send_text = row.can_post;
             row.can_send_media = row.can_post;
+            row.can_send_polls = row.can_post;
             row
         })
     })
@@ -942,6 +947,7 @@ mod tests {
             can_post: true,
             can_send_text: true,
             can_send_media: true,
+            can_send_polls: true,
         }
     }
 

@@ -127,7 +127,11 @@ fn translated_or_fallback(source: &str, portuguese: &str) -> String {
 }
 
 fn format_clock(date: DateTime<Local>) -> String {
-    if format_locale().twelve_hour_clock {
+    clock_for_locale(date, format_locale())
+}
+
+fn clock_for_locale(date: DateTime<Local>, locale: FormatLocale) -> String {
+    if locale.twelve_hour_clock {
         date.format("%-I:%M %p").to_string()
     } else {
         date.format("%H:%M").to_string()
@@ -603,14 +607,6 @@ fn format_presence_at(presence: &Presence, now: i64) -> (String, bool) {
         "online" if presence.at == 0 || presence.at > now => ("online".to_owned(), true),
         "online" | "offline" if presence.at > 0 => {
             let delta = now.saturating_sub(presence.at);
-            let Some(date) = chrono::DateTime::from_timestamp(presence.at, 0).map(|d| d.with_timezone(&Local))
-            else {
-                return (String::new(), false);
-            };
-            let days = (chrono::DateTime::from_timestamp(now, 0).map_or(date, |n| n.with_timezone(&Local))
-                .date_naive()
-                - date.date_naive())
-            .num_days();
             let label = if delta < 60 {
                 "visto agora há pouco".to_owned()
             } else if delta < 3600 {
@@ -620,12 +616,20 @@ fn format_presence_at(presence: &Presence, now: i64) -> (String, bool) {
                 // tdesktop OnlineText: whole hours below 12 h, then the clock.
                 let hours = delta / 3600;
                 format!("visto há {hours} {}", if hours == 1 { "hora" } else { "horas" })
-            } else if days == 0 {
-                format!("visto por último hoje às {}", format_clock(date))
-            } else if days == 1 {
-                format!("visto por último ontem às {}", format_clock(date))
             } else {
-                format!("visto por último em {}", date.format("%d/%m/%Y"))
+                let Some(date) = chrono::DateTime::from_timestamp(presence.at, 0).map(|d| d.with_timezone(&Local))
+                else {
+                    return (String::new(), false);
+                };
+                let days = (chrono::DateTime::from_timestamp(now, 0).map_or(date, |n| n.with_timezone(&Local))
+                    .date_naive()
+                    - date.date_naive())
+                .num_days();
+                match days {
+                    0 => format!("visto por último hoje às {}", format_clock(date)),
+                    1 => format!("visto por último ontem às {}", format_clock(date)),
+                    _ => format!("visto por último em {}", date.format("%d/%m/%Y")),
+                }
             };
             (label, false)
         }
@@ -637,6 +641,10 @@ fn format_presence_at(presence: &Presence, now: i64) -> (String, bool) {
 }
 
 pub fn format_day_pill(date: NaiveDate) -> String {
+    day_pill_for_locale(date, format_locale())
+}
+
+fn day_pill_for_locale(date: NaiveDate, locale: FormatLocale) -> String {
     let today = Local::now().date_naive();
     if date == today {
         return translated_or_fallback("Today", "Hoje");
@@ -669,7 +677,7 @@ pub fn format_day_pill(date: NaiveDate) -> String {
         }
         return formatted;
     }
-    if format_locale().english {
+    if locale.english {
         return match year {
             Some(year) => format!("{english_month} {}, {year}", date.day()),
             None => format!("{english_month} {}", date.day()),
@@ -980,6 +988,9 @@ mod tests {
 
     #[test]
     fn pt_br_day_pill_and_24h_time() {
+        let pt = FormatLocale::from_tag("pt-BR");
+        let format_day_pill = |date| day_pill_for_locale(date, pt);
+        let format_time = |unix| clock_for_locale(DateTime::from_timestamp(unix, 0).unwrap().with_timezone(&Local), pt);
         assert_eq!(format_day_pill(NaiveDate::from_ymd_opt(2000, 11, 30).unwrap()), "30 de novembro de 2000");
         let now = Local::now().date_naive();
         let same_year = NaiveDate::from_ymd_opt(now.year(), 1, 2).unwrap();
@@ -1001,9 +1012,11 @@ mod tests {
         assert_eq!(p("online", now + 60), "online");
         assert_eq!(p("offline", now - 5 * 60), "visto há 5 minutos");
         let at = Local.with_ymd_and_hms(2026, 3, 10, 20, 15, 0).unwrap().timestamp();
-        assert_eq!(p("offline", at), "visto por último hoje às 20:15");
+        assert_eq!(p("offline", at), "visto há 2 horas");
+        let at = now - 12 * 3600;
+        assert_eq!(p("offline", at), format!("visto por último hoje às {}", format_time(at)));
         let at = Local.with_ymd_and_hms(2026, 3, 9, 20, 15, 0).unwrap().timestamp();
-        assert_eq!(p("offline", at), "visto por último ontem às 20:15");
+        assert_eq!(p("offline", at), format!("visto por último ontem às {}", format_time(at)));
         assert_eq!(p("recently", 0), "visto recentemente");
     }
 

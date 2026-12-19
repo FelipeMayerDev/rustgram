@@ -19,3 +19,8 @@ i-slint-renderer-software = { path = "native/vendor/i-slint-renderer-software-1.
 # StyledText takes only clicks and hovers on its links (see the patch in
 # items/text.rs), so right clicks on message text still open the menu.
 i-slint-core = { path = "native/vendor/i-slint-core-1.18.1" }
+# grammers 0.12 opens a datacenter connection inside its single runner loop,
+# so one slow DC (lossy route) stalled every request to every DC for seconds.
+# core/vendor holds grammers-mtsender 0.12.0 with that connect moved to its
+# own task (search "RUSTGRAM" in src/sender_pool.rs). Drop when upstream does.
+grammers-mtsender = { path = "core/vendor/grammers-mtsender-0.12.0" }

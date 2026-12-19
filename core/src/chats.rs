@@ -2714,7 +2714,7 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
         Peer::User(user) if !user.is_self() && !user.is_bot() => Some(presence(user.status())),
         _ => None,
     };
-    let (can_post, can_send_text, can_send_media) = dialog_send_permissions(dialog.peer(), unix_now());
+    let (can_post, can_send_text, can_send_media, can_send_polls) = dialog_send_permissions(dialog.peer(), unix_now());
     let summary = peer_summary(Some(dialog.peer()));
     let is_saved = summary.kind == "saved";
     let last = dialog.last_message.as_ref();
@@ -2761,19 +2761,21 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
         can_post,
         can_send_text,
         can_send_media,
+        can_send_polls,
     }
 }
 
 /// Telegram can ban plain text while still allowing media. Keep the general
 /// `can_post` capability separate so existing clients don't hide attachments.
-fn dialog_send_permissions(peer: &Peer, now: i64) -> (bool, bool, bool) {
+/// Returns (can_post, text, media, polls).
+fn dialog_send_permissions(peer: &Peer, now: i64) -> (bool, bool, bool, bool) {
     use tl::enums::Chat as ChatType;
 
     let (current, defaults, privileged) = match peer {
         Peer::Channel(channel) => {
             let can_post = channel.raw.creator
                 || channel.admin_rights().is_some_and(|rights| rights.post_messages);
-            return (can_post, can_post, can_post);
+            return (can_post, can_post, can_post, can_post);
         }
         Peer::Group(group) => match &group.raw {
             ChatType::Chat(chat) => (
@@ -2786,15 +2788,15 @@ fn dialog_send_permissions(peer: &Peer, now: i64) -> (bool, bool, bool) {
                 channel.default_banned_rights.as_ref(),
                 channel.creator || channel.admin_rights.is_some(),
             ),
-            ChatType::Forbidden(_) | ChatType::ChannelForbidden(_) => return (false, false, false),
-            _ => return (true, true, true),
+            ChatType::Forbidden(_) | ChatType::ChannelForbidden(_) => return (false, false, false, false),
+            _ => return (true, true, true, true),
         },
         Peer::Community(community) => (
             None,
             community.raw.default_banned_rights.as_ref(),
             community.raw.creator || community.raw.admin_rights.is_some(),
         ),
-        Peer::User(_) => return (true, true, true),
+        Peer::User(_) => return (true, true, true, true),
     };
     send_permissions_from_banned_rights(current, defaults, privileged, now)
 }
@@ -2804,9 +2806,9 @@ fn send_permissions_from_banned_rights(
     defaults: Option<&tl::enums::ChatBannedRights>,
     privileged: bool,
     now: i64,
-) -> (bool, bool, bool) {
+) -> (bool, bool, bool, bool) {
     if privileged {
-        return (true, true, true);
+        return (true, true, true, true);
     }
 
     let banned = |flag: fn(&tl::types::ChatBannedRights) -> bool| {
@@ -2829,7 +2831,9 @@ fn send_permissions_from_banned_rights(
         ]
         .into_iter()
         .any(|blocked| !blocked);
-    (can_send_text || can_send_media, can_send_text, can_send_media)
+    let can_send_polls =
+        !blocked_all && !banned(|rights| rights.send_media) && !banned(|rights| rights.send_polls);
+    (can_send_text || can_send_media, can_send_text, can_send_media, can_send_polls)
 }
 
 fn has_banned_right(
@@ -4005,17 +4009,17 @@ mod dialog_permission_tests {
         let ban = rights(false, true, false, false, 2_000);
         assert_eq!(
             send_permissions_from_banned_rights(Some(&ban), None, false, 1_000),
-            (true, false, true),
+            (true, false, true, true),
         );
         assert_eq!(
             send_permissions_from_banned_rights(Some(&ban), None, false, 2_000),
-            (true, true, true),
+            (true, true, true, true),
         );
 
         let permanent = rights(false, true, false, false, 0);
         assert_eq!(
             send_permissions_from_banned_rights(None, Some(&permanent), false, 1_000),
-            (true, false, true),
+            (true, false, true, true),
         );
     }
 
@@ -4024,11 +4028,11 @@ mod dialog_permission_tests {
         let ban = rights(true, false, false, false, 2_000);
         assert_eq!(
             send_permissions_from_banned_rights(Some(&ban), None, false, 1_000),
-            (false, false, false),
+            (false, false, false, false),
         );
         assert_eq!(
             send_permissions_from_banned_rights(Some(&ban), None, true, 1_000),
-            (true, true, true),
+            (true, true, true, true),
         );
     }
 
@@ -4037,7 +4041,22 @@ mod dialog_permission_tests {
         let ban = rights(false, false, true, false, 2_000);
         assert_eq!(
             send_permissions_from_banned_rights(Some(&ban), None, false, 1_000),
-            (true, true, false),
+            (true, true, false, false),
+        );
+    }
+
+    #[test]
+    fn lone_poll_ban_keeps_other_media() {
+        let tl::enums::ChatBannedRights::Rights(mut ban) = rights(false, false, false, false, 0);
+        ban.send_polls = true;
+        let ban = ban.into();
+        assert_eq!(
+            send_permissions_from_banned_rights(Some(&ban), None, false, 1_000),
+            (true, true, true, false),
+        );
+        assert_eq!(
+            send_permissions_from_banned_rights(None, Some(&ban), true, 1_000),
+            (true, true, true, true),
         );
     }
 }

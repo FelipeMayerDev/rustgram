@@ -986,6 +986,7 @@ mod tests {
             can_post: true,
             can_send_text: true,
             can_send_media: true,
+            can_send_polls: true,
         }
     }
 

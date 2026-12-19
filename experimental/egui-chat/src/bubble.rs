@@ -1870,6 +1870,12 @@ fn single_emoji_recognizes_joined_sequences() {
     assert!(!single_emoji("oi 😂"));
 }
 
+#[derive(Default)]
+pub struct ReplyLookup<'a> {
+    pub deleted: Option<&'a std::collections::HashSet<i32>>,
+    pub previews: Option<&'a std::collections::HashMap<i32, MessageRow>>,
+}
+
 impl Bubble {
     pub fn measure(
         ui: &Ui,
@@ -1884,7 +1890,7 @@ impl Bubble {
         large_emoji: bool,
         unread_index: Option<usize>,
         search: Option<&SearchHighlight>,
-        deleted: &std::collections::HashSet<i32>,
+        replies: &ReplyLookup<'_>,
     ) -> Self {
         let row = &rows[index];
         let is_v2 = theme::is_visual_v2(ui.ctx());
@@ -2096,11 +2102,12 @@ impl Bubble {
             let target = rows
                 .binary_search_by_key(&reply_id, |r| r.id)
                 .ok()
-                .and_then(|i| rows.get(i));
+                .and_then(|i| rows.get(i))
+                .or_else(|| replies.previews?.get(&reply_id));
             // A deleted original: tdesktop shows a single "Deleted message"
             // line in the plain reply color, even when a stale local row is
             // still around.
-            let deleted_target = deleted.contains(&reply_id);
+            let deleted_target = replies.deleted.is_some_and(|ids| ids.contains(&reply_id));
             let bar_color = if row.outgoing {
                 colors.msg_out_reply_bar_color
             } else if let Some(t) = target.filter(|_| !deleted_target) {
@@ -2812,7 +2819,7 @@ impl Bubble {
         large_emoji: bool,
         unread_index: Option<usize>,
         search: Option<&SearchHighlight>,
-        deleted: &std::collections::HashSet<i32>,
+        replies: &ReplyLookup<'_>,
     ) -> Self {
         let count = end - start;
         // tdesktop group geometry: albums span the full bubble content width
@@ -2881,7 +2888,7 @@ impl Bubble {
             large_emoji,
             unread_index,
             search,
-            deleted,
+            replies,
         );
         if caption_index != start {
             let caption = Self::measure(
@@ -2897,7 +2904,7 @@ impl Bubble {
                 large_emoji,
                 unread_index,
                 search,
-                deleted,
+                replies,
             );
             bubble.body = caption.body;
             bubble.links = caption.links;
@@ -2927,7 +2934,7 @@ impl Bubble {
             large_emoji,
             unread_index,
             search,
-            deleted,
+            replies,
         );
         bubble.tail = last.tail;
         bubble.avatar = last.avatar;
@@ -4895,7 +4902,7 @@ mod tests {
         message.image_w = 1280;
         message.image_h = 720;
         let rows = [message];
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
             let bubble = Bubble::measure(
                 ui, &rows, 0, 420.0, true, false, false, theme, 1.0, true, None, None,
                 &Default::default(),
@@ -4904,6 +4911,7 @@ mod tests {
             assert!(bubble.media > 0.0);
             assert_eq!(bubble.height, bubble.pad_y + sender + 3.0 + bubble.media);
         });
+        result.textures_delta.clear();
     }
 
     #[test]
@@ -4923,7 +4931,7 @@ mod tests {
         message.waveform = vec![0x1F, 0x64, 0x8C, 0x2A, 0xD5, 0x73, 0x90, 0x3B, 0xE1, 0x55];
         let rows = [message];
         let mut height = 0.0;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
             let bubble = Bubble::measure(
                 ui, &rows, 0, 420.0, true, false, false, theme, 1.0, true, None, None,
                 &Default::default(),
@@ -4933,6 +4941,7 @@ mod tests {
             // a date header) plus the tail gap — not part of the bubble.
             height = bubble.height;
         });
+        result.textures_delta.clear();
         assert!(
             height <= 76.0,
             "voice bubble height {height}px is taller than tdesktop's compact ~72px"
@@ -5143,7 +5152,7 @@ mod tests {
         let mut row = test_message(1, false, 10, "Ana", "repassada");
         row.forward_from = "Bruna".into();
         let rows = [row];
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
             let bubble = Bubble::measure(
                 ui, &rows, 0, 520.0, false, false, false, theme, 1.0, false, None, None,
                 &Default::default(),
@@ -5162,6 +5171,7 @@ mod tests {
             assert!(plain.forward.is_none());
             assert!(bubble.height > plain.height);
         });
+        result.textures_delta.clear();
     }
 
     #[test]
