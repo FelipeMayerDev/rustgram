@@ -3236,6 +3236,8 @@ pub(crate) enum Request {
         bio: Option<String>,
         username: Option<String>,
     },
+    EmojiStatuses,
+    SetEmojiStatus { document_id: Option<i64>, previous: Option<i64> },
     /// Adds a contact by phone number and name (`contacts.importContacts`).
     ImportContact {
         phone: String,
@@ -3946,6 +3948,8 @@ pub(crate) enum Update {
     ChannelCreated(Result<i64, String>),
     /// Result of saving profile edits in My Account.
     AccountProfileUpdated(Result<actions::UpdatedProfile, String>),
+    EmojiStatuses(Result<Vec<i64>, String>),
+    EmojiStatusSet { previous: Option<i64>, result: Result<(), String> },
     /// Result of importing a contact by phone and name.
     ContactImported(Result<actions::Contact, String>),
 }
@@ -4079,6 +4083,8 @@ struct AccountProfile {
     phone: Option<String>,
     bio: Option<String>,
     photo_id: Option<String>,
+    premium: bool,
+    emoji_status: Option<i64>,
 }
 
 impl AccountProfile {
@@ -4092,6 +4098,8 @@ impl AccountProfile {
             phone: Some("+1 202-555-0147".into()),
             bio: Some("Synthetic profile for the Rustgram interface preview.".into()),
             photo_id: None,
+            premium: true,
+            emoji_status: None,
         }
     }
 
@@ -7216,6 +7224,8 @@ fn worker(
                 | Request::StickerSetUninstall { .. }
                 | Request::MessageStickerSet(_)
                 | Request::UpdateAccountProfile { .. }
+                | Request::EmojiStatuses
+                | Request::SetEmojiStatus { .. }
                 | Request::FullImage(_)
                 | Request::ImportContact { .. } => continue,
                 Request::Image { key, original } => Update::Image(
@@ -8157,6 +8167,8 @@ fn online_worker(
                             phone: info.phone.or(me.phone),
                             bio: (!info.about.trim().is_empty()).then_some(info.about),
                             photo_id: info.photo_id.or(me.photo_id),
+                            premium: me.premium,
+                            emoji_status: me.emoji_status,
                         })
                     }
                     .await;
@@ -8182,6 +8194,21 @@ fn online_worker(
                     .await
                     .map_err(account_update_error);
                     sink.publish(Update::AccountProfileUpdated(result));
+                });
+            }
+            Request::EmojiStatuses => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::emoji_statuses(&telegram).await.map_err(live_error);
+                    sink.publish(Update::EmojiStatuses(result));
+                });
+            }
+            Request::SetEmojiStatus { document_id, previous } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::set_emoji_status(&telegram, document_id.map(|id| (id, None)))
+                        .await.map_err(live_error);
+                    sink.publish(Update::EmojiStatusSet { previous, result });
                 });
             }
             Request::GroupMembers(peer) => {
@@ -13220,6 +13247,10 @@ pub struct CacheChat {
     my_account_requested: bool,
     my_account_error: Option<String>,
     my_account_edit: Option<MyAccountEdit>,
+    emoji_status_open: bool,
+    emoji_statuses: Option<Vec<i64>>,
+    emoji_statuses_requested: bool,
+    emoji_status_anchor: Pos2,
     notification_preferences: NotificationPreferences,
     notifications_fixture: bool,
     info_notifications_fixture: bool,
@@ -14332,6 +14363,10 @@ impl CacheChat {
                 let synthetic = AccountProfile::synthetic();
                 MyAccountEdit::for_field(AccountEditField::Bio, &synthetic)
             }),
+            emoji_status_open: false,
+            emoji_statuses: None,
+            emoji_statuses_requested: false,
+            emoji_status_anchor: Pos2::ZERO,
             notification_preferences,
             notifications_fixture,
             info_notifications_fixture,
@@ -18906,6 +18941,14 @@ impl CacheChat {
                         }
                         self.notify(error);
                     }
+                },
+                Update::EmojiStatuses(result) => match result {
+                    Ok(ids) => self.emoji_statuses = Some(ids),
+                    Err(error) => { self.emoji_statuses_requested = false; self.notify(error); }
+                },
+                Update::EmojiStatusSet { previous, result } => if let Err(error) = result {
+                    if let Some(account) = self.my_account.as_mut() { account.emoji_status = previous; }
+                    self.notify(error);
                 },
                 Update::GroupMembers(peer, result) => match result {
                     Ok(members) => {
@@ -29960,7 +30003,9 @@ impl CacheChat {
             self.my_account_requested = self.request.send(Request::MyAccount).is_ok();
         }
         let colors = crate::theme::current(ctx).colors;
-        if self.drawer_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        if self.emoji_status_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.emoji_status_open = false;
+        } else if self.drawer_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.drawer_open = false;
         }
 
@@ -29987,6 +30032,9 @@ impl CacheChat {
             });
 
         let panel_pos = pos2(viewport.left() - DRAWER_WIDTH * (1.0 - progress), viewport.top());
+        let mut open_status = false;
+        let mut status_anchor = Pos2::ZERO;
+        let was_open = self.emoji_status_open;
         egui::Area::new(egui::Id::unique("main-navigation-panel"))
             .order(egui::Order::Foreground)
             .fixed_pos(panel_pos)
@@ -30051,22 +30099,32 @@ impl CacheChat {
                                 &name,
                             );
                         }
-                        painter.text(
+                        let name_rect = painter.text(
                             pos2(header.left() + 16.0, header.top() + 64.0),
                             Align2::LEFT_CENTER,
                             name,
                             appearance::themed_font(ui.ctx(), appearance::STYLE_HEADING),
                             colors.window_fg.gamma_multiply(opacity),
                         );
-                        // TODO: "Definir status de emoji" and the accounts
-                        // expander (chevron) have no Rustgram counterpart yet.
-                        painter.text(
+                        if let Some(id) = account.as_ref().and_then(|a| a.emoji_status) {
+                            let area = Rect::from_center_size(pos2(name_rect.right() + 16.0, name_rect.center().y), vec2(20.0, 20.0));
+                            match crate::sticker_anim::emoji_frame(ui.ctx(), id, 20.0) {
+                                Some(t) => egui::Image::new((t.id(), area.size())).paint_at(ui, area),
+                                None => { painter.text(area.center(), Align2::CENTER_CENTER, "★", appearance::themed_font(ui.ctx(), appearance::STYLE_HEADING), colors.window_active_text_fg.gamma_multiply(opacity)); }
+                            }
+                        }
+                        let status_rect = painter.text(
                             pos2(header.left() + 16.0, header.top() + 83.0),
                             Align2::LEFT_CENTER,
                             "Definir status de emoji",
                             appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL),
                             colors.window_active_text_fg.gamma_multiply(opacity),
                         );
+                        let status_resp = ui.interact(status_rect.expand(4.0), egui::Id::new("drawer-emoji-status"),
+                            if header_enabled { egui::Sense::click() } else { egui::Sense::hover() });
+                        status_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, header_enabled, "Definir status de emoji"));
+                        if header_enabled && status_resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                        if header_enabled && status_resp.clicked() { open_status = true; status_anchor = status_rect.left_bottom(); }
                         crate::icons::draw(
                             &painter,
                             pos2(header.right() - 24.0, header.top() + 64.0),
@@ -30297,6 +30355,15 @@ impl CacheChat {
                             });
                     });
             });
+        if open_status {
+            if self.my_account.as_ref().is_some_and(|a| a.premium) {
+                self.emoji_status_open = !self.emoji_status_open;
+                self.emoji_status_anchor = status_anchor;
+            } else {
+                self.notify("Status de emoji é um recurso do Telegram Premium");
+            }
+        }
+        if !self.drawer_open { self.emoji_status_open = false; }
         // Clicking a layer's content hoists it above the drawer panel, which
         // left the scrim eating every drawer row click until restart. Pin the
         // panel back on top of the scrim each frame so the rows stay clickable.
@@ -30304,6 +30371,54 @@ impl CacheChat {
             egui::Order::Foreground,
             egui::Id::unique("main-navigation-panel"),
         ));
+        self.emoji_status_picker(ctx, was_open);
+    }
+
+    fn emoji_status_picker(&mut self, ctx: &egui::Context, was_open: bool) {
+        if !self.emoji_status_open { return; }
+        if self.connected && !self.emoji_statuses_requested && self.emoji_statuses.is_none() {
+            self.emoji_statuses_requested = self.request.send(Request::EmojiStatuses).is_ok();
+        }
+        let colors = crate::theme::current(ctx).colors;
+        let mut chosen = None;
+        let inner = egui::Area::new(egui::Id::new("emoji-status-picker"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(self.emoji_status_anchor + vec2(0.0, 6.0))
+            .show(ctx, |ui| egui::Frame::popup(ui.style())
+                .fill(colors.window_bg)
+                .corner_radius(8.0)
+                .stroke(egui::Stroke::new(1.0, colors.divider))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    if let Some(ids) = self.emoji_statuses.as_ref() {
+                        egui::Grid::new("emoji-status-grid").spacing(vec2(4.0, 4.0)).show(ui, |ui| {
+                            for (index, id) in ids.iter().copied().enumerate() {
+                                let (rect, response) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::click());
+                                if response.hovered() { ui.painter().rect_filled(rect, 4.0, colors.window_bg_over); }
+                                match crate::sticker_anim::emoji_frame(ctx, id, 24.0) {
+                                    Some(t) => egui::Image::new((t.id(), vec2(24.0, 24.0))).paint_at(ui, Rect::from_center_size(rect.center(), vec2(24.0, 24.0))),
+                                    None => { ui.painter().text(rect.center(), Align2::CENTER_CENTER, "★", appearance::themed_font(ctx, appearance::STYLE_HEADING), colors.window_active_text_fg); }
+                                }
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Status {id}")));
+                                if response.clicked() { chosen = Some(Some(id)); }
+                                if (index + 1) % 8 == 0 { ui.end_row(); }
+                            }
+                        });
+                    } else {
+                        ui.label(if self.connected { "Carregando…" } else { "Conecte-se para escolher um status" });
+                    }
+                    if self.my_account.as_ref().is_some_and(|a| a.emoji_status.is_some()) && ui.button("Remover status").clicked() {
+                        chosen = Some(None);
+                    }
+                }));
+        if let Some(document_id) = chosen {
+            let previous = self.my_account.as_ref().and_then(|a| a.emoji_status);
+            if let Some(a) = self.my_account.as_mut() { a.emoji_status = document_id; }
+            let _ = self.request.send(Request::SetEmojiStatus { document_id, previous });
+            self.emoji_status_open = false;
+        } else if was_open && inner.response.clicked_elsewhere() {
+            self.emoji_status_open = false;
+        }
     }
 
     /// Visual v2 (Telegram Web K) translucent floating dropdown menu anchored below
@@ -30809,6 +30924,14 @@ impl CacheChat {
         self.my_account_fixture = true;
         self.my_account = Some(AccountProfile::synthetic());
         self.my_account_requested = true;
+    }
+
+    pub fn open_emoji_status_fixture(&mut self) {
+        self.open_main_menu_fixture();
+        self.emoji_status_open = true;
+        self.emoji_status_anchor = pos2(16.0, 92.0);
+        self.emoji_statuses = Some((1..=24).collect());
+        if let Some(a) = self.my_account.as_mut() { a.emoji_status = Some(1); }
     }
 
     fn about_dialog(&mut self, ctx: &egui::Context) {
@@ -46647,6 +46770,7 @@ mod main_menu_drawer_tests {
         ctx: egui::Context,
         app: CacheChat,
         time: f64,
+        requests: mpsc::Receiver<Request>,
     }
 
     impl Driver {
@@ -46657,7 +46781,9 @@ mod main_menu_drawer_tests {
             app.peer = None;
             app.my_account_fixture = true;
             app.my_account = Some(AccountProfile::synthetic());
-            Self { ctx, app, time: 0.0 }
+            let (tx, requests) = mpsc::channel();
+            app.request = tx;
+            Self { ctx, app, time: 0.0, requests }
         }
 
         fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
@@ -46841,5 +46967,39 @@ mod main_menu_drawer_tests {
         d.settle();
         d.escape();
         assert!(!d.app.rustgram_open);
+    }
+
+    #[test]
+    fn emoji_status_row_opens_picker_and_sets_or_removes_status() {
+        let mut d = Driver::new();
+        d.click(d.hamburger());
+        d.app.emoji_statuses = Some(vec![11, 12]);
+        let texts = d.settle();
+        d.click(at(&texts, "Definir status de emoji"));
+        assert!(d.app.emoji_status_open);
+        assert!(!d.app.settings_open, "status click must not open My Account");
+
+        let first_cell = d.app.emoji_status_anchor + vec2(8.0 + 16.0, 6.0 + 8.0 + 16.0);
+        d.click(first_cell);
+        assert!(matches!(d.requests.try_recv(), Ok(Request::SetEmojiStatus { document_id: Some(11), previous: None })));
+        assert_eq!(d.app.my_account.as_ref().and_then(|a| a.emoji_status), Some(11));
+        assert!(!d.app.emoji_status_open);
+
+        let texts = d.settle();
+        d.click(at(&texts, "Definir status de emoji"));
+        let texts = d.settle();
+        d.click(at(&texts, "Remover status"));
+        assert!(matches!(d.requests.try_recv(), Ok(Request::SetEmojiStatus { document_id: None, previous: Some(11) })));
+    }
+
+    #[test]
+    fn emoji_status_picker_requires_premium() {
+        let mut d = Driver::new();
+        d.app.my_account.as_mut().unwrap().premium = false;
+        d.click(d.hamburger());
+        let texts = d.settle();
+        d.click(at(&texts, "Definir status de emoji"));
+        assert!(!d.app.emoji_status_open);
+        assert!(d.app.notice.as_ref().is_some_and(|(notice, _)| notice.contains("Premium")));
     }
 }

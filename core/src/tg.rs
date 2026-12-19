@@ -41,6 +41,8 @@ pub struct Me {
     pub photo_id: Option<String>,
     /// Telegram Premium: gates voice transcription, like tdesktop.
     pub premium: bool,
+    /// Custom-emoji document used by the account's emoji status.
+    pub emoji_status: Option<i64>,
 }
 
 /// Which screen the frontend should show.
@@ -457,6 +459,10 @@ impl Telegram {
             phone: user.phone().map(str::to_owned),
             photo_id: user.photo().map(|photo| photo.photo_id.to_string()),
             premium: matches!(&user.raw, grammers_client::tl::enums::User::User(user) if user.premium),
+            emoji_status: match &user.raw {
+                grammers_client::tl::enums::User::User(user) => user.emoji_status.as_ref().and_then(crate::actions::emoji_status_document),
+                _ => None,
+            },
         };
         connection.me = Some(me.clone());
         if let Some(receiver) = connection.updates.take() {

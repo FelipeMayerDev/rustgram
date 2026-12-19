@@ -154,7 +154,8 @@ fn main() -> eframe::Result {
     let pinned_fixture = std::env::args().any(|arg| arg == "--fixture-pinned");
     let settings_fixture = std::env::args().any(|arg| arg == "--fixture-settings");
     let light_theme_fixture = std::env::args().any(|arg| arg == "--fixture-light-theme");
-    let main_menu_fixture = std::env::args().any(|arg| arg == "--fixture-main-menu");
+    let emoji_status_fixture = std::env::args().any(|a| a == "--fixture-emoji-status");
+    let main_menu_fixture = emoji_status_fixture || std::env::args().any(|arg| arg == "--fixture-main-menu");
     let visual_v2_flag = packaged || std::env::args().any(|arg| arg == "--visual-v2");
     let visual_v2_fixture = std::env::args().any(|arg| arg == "--fixture-visual-v2");
     let settings_sections_fixture = std::env::args()
@@ -709,7 +710,9 @@ fn main() -> eframe::Result {
                     light_theme_fixture,
                     visual_v2_fixture,
                 );
-                if main_menu_fixture {
+                if emoji_status_fixture {
+                    app.open_emoji_status_fixture();
+                } else if main_menu_fixture {
                     app.open_main_menu_fixture();
                 }
                 Ok(Box::new(app))
