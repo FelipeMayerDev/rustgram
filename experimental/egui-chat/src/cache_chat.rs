@@ -1150,10 +1150,8 @@ fn record_emoji_use(recents: &mut Vec<String>, emoji: &str) {
 const ONLINE_GREEN: Color32 = Color32::from_rgb(0x46, 0xba, 0x43);
 /// tdesktop's `st::mainMenuWidth`.
 const DRAWER_WIDTH: f32 = 264.0;
-/// Row height of the main menu drawer, like tdesktop's `st::mainMenu` items.
-const DRAWER_ROW_HEIGHT: f32 = 44.0;
-/// Left edge of the label column in the main menu drawer rows.
-const DRAWER_TEXT_LEFT: f32 = 72.0;
+/// Left edge of the label column in the main menu drawer rows (`st::mainMenu`).
+const MAIN_MENU_TEXT_LEFT: f32 = 72.0;
 type MediaKey = (i64, i32);
 
 /// Small vector glyphs for lightbox menu actions without upstream icon
@@ -10771,7 +10769,7 @@ fn drawer_row(
     let theme = crate::theme::current(ui.ctx());
     let colors = theme.colors;
     let (rect, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), DRAWER_ROW_HEIGHT),
+        vec2(ui.available_width(), theme.metrics.menu_row_height),
         egui::Sense::hover(),
     );
     let response = ui.interact(
@@ -10793,13 +10791,13 @@ fn drawer_row(
     };
     crate::icons::draw(
         ui.painter(),
-        pos2(rect.left() + 28.0, rect.center().y),
+        pos2(rect.left() + 25.0, rect.center().y),
         icon,
-        20.0,
+        18.0,
         icon_color,
     );
     ui.painter().text(
-        pos2(rect.left() + DRAWER_TEXT_LEFT, rect.center().y),
+        pos2(rect.left() + 48.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         appearance::themed_font(ui.ctx(), appearance::STYLE_MENU),
@@ -10827,10 +10825,84 @@ fn drawer_row(
     }
 }
 
-fn drawer_separator(ui: &mut Ui, opacity: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 13.0), egui::Sense::hover());
+/// Row specifically for the left main-menu drawer (`navigation_drawer`), keeping
+/// tdesktop's `st::mainMenu` icon/label columns without altering popup menus
+/// that share [`drawer_row`].
+fn main_menu_row(
+    ui: &mut Ui,
+    id: &'static str,
+    icon: Icon,
+    label: &str,
+    enabled: bool,
+    trailing: Option<&str>,
+    danger: bool,
+    opacity: f32,
+    disabled_hint: Option<&str>,
+) -> egui::Response {
+    let theme = crate::theme::current(ui.ctx());
+    let colors = theme.colors;
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), theme.metrics.menu_row_height),
+        egui::Sense::hover(),
+    );
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with(id),
+        if enabled { egui::Sense::click() } else { egui::Sense::hover() },
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if enabled && response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 0, colors.window_bg_over.gamma_multiply(opacity));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let icon_color = if danger && enabled {
+        colors.attention_button_fg.gamma_multiply(opacity)
+    } else if enabled {
+        colors.menu_icon_fg_over.gamma_multiply(opacity)
+    } else {
+        colors.window_sub_text_fg.gamma_multiply(opacity * 0.58)
+    };
+    crate::icons::draw(
+        ui.painter(),
+        pos2(rect.left() + 28.0, rect.center().y),
+        icon,
+        20.0,
+        icon_color,
+    );
+    ui.painter().text(
+        pos2(rect.left() + MAIN_MENU_TEXT_LEFT, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        appearance::themed_font(ui.ctx(), appearance::STYLE_MENU),
+        if danger && enabled {
+            colors.attention_button_fg.gamma_multiply(opacity)
+        } else if enabled {
+            colors.window_fg.gamma_multiply(opacity)
+        } else {
+            colors.window_sub_text_fg.gamma_multiply(opacity * 0.66)
+        },
+    );
+    if let Some(trailing) = trailing {
+        ui.painter().text(
+            pos2(rect.right() - 16.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            trailing,
+            appearance::themed_font(ui.ctx(), appearance::STYLE_TINY),
+            colors.window_sub_text_fg.gamma_multiply(opacity * if enabled { 0.9 } else { 0.66 }),
+        );
+    }
+    if !enabled && let Some(hint) = disabled_hint {
+        response.on_hover_text(hint)
+    } else {
+        response
+    }
+}
+
+fn main_menu_separator(ui: &mut Ui, opacity: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
     ui.painter().hline(
-        (rect.left() + 16.0)..=(rect.right() - 16.0),
+        rect.left()..=rect.right(),
         rect.center().y,
         egui::Stroke::new(1.0, crate::theme::current(ui.ctx()).colors.divider.gamma_multiply(opacity)),
     );
@@ -10865,7 +10937,7 @@ fn drawer_night_mode_row(ui: &mut Ui, opacity: f32, night: bool) -> egui::Respon
     let theme = crate::theme::current(ui.ctx());
     let colors = theme.colors;
     let (rect, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), DRAWER_ROW_HEIGHT),
+        vec2(ui.available_width(), theme.metrics.menu_row_height),
         egui::Sense::hover(),
     );
     let response =
@@ -10880,7 +10952,8 @@ fn drawer_night_mode_row(ui: &mut Ui, opacity: f32, night: bool) -> egui::Respon
     };
     if response.hovered() {
         ui.painter()
-            .rect_filled(rect, 7, colors.window_bg_over.gamma_multiply(opacity));
+            .rect_filled(rect, 0, colors.window_bg_over.gamma_multiply(opacity));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let icon_color = colors.menu_icon_fg_over.gamma_multiply(opacity);
     let glyph_center = pos2(rect.left() + 28.0, rect.center().y);
@@ -10888,15 +10961,15 @@ fn drawer_night_mode_row(ui: &mut Ui, opacity: f32, night: bool) -> egui::Respon
         drawer_moon_glyph(
             ui.painter(),
             glyph_center,
-            10.0,
+            9.5,
             icon_color,
             hover_bg.gamma_multiply(opacity),
         );
     } else {
-        drawer_sun_glyph(ui.painter(), glyph_center, 10.0, icon_color);
+        drawer_sun_glyph(ui.painter(), glyph_center, 9.5, icon_color);
     }
     ui.painter().text(
-        pos2(rect.left() + DRAWER_TEXT_LEFT, rect.center().y),
+        pos2(rect.left() + MAIN_MENU_TEXT_LEFT, rect.center().y),
         Align2::LEFT_CENTER,
         "Modo noturno",
         appearance::themed_font(ui.ctx(), appearance::STYLE_MENU),
@@ -29893,13 +29966,15 @@ impl CacheChat {
                     .show(area, |ui| {
                         ui.set_min_size(vec2(DRAWER_WIDTH, viewport.height()));
                         ui.set_max_size(vec2(DRAWER_WIDTH, viewport.height()));
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         let opacity = progress;
                         let can_interact = self.drawer_open && progress > 0.95;
                         let account = self.my_account.clone();
+                        let header_h = 100.0;
                         // The header is tdesktop's account entry: clicking it opens My Account.
                         let header_enabled = account.is_some() && can_interact;
                         let (header, header_response) = ui.allocate_exact_size(
-                            vec2(DRAWER_WIDTH, 148.0),
+                            vec2(DRAWER_WIDTH, header_h),
                             if header_enabled {
                                 egui::Sense::click()
                             } else {
@@ -29919,7 +29994,7 @@ impl CacheChat {
                                 .set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         let painter = ui.painter();
-                        let avatar = pos2(header.left() + 40.0, header.top() + 40.0);
+                        let avatar = pos2(header.left() + 38.0, header.top() + 29.0);
                         let name = match account.as_ref() {
                             Some(account) => account.name.clone(),
                             None => "Rustgram".to_owned(),
@@ -29931,20 +30006,20 @@ impl CacheChat {
                             .and_then(|id| id.parse::<i64>().ok())
                             .and_then(|photo| self.request_avatar_photo(account.as_ref()?.id, photo));
                         if let Some(photo) = photo {
-                            egui::Image::new((photo.id(), vec2(48.0, 48.0)))
-                                .corner_radius(24)
-                                .paint_at(ui, Rect::from_center_size(avatar, vec2(48.0, 48.0)));
+                            egui::Image::new((photo.id(), vec2(44.0, 44.0)))
+                                .corner_radius(22)
+                                .paint_at(ui, Rect::from_center_size(avatar, vec2(44.0, 44.0)));
                         } else {
                             appearance::draw_initials_avatar(
                                 &painter,
                                 avatar,
-                                24.0,
+                                22.0,
                                 account.as_ref().map_or(0, |account| account.id),
                                 &name,
                             );
                         }
                         painter.text(
-                            pos2(header.left() + 16.0, header.top() + 92.0),
+                            pos2(header.left() + 16.0, header.top() + 64.0),
                             Align2::LEFT_CENTER,
                             name,
                             appearance::themed_font(ui.ctx(), appearance::STYLE_HEADING),
@@ -29953,7 +30028,7 @@ impl CacheChat {
                         // TODO: "Definir status de emoji" and the accounts
                         // expander (chevron) have no Rustgram counterpart yet.
                         painter.text(
-                            pos2(header.left() + 16.0, header.top() + 118.0),
+                            pos2(header.left() + 16.0, header.top() + 83.0),
                             Align2::LEFT_CENTER,
                             "Definir status de emoji",
                             appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL),
@@ -29961,7 +30036,7 @@ impl CacheChat {
                         );
                         crate::icons::draw(
                             &painter,
-                            pos2(header.right() - 26.0, header.top() + 92.0),
+                            pos2(header.right() - 24.0, header.top() + 64.0),
                             Icon::DownArrow,
                             16.0,
                             colors.menu_icon_fg.gamma_multiply(opacity),
@@ -29972,39 +30047,42 @@ impl CacheChat {
                             egui::Stroke::new(1.0, colors.divider.gamma_multiply(opacity)),
                         );
                         let mut open_account = header_enabled && header_response.clicked();
-                        if drawer_row(
-                            ui,
-                            "drawer-my-profile",
-                            Icon::Contact,
-                            "Meu perfil",
-                            can_interact,
-                            None,
-                            false,
-                            opacity,
-                            None,
-                        )
-                        .clicked()
-                        {
-                            open_account = true;
-                        }
-                        if open_account {
-                            self.drawer_open = false;
-                            self.clear_settings_sections();
-                            self.settings_open = true;
-                            self.settings_account = true;
-                            self.settings_home = false;
-                            self.settings_search.clear();
-                        }
-                        drawer_separator(ui, opacity);
 
+                        let row_h = crate::theme::current(ui.ctx()).metrics.menu_row_height;
+                        let scroll_h = (viewport.height() - header_h).max(120.0);
                         egui::ScrollArea::vertical()
                             .id_salt("main-navigation-items")
-                            .max_height((ui.available_height() - 88.0).max(120.0))
+                            .max_height(scroll_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.set_width(DRAWER_WIDTH);
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                if drawer_row(
+                                if main_menu_row(
+                                    ui,
+                                    "drawer-my-profile",
+                                    Icon::Contact,
+                                    "Meu perfil",
+                                    can_interact,
+                                    None,
+                                    false,
+                                    opacity,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    open_account = true;
+                                }
+                                if open_account {
+                                    self.drawer_open = false;
+                                    self.clear_settings_sections();
+                                    self.settings_open = true;
+                                    self.settings_account = true;
+                                    self.settings_home = false;
+                                    self.settings_search.clear();
+                                }
+                                main_menu_separator(ui, opacity);
+
+                                if main_menu_row(
                                     ui,
                                     "drawer-new-group",
                                     Icon::Group,
@@ -30019,7 +30097,7 @@ impl CacheChat {
                                 {
                                     self.open_group_creator();
                                 }
-                                if drawer_row(
+                                if main_menu_row(
                                     ui,
                                     "drawer-new-channel",
                                     Icon::Channel,
@@ -30034,10 +30112,7 @@ impl CacheChat {
                                 {
                                     self.open_channel_creator();
                                 }
-                                let archived_shortcut = self
-                                    .shortcut_binding(crate::shortcuts::ShortcutAction::OpenArchivedChats)
-                                    .display_label();
-                                if drawer_row(
+                                if main_menu_row(
                                     ui,
                                     "drawer-contacts",
                                     Icon::Contacts,
@@ -30054,7 +30129,7 @@ impl CacheChat {
                                 }
                                 // TODO: calls have no Rustgram counterpart yet; the
                                 // row stays inert like tdesktop's disabled entries.
-                                drawer_row(
+                                main_menu_row(
                                     ui,
                                     "drawer-calls",
                                     Icon::Call,
@@ -30065,7 +30140,7 @@ impl CacheChat {
                                     opacity,
                                     Some("As chamadas ainda não estão disponíveis no Rustgram."),
                                 );
-                                if drawer_row(
+                                if main_menu_row(
                                     ui,
                                     "drawer-saved-messages",
                                     Icon::Saved,
@@ -30081,8 +30156,7 @@ impl CacheChat {
                                     self.drawer_open = false;
                                     self.open_shortcut_chat(0);
                                 }
-
-                                let response = drawer_row(
+                                if main_menu_row(
                                     ui,
                                     "drawer-settings",
                                     Icon::Settings,
@@ -30092,15 +30166,15 @@ impl CacheChat {
                                     false,
                                     opacity,
                                     None,
-                                );
-                                if response.clicked() {
+                                )
+                                .clicked()
+                                {
                                     self.drawer_open = false;
                                     self.settings_search.clear();
                                     self.settings_open = true;
                                     self.settings_home = true;
                                 }
-                                drawer_separator(ui, opacity);
-                                if drawer_row(
+                                if main_menu_row(
                                     ui,
                                     "drawer-rustgram",
                                     Icon::Bot,
@@ -30118,171 +30192,20 @@ impl CacheChat {
                                 }
                                 // tdesktop's Night mode row: the switch flips
                                 // between the night and day palettes at runtime.
-                                let response = drawer_night_mode_row(ui, opacity, self.night_mode);
-                                if response.clicked() {
+                                if drawer_night_mode_row(ui, opacity, self.night_mode).clicked() {
                                     self.set_night_mode(ui.ctx(), !self.night_mode);
                                 }
-                                drawer_separator(ui, opacity);
-                                let refresh = if self.connected {
-                                    "Sincronizar"
-                                } else if self.live {
-                                    "Conectar"
-                                } else {
-                                    "Atualizar cache"
-                                };
-                                if drawer_row(
-                                    ui,
-                                    "drawer-refresh",
-                                    Icon::Refresh,
-                                    refresh,
-                                    can_interact,
-                                    None,
-                                    false,
-                                    opacity,
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    self.drawer_open = false;
-                                    self.refresh();
-                                }
-                                // Same convention as the archive bar in the list: the
-                                // number of archived chats with unread messages, as a
-                                // badge in place of the shortcut label while it is set.
-                                let archived_unread = crate::rich_text::archived_badge_count(
-                                    self.archived_unread_server,
-                                    crate::rich_text::archived_unread_count(&self.dialogs),
-                                ) as i32;
-                                let archived_trailing: Option<&str> =
-                                    if archived_unread > 0 { None } else { Some(&archived_shortcut) };
-                                let archived_response = drawer_row(
-                                    ui,
-                                    "drawer-archived",
-                                    Icon::Archive,
-                                    "Arquivados",
-                                    can_interact,
-                                    archived_trailing,
-                                    false,
-                                    opacity,
-                                    None,
-                                );
-                                if archived_unread > 0 {
-                                    crate::widgets::badge(
-                                        ui.painter(),
-                                        archived_response.rect.right() - 13.0,
-                                        archived_response.rect.center().y,
-                                        archived_unread,
-                                        false,
-                                        crate::theme::current(ui.ctx()),
-                                    );
-                                }
-                                if archived_response.clicked() {
-                                    self.drawer_open = false;
-                                    self.open_archived_chats();
-                                }
-                                if drawer_row(
-                                    ui,
-                                    "drawer-shortcuts",
-                                    Icon::InfoSidebar,
-                                    "Atalhos do teclado",
-                                    can_interact,
-                                    None,
-                                    false,
-                                    opacity,
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    self.drawer_open = false;
-                                    self.shortcuts_open = true;
-                                }
 
-                                if drawer_row(
-                                    ui,
-                                    "drawer-about",
-                                    Icon::InfoSidebar,
-                                    "Sobre o Rustgram",
-                                    can_interact,
-                                    None,
-                                    false,
-                                    opacity,
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    self.drawer_open = false;
-                                    self.about_open = true;
+                                // Push the logout/version footer to the bottom when
+                                // there is spare vertical room, without hiding rows
+                                // on a normal 1176×704 window.
+                                let primary_h = 9.0 * row_h + 6.0;
+                                let footer_h = 6.0 + row_h + 15.0;
+                                let spare = (scroll_h - primary_h - footer_h - 1.0).max(0.0);
+                                if spare > 0.0 {
+                                    ui.add_space(spare);
                                 }
-                                #[cfg(any(target_os = "linux", target_os = "windows"))]
-                                {
-                                    let enabled = can_interact && self.connected;
-                                    let state = if !self.connected {
-                                        "Indisponível"
-                                    } else if self.autoplay {
-                                        "Ativadas"
-                                    } else {
-                                        "Desativadas"
-                                    };
-                                    if drawer_row(
-                                        ui,
-                                        "drawer-animations",
-                                        Icon::Animations,
-                                        "Animações",
-                                        enabled,
-                                        Some(state),
-                                        false,
-                                        opacity,
-                                        Some("A reprodução automática exige conexão com o Telegram."),
-                                    )
-                                    .clicked()
-                                    {
-                                        self.autoplay = !self.autoplay;
-                                    }
-                                }
-                                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-                                {
-                                    let response = drawer_row(
-                                        ui,
-                                        "drawer-animations",
-                                        Icon::Animations,
-                                        "Animações",
-                                        false,
-                                        Some("Indisponível"),
-                                        false,
-                                        opacity,
-                                        Some("Animações não estão disponíveis nesta visualização."),
-                                    );
-                                    drop(response);
-                                }
-                                if self.live && self.connected {
-                                    let response = drawer_row(
-                                        ui,
-                                        "drawer-lock-telegram",
-                                        Icon::Lock,
-                                        "Bloquear Telegram",
-                                        false,
-                                        Some("Indisponível"),
-                                        false,
-                                        opacity,
-                                        Some("O bloqueio de sessão não está disponível nesta visualização."),
-                                    );
-                                    drop(response);
-                                }
-                            });
-
-                        ui.with_layout(
-                            egui::Layout::bottom_up(egui::Align::Min),
-                            |ui| {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Rustgram · v{}",
-                                        env!("CARGO_PKG_VERSION")
-                                    ))
-                                    .size(11.0)
-                                    .color(colors.window_sub_text_fg.gamma_multiply(opacity * 0.8)),
-                                );
-                                ui.add_space(4.0);
+                                main_menu_separator(ui, opacity);
                                 let logout_enabled = can_interact
                                     && (!self.live || self.connected)
                                     && !self.signing_out;
@@ -30300,7 +30223,7 @@ impl CacheChat {
                                 } else {
                                     None
                                 };
-                                if drawer_row(
+                                if main_menu_row(
                                     ui,
                                     "drawer-logout",
                                     Icon::LogOut,
@@ -30316,9 +30239,29 @@ impl CacheChat {
                                     self.drawer_open = false;
                                     self.confirm_logout = true;
                                 }
-                                ui.add_space(8.0);
-                            },
-                        );
+                                let (ver_rect, ver_resp) = ui.allocate_exact_size(
+                                    vec2(DRAWER_WIDTH, 15.0),
+                                    if can_interact {
+                                        egui::Sense::click()
+                                    } else {
+                                        egui::Sense::hover()
+                                    },
+                                );
+                                if can_interact && ver_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                ui.painter().text(
+                                    pos2(ver_rect.left() + 16.0, ver_rect.center().y - 1.0),
+                                    Align2::LEFT_CENTER,
+                                    format!("Rustgram · v{}", env!("CARGO_PKG_VERSION")),
+                                    appearance::themed_font(ui.ctx(), appearance::STYLE_TINY),
+                                    colors.window_sub_text_fg.gamma_multiply(opacity * 0.8),
+                                );
+                                if can_interact && ver_resp.clicked() {
+                                    self.drawer_open = false;
+                                    self.about_open = true;
+                                }
+                            });
                     });
             });
         // Clicking a layer's content hoists it above the drawer panel, which
@@ -46431,8 +46374,13 @@ mod main_menu_drawer_tests {
 
         fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
             self.time += 1.0 / 60.0;
+            // Real 1176×704 Wayland logical-px window at default 150% zoom
+            // (`ctx.set_zoom_factor(1.5)` → 784×469.33 egui design points).
+            let scale = crate::theme::current(&self.ctx)
+                .scale_factor(crate::theme::current(&self.ctx).metrics.interface_scale);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1176.0 / scale, 704.0 / scale));
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                screen_rect: Some(screen),
                 events,
                 time: Some(self.time),
                 ..Default::default()
@@ -46449,7 +46397,9 @@ mod main_menu_drawer_tests {
                 .iter()
                 .filter_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) => {
-                        Some((text.galley.text().to_owned(), text.pos + text.galley.size() * 0.5))
+                        let center = text.pos + text.galley.size() * 0.5;
+                        (shape.clip_rect.contains(center) && screen.contains(center))
+                            .then(|| (text.galley.text().to_owned(), center))
                     }
                     _ => None,
                 })
@@ -46524,10 +46474,11 @@ mod main_menu_drawer_tests {
             let pos = at(&texts, label);
             assert!(pos.x < DRAWER_WIDTH + 80.0, "`{label}` painted in the drawer column: {pos:?}");
         }
-        // 44px rows, labels at x = 72.
+        // Theme row height, labels at x = 72, all visible without scrolling at 1176×704.
+        let row_h = crate::theme::current(&d.ctx).metrics.menu_row_height;
         let group = at(&texts, "Novo grupo");
         let channel = at(&texts, "Novo canal");
-        assert!((channel.y - group.y - DRAWER_ROW_HEIGHT).abs() < 0.5, "{group:?} {channel:?}");
+        assert!((channel.y - group.y - row_h).abs() < 0.5, "{group:?} {channel:?}");
         let galley_left = |label: &str| {
             let pos = at(&texts, label);
             let font = appearance::themed_font(&d.ctx, appearance::STYLE_MENU);
@@ -46536,14 +46487,14 @@ mod main_menu_drawer_tests {
                 .fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font, Color32::WHITE).size().x);
             pos.x - width * 0.5
         };
-        assert!((galley_left("Novo grupo") - DRAWER_TEXT_LEFT).abs() < 0.5);
+        assert!((galley_left("Novo grupo") - MAIN_MENU_TEXT_LEFT).abs() < 0.5);
 
         // Esc closes; reopen and click the scrim outside the panel.
         d.escape();
         assert!(!d.app.drawer_open, "Esc closes the drawer");
         d.click(d.hamburger());
         assert!(d.app.drawer_open);
-        d.click(pos2(DRAWER_WIDTH + 200.0, 400.0));
+        d.click(pos2(DRAWER_WIDTH + 200.0, 250.0));
         assert!(!d.app.drawer_open, "scrim click closes the drawer");
     }
 
