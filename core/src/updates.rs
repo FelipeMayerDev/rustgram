@@ -496,8 +496,12 @@ mod notification_tests {
 }
 
 pub async fn run(client: Client, receiver: mpsc::Receiver<UpdatesLike>, db: Db, ui: Arc<UiSink>) {
-    // Replay what arrived while closed (getDifference), like official clients.
-    let configuration = UpdatesConfiguration { catch_up: true };
+    // No catch-up: grammers would replay every channel's gap one
+    // getChannelDifference at a time, and while a slow one (12–45 s seen) is
+    // pending Telegram holds every other reply on the connection, stalling
+    // the UI for minutes after start. Dialogs, unread counts and histories
+    // are fetched fresh anyway; tdesktop also fills channel gaps only on demand.
+    let configuration = UpdatesConfiguration { catch_up: false };
     let mut stream = match client.stream_updates(receiver, configuration).await {
         Ok(stream) => stream,
         Err(_) => {
