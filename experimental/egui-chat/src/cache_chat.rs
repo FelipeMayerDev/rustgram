@@ -1234,13 +1234,13 @@ impl GlobalSearchTab {
 
     fn label(self) -> &'static str {
         match self {
-            GlobalSearchTab::Chats => "Chats",
-            GlobalSearchTab::Messages => "Messages",
-            GlobalSearchTab::Media => "Media",
-            GlobalSearchTab::Files => "Files",
+            GlobalSearchTab::Chats => "Conversas",
+            GlobalSearchTab::Messages => "Mensagens",
+            GlobalSearchTab::Media => "Mídia",
+            GlobalSearchTab::Files => "Arquivos",
             GlobalSearchTab::Links => "Links",
-            GlobalSearchTab::Music => "Music",
-            GlobalSearchTab::Voice => "Voice",
+            GlobalSearchTab::Music => "Músicas",
+            GlobalSearchTab::Voice => "Voz",
             GlobalSearchTab::Gifs => "GIFs",
         }
     }
@@ -1261,14 +1261,14 @@ impl GlobalSearchTab {
 
     fn empty_result(self) -> &'static str {
         match self {
-            GlobalSearchTab::Chats => "No chats found.",
-            GlobalSearchTab::Messages => "No messages found.",
-            GlobalSearchTab::Media => "No media found.",
-            GlobalSearchTab::Files => "No files found.",
-            GlobalSearchTab::Links => "No links found.",
-            GlobalSearchTab::Music => "No music found.",
-            GlobalSearchTab::Voice => "No voice messages found.",
-            GlobalSearchTab::Gifs => "No GIFs found.",
+            GlobalSearchTab::Chats => "Nenhuma conversa encontrada.",
+            GlobalSearchTab::Messages => "Nenhuma mensagem encontrada.",
+            GlobalSearchTab::Media => "Nenhuma mídia encontrada.",
+            GlobalSearchTab::Files => "Nenhum arquivo encontrado.",
+            GlobalSearchTab::Links => "Nenhum link encontrado.",
+            GlobalSearchTab::Music => "Nenhuma música encontrada.",
+            GlobalSearchTab::Voice => "Nenhuma mensagem de voz encontrada.",
+            GlobalSearchTab::Gifs => "Nenhum GIF encontrado.",
         }
     }
 }
@@ -32310,16 +32310,16 @@ impl CacheChat {
                     ui.vertical_centered(|ui| {
                         ui.spinner();
                         ui.weak(if self.global_pending {
-                            "Searching…"
+                            "Buscando…"
                         } else {
-                            "Waiting to search…"
+                            "Aguardando para buscar…"
                         });
                     });
                 } else if let Some(error) = self.global_error.clone() {
                     ui.add_space(18.0);
                     ui.vertical_centered(|ui| {
                         ui.colored_label(Color32::LIGHT_RED, &error);
-                        if self.live && !self.connected && ui.button("Connect").clicked() {
+                        if self.live && !self.connected && ui.button("Conectar").clicked() {
                             self.refresh();
                         }
                     });
@@ -32385,11 +32385,11 @@ impl CacheChat {
                 .as_deref()
                 .map(str::to_owned)
                 .or_else(|| chat.username.as_deref().map(|name| format!("@{name}")))
-                .or_else(|| chat.members.map(|count| format!("{count} members")))
+                .or_else(|| chat.members.map(|count| member_subtitle(&chat.kind, Some(count), None)))
                 .unwrap_or_else(|| match chat.kind.as_str() {
-                    "user" => "Person".into(),
-                    "channel" => "Channel".into(),
-                    _ => "Group".into(),
+                    "user" => "Pessoa".into(),
+                    "channel" => "Canal".into(),
+                    _ => "Grupo".into(),
                 });
             list_line(
                 ui,
@@ -44827,7 +44827,7 @@ mod tests {
         assert!(GlobalSearchTab::ALL.contains(&GlobalSearchTab::Gifs));
         assert_eq!(GlobalSearchTab::Media.kind(), Some("media"));
         assert_eq!(GlobalSearchTab::Gifs.kind(), Some("gif"));
-        assert_eq!(GlobalSearchTab::Media.label(), "Media");
+        assert_eq!(GlobalSearchTab::Media.label(), "Mídia");
         assert_eq!(GlobalSearchTab::Gifs.label(), "GIFs");
     }
 
