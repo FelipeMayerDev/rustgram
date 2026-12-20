@@ -22784,9 +22784,35 @@ impl CacheChat {
                 peer_id,
                 id,
                 reactions,
-            } if self.peer == Some(peer_id) => {
-                if let Ok(index) = self.history.binary_search_by_key(&id, |row| row.id) {
-                    self.history[index].reactions = reactions;
+            } => {
+                let mut visible_changed = false;
+                if self.peer == Some(peer_id) {
+                    if let Ok(index) = self.history.binary_search_by_key(&id, |row| row.id) {
+                        self.history[index].reactions = reactions.clone();
+                        visible_changed = true;
+                    }
+                    if let Some(preview) = self.reply_previews.get_mut(&id) {
+                        preview.reactions = reactions.clone();
+                    }
+                }
+                // A message can be stashed while another chat or a forum
+                // topic is open. The core cache has already persisted this
+                // update, but the in-memory rows are restored before their
+                // next page refresh; keep those rows in sync too.
+                if let Some(rows) = self.page_stashes.get_mut(&peer_id)
+                    && let Ok(index) = rows.binary_search_by_key(&id, |row| row.id)
+                {
+                    rows[index].reactions = reactions.clone();
+                    self.layout_stashes.remove(&peer_id);
+                }
+                for ((peer, _), rows) in &mut self.topic_page_stashes {
+                    if *peer == peer_id
+                        && let Some(row) = rows.iter_mut().find(|row| row.id == id)
+                    {
+                        row.reactions = reactions.clone();
+                    }
+                }
+                if visible_changed {
                     self.layout.clear();
                 }
             }
@@ -48527,6 +48553,32 @@ mod tests {
         assert_eq!(app.reply_previews[&12].text, "original");
         assert!(super::repair_targets(&app.history, &app.checked_targets, None).is_empty());
         assert!(!app.deleted_pending.contains(&peer));
+    }
+
+    #[test]
+    fn reaction_update_refreshes_stashed_and_reply_preview_rows_without_duplicates() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, true, true);
+        let peer = app.peer.unwrap();
+        let mut stashed = super::fixture_message(peer, 12, "sticker", 0);
+        stashed.kind = "sticker".into();
+        app.page_stashes.insert(peer, vec![stashed.clone()]);
+        app.topic_page_stashes.insert((peer, 71), vec![stashed]);
+        app.layout_stashes.insert(peer, (Vec::new(), vec![0.0]));
+        app.reply_previews.insert(12, super::fixture_message(peer, 12, "sticker", 0));
+
+        let reactions = vec![rustgram_core::store::chats::Reaction {
+            emoji: "❤️".into(),
+            count: 1,
+            mine: false,
+        }];
+        app.event(super::UiEvent::Reactions { peer_id: peer, id: 12, reactions: reactions.clone() });
+
+        assert_eq!(app.page_stashes[&peer][0].reactions, reactions);
+        assert_eq!(app.topic_page_stashes[&(peer, 71)][0].reactions, reactions);
+        assert_eq!(app.reply_previews[&12].reactions, reactions);
+        assert!(!app.layout_stashes.contains_key(&peer));
+        assert_eq!(app.page_stashes[&peer].iter().filter(|row| row.id == 12).count(), 1);
     }
 
     #[test]
