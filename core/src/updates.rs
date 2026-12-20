@@ -261,6 +261,10 @@ pub struct UiSink {
 }
 
 impl UiSink {
+    /// Forwards a voice-engine event generated outside the Telegram update loop.
+    pub fn voice_call_event(&self, event: crate::voice_call::VoiceCallEvent) {
+        self.send(vec![UiEvent::VoiceCall { event }]);
+    }
     pub fn set_notifier(&self, notifier: Box<dyn Notifier>) {
         let _ = self.notifier.set(notifier);
     }
@@ -625,14 +629,14 @@ pub async fn run(client: Client, receiver: mpsc::Receiver<UpdatesLike>, db: Db, 
             notification_gate.reconnect(unix_timestamp());
             events.push(UiEvent::Connection { online: true });
         }
-        events.extend(apply(&db, &root, &recent, &call_manager, first));
+        if let Some(event) = apply(&client, &ui, &db, &root, &recent, &call_manager, first).await { events.push(event); }
         notify_new(&ui, &db, &mut notification_gate, &events);
         // Gather whatever else arrives right away into the same batch.
         while events.len() < MAX_BATCH {
             match timeout(BATCH_WINDOW, stream.next()).await {
                 Ok(Ok(update)) => {
                     let start = events.len();
-                    events.extend(apply(&db, &root, &recent, &call_manager, update));
+                    if let Some(event) = apply(&client, &ui, &db, &root, &recent, &call_manager, update).await { events.push(event); }
                     notify_new(&ui, &db, &mut notification_gate, &events[start..]);
                 }
                 _ => break,
@@ -708,7 +712,7 @@ fn forum_root_id(message: &tl::enums::Message) -> Option<i32> {
     header.reply_to_top_id.or_else(|| header.forum_topic.then_some(header.reply_to_msg_id).flatten())
 }
 
-fn apply(db: &Db, root: &std::path::Path, recent: &crate::tg::RecentMessages, calls: &Arc<crate::voice_call::VoiceCallManager>, update: Update) -> Option<UiEvent> {
+async fn apply(client: &Client, ui: &Arc<UiSink>, db: &Db, root: &std::path::Path, recent: &crate::tg::RecentMessages, calls: &Arc<crate::voice_call::VoiceCallManager>, update: Update) -> Option<UiEvent> {
     match update {
         Update::NewMessage(message) => {
             let peer_id = chats::dialog_id(message.peer_id());
@@ -753,13 +757,13 @@ fn apply(db: &Db, root: &std::path::Path, recent: &crate::tg::RecentMessages, ca
             store(db, |conn| cache::delete_messages(conn, peer_id, &ids));
             Some(UiEvent::Deleted { peer_id, ids })
         }
-        Update::Raw(raw) => raw_event(db, calls, raw.raw),
+        Update::Raw(raw) => raw_event(client, Arc::clone(ui), db, calls, raw.raw).await,
         _ => None,
     }
 }
 
 /// Updates grammers has no wrapper for yet.
-fn raw_event(db: &Db, calls: &Arc<crate::voice_call::VoiceCallManager>, update: tl::enums::Update) -> Option<UiEvent> {
+async fn raw_event(client: &Client, ui: Arc<UiSink>, db: &Db, calls: &Arc<crate::voice_call::VoiceCallManager>, update: tl::enums::Update) -> Option<UiEvent> {
     use tl::enums::Update as U;
     if let Some(event) = raw_theme_event(&update) {
         return Some(event);
@@ -767,16 +771,30 @@ fn raw_event(db: &Db, calls: &Arc<crate::voice_call::VoiceCallManager>, update: 
     match update {
         // A call to this account: Rustgram has no audio stack, so it only says
         // who is calling; the call itself is answered in Telegram's app.
-        U::PhoneCall(call) => calls
-            .ingest_call_update(call.phone_call)
-            .ok()
-            .flatten()
-            .map(|event| UiEvent::VoiceCall { event }),
-        U::PhoneCallSignalingData(data) => calls
-            .signaling_event(data.phone_call_id, data.data)
-            .ok()
-            .flatten()
-            .map(|event| UiEvent::VoiceCall { event }),
+        U::PhoneCall(call) => {
+            let call_id = match &call.phone_call {
+                tl::enums::PhoneCall::Requested(call) => call.id,
+                tl::enums::PhoneCall::Waiting(call) => call.id,
+                tl::enums::PhoneCall::Accepted(call) => call.id,
+                tl::enums::PhoneCall::Call(call) => call.id,
+                tl::enums::PhoneCall::Discarded(call) => call.id,
+                tl::enums::PhoneCall::Empty(call) => call.id,
+            };
+            if let tl::enums::PhoneCall::Requested(request) = &call.phone_call {
+                ui.notify_call(db, request.admin_id);
+            }
+            let event = match calls.ingest_call_update(client, Arc::clone(&ui), call.phone_call).await {
+                Ok(event) => event,
+                Err(error) => calls.fail_call(call_id, error.message).ok().flatten(),
+            };
+            event.map(|event| UiEvent::VoiceCall { event })
+        }
+        U::PhoneCallSignalingData(data) => {
+            // The packet is delivered directly to tgcalls and never crosses
+            // the UI serialization boundary.
+            let _ = calls.signaling_event(data.phone_call_id, data.data);
+            None
+        }
         U::ReadHistoryOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
             read_outbox(db, peer_id, read.max_id)
