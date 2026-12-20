@@ -83,6 +83,7 @@ struct CallRecord {
     #[cfg(feature = "voip-engine-api")]
     dh: Option<std::sync::Arc<Mutex<DhExchange>>>,
     key: Option<[u8; 256]>,
+    verified: bool,
 }
 
 impl Drop for CallRecord {
@@ -540,6 +541,7 @@ impl VoiceCallManager {
                 expected_ga_hash: None,
                 dh: Some(std::sync::Arc::new(Mutex::new(dh))),
                 key: None,
+                verified: false,
             },
         );
         schedule_timeout(
@@ -738,6 +740,7 @@ impl VoiceCallManager {
                             #[cfg(feature = "voip-engine-api")]
                             dh: None,
                             key: None,
+                            verified: false,
                         },
                     );
                     drop(calls);
@@ -777,6 +780,7 @@ impl VoiceCallManager {
                             #[cfg(feature = "voip-engine-api")]
                             dh: None,
                             key: None,
+                            verified: false,
                         },
                     );
                     Ok(Some(VoiceCallEvent::Changed { call: snap }))
@@ -989,7 +993,7 @@ impl VoiceCallManager {
                 "call ended during DH negotiation",
             ));
         };
-        if record.key.is_some() {
+        if record.verified {
             key.zeroize();
             return Err(UiError::new(
                 "CALL_REPLAY",
@@ -998,6 +1002,9 @@ impl VoiceCallManager {
         }
         record.access_hash = call.access_hash;
         record.key = Some(key);
+        record.verified = true;
+        record.expected_ga_hash = None;
+        let _dh = record.dh.take();
         record.snapshot.verification_code = Some(verification_code(
             record.key.as_ref().expect("just stored"),
             caller_ga,
@@ -1014,6 +1021,17 @@ impl VoiceCallManager {
             ui,
             snapshot.clone(),
         )?;
+        if let Some(record) = self
+            .calls
+            .lock()
+            .map_err(UiError::internal)?
+            .get_mut(&call.id)
+        {
+            if let Some(secret) = &mut record.key {
+                secret.zeroize();
+            }
+            record.key = None;
+        }
         Ok(VoiceCallEvent::Changed { call: snapshot })
     }
 
@@ -1151,7 +1169,7 @@ impl VoiceCallManager {
             .map_err(UiError::internal)?
             .get(&call_id)
             .is_some_and(|r| {
-                r.key.is_some()
+                r.verified
                     && matches!(
                         r.snapshot.state,
                         VoiceCallState::Connecting | VoiceCallState::Active
@@ -1202,6 +1220,7 @@ impl VoiceCallManager {
             key.zeroize();
         }
         record.key = None;
+        record.verified = false;
         #[cfg(feature = "voip-engine-api")]
         let _dh = record.dh.take();
         record.snapshot.state = VoiceCallState::Failed;
@@ -1232,7 +1251,7 @@ impl VoiceCallManager {
             .map_err(UiError::internal)?
             .get(&call_id)
             .is_some_and(|record| {
-                record.key.is_some()
+                record.verified
                     && matches!(
                         record.snapshot.state,
                         VoiceCallState::Connecting | VoiceCallState::Active
@@ -1368,6 +1387,7 @@ mod tests {
             #[cfg(feature = "voip-engine-api")]
             dh: None,
             key: None,
+            verified: false,
         }
     }
 
@@ -1405,7 +1425,7 @@ mod tests {
         let manager = VoiceCallManager::default();
         assert!(!manager.signaling_event(42, vec![0, 1, 255]).unwrap());
         let mut active = incoming(VoiceCallState::Active);
-        active.key = Some([0; 256]);
+        active.verified = true;
         manager.calls.lock().unwrap().insert(42, active);
         #[cfg(feature = "voip-engine-api")]
         let (engine_tx, engine_rx) = std::sync::mpsc::channel();
