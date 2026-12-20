@@ -157,6 +157,18 @@ impl VoiceEngine {
         })
     }
 
+    #[cfg(all(
+        test,
+        feature = "test-audio",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    pub fn new_with_synthetic_audio() -> Result<Self, EngineError> {
+        let engine = Self::new()?;
+        native_result(unsafe { ffi::tg_engine_use_synthetic_audio(engine.native.handle) })?;
+        Ok(engine)
+    }
+
     pub fn take_events(&mut self) -> Receiver<EngineEvent> {
         self.events
             .take()
@@ -297,6 +309,14 @@ mod ffi {
         pub fn tg_engine_mute(handle: *mut c_void, muted: bool) -> i32;
         pub fn tg_engine_stop(handle: *mut c_void);
         pub fn tg_engine_destroy(handle: *mut c_void);
+        #[cfg(all(test, feature = "test-audio"))]
+        pub fn tg_engine_use_synthetic_audio(handle: *mut c_void) -> i32;
+        #[cfg(all(test, feature = "test-audio"))]
+        pub fn tg_engine_synthetic_audio_counts(
+            handle: *mut c_void,
+            captured: *mut u64,
+            rendered: *mut u64,
+        );
     }
 }
 
@@ -387,6 +407,14 @@ impl NativeEngine {
             return Err(EngineError::Native(format!("start failed: {code}")));
         }
         Ok(())
+    }
+    #[cfg(all(test, feature = "test-audio"))]
+    pub fn synthetic_audio_counts(&self) -> (u64, u64) {
+        let (mut captured, mut rendered) = (0, 0);
+        unsafe {
+            ffi::tg_engine_synthetic_audio_counts(self.handle, &mut captured, &mut rendered);
+        }
+        (captured, rendered)
     }
     fn send_signaling(&self, data: &[u8]) -> Result<(), EngineError> {
         native_result(unsafe { ffi::tg_engine_signaling(self.handle, data.as_ptr(), data.len()) })
@@ -493,5 +521,68 @@ mod tests {
         assert_eq!(EndpointKind::Lan as i32, 1);
         assert_eq!(EndpointKind::UdpRelay as i32, 2);
         assert_eq!(EndpointKind::TcpRelay as i32, 3);
+    }
+
+    #[test]
+    #[cfg(all(feature = "test-audio", target_os = "linux", target_arch = "x86_64"))]
+    fn bridge_audio_signaling_and_shutdown_survive_repeated_normal_exit() {
+        use std::time::{Duration, Instant};
+
+        fn config(outgoing: bool) -> CallConfig {
+            CallConfig {
+                encryption_key: std::array::from_fn(|index| index as u8),
+                outgoing,
+                endpoints: Vec::new(),
+                rtc_servers: Vec::new(),
+                enable_p2p: true,
+                version: "10.0.0".into(),
+            }
+        }
+
+        for cycle in 0..3 {
+            let mut a = VoiceEngine::new_with_synthetic_audio().expect("synthetic A engine");
+            let mut b = VoiceEngine::new_with_synthetic_audio().expect("synthetic B engine");
+            let a_events = a.take_events();
+            let b_events = b.take_events();
+            a.start(config(true)).expect("start A");
+            b.start(config(false)).expect("start B");
+
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let (a_counts, b_counts) = loop {
+                for event in a_events.try_iter() {
+                    if let EngineEvent::Signaling(frame) = event {
+                        b.send_signaling(&frame).expect("A signaling to B");
+                    }
+                }
+                for event in b_events.try_iter() {
+                    if let EngineEvent::Signaling(frame) = event {
+                        a.send_signaling(&frame).expect("B signaling to A");
+                    }
+                }
+                let a_counts = a.native.synthetic_audio_counts();
+                let b_counts = b.native.synthetic_audio_counts();
+                if a_counts.0 >= 5 && a_counts.1 >= 5 && b_counts.0 >= 5 && b_counts.1 >= 5 {
+                    break (a_counts, b_counts);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "cycle {cycle}: no bidirectional audio frames"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+
+            assert!(
+                a_counts.0 >= 5 && b_counts.0 >= 5,
+                "cycle {cycle}: synthetic capture did not run (A {a_counts:?}, B {b_counts:?})"
+            );
+            eprintln!(
+                "cycle {cycle}: A captured/rendered {} / {}; B captured/rendered {} / {}",
+                a_counts.0, a_counts.1, b_counts.0, b_counts.1
+            );
+            a.shutdown().expect("stop A");
+            b.shutdown().expect("stop B");
+            drop(a);
+            drop(b);
+        }
     }
 }

@@ -8,6 +8,7 @@ build = "build.rs"
 [features]
 default = []
 native-tgcalls = []
+test-audio = ["native-tgcalls"]
 
 [build-dependencies]
 cc = "1"
