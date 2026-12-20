@@ -72,6 +72,10 @@ gstreamer = []
 # means the module compiles to a stub that keeps webm stickers on their
 # static preview.
 webm-stickers = ["dep:ffmpeg-sys-next"]
+# Builds official tgcalls bridge/audio support through the optional core
+# feature. Native artifacts must match the platform ABI and be supplied by the
+# tgcalls/TG_OWT build environment.
+native-tgcalls = ["rustgram-core/native-tgcalls"]
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

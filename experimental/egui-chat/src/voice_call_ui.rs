@@ -23,6 +23,8 @@ pub(crate) struct CallCard {
     pub elapsed: Duration,
     pub muted: bool,
     pub error: Option<String>,
+    pub verification_code: Option<String>,
+    pub audio_level: f32,
     pub backend_available: bool,
     pub backend_reason: Option<String>,
 }
@@ -62,6 +64,10 @@ fn text(source: &str, language: &str) -> String {
         "End call" => "Desligar".into(),
         "Dismiss" => "Fechar".into(),
         "Microphone muted" => "Microfone silenciado".into(),
+        "Compare this code with the other person" => {
+            "Compare este código com a outra pessoa".into()
+        }
+        "Microphone level" => "Nível do microfone".into(),
         _ => source.to_owned(),
     }
 }
@@ -139,6 +145,30 @@ pub(crate) fn show(ui: &mut Ui, card: &CallCard, language: &str) -> Option<CallA
             }
             if card.muted && card.phase == CallPhase::Active {
                 ui.small(text("Microphone muted", language));
+            }
+            if card.phase == CallPhase::Active {
+                ui.small(text("Microphone level", language));
+                let (rect, _) = ui.allocate_exact_size(vec2(72.0, 6.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    rect,
+                    3.0,
+                    theme.colors.filter_input_inactive_bg,
+                );
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        rect.min,
+                        vec2(rect.width() * card.audio_level.clamp(0.0, 1.0), rect.height()),
+                    ),
+                    3.0,
+                    theme.colors.active_line_fg,
+                );
+            }
+            if matches!(card.phase, CallPhase::Connecting | CallPhase::Active)
+                && let Some(code) = &card.verification_code
+            {
+                ui.add_space(6.0);
+                ui.small(text("Compare this code with the other person", language));
+                ui.add(egui::Label::new(RichText::new(code).monospace()).selectable(true));
             }
 
             ui.add_space(10.0);
@@ -230,6 +260,8 @@ mod tests {
             elapsed: Duration::ZERO,
             muted: false,
             error: None,
+            verification_code: None,
+            audio_level: 0.0,
             backend_available: false,
             backend_reason: Some("fixture: no native backend".into()),
         };

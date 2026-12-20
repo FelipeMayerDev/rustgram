@@ -14432,6 +14432,7 @@ pub struct CacheChat {
     connected: bool,
     connection_activity: Option<ConnectionActivity>,
     voice_call: Option<rustgram_core::voice_call::VoiceCallSnapshot>,
+    voice_audio_level: f32,
     voice_backend_available: bool,
     voice_backend_reason: Option<String>,
     drafts: HashMap<i64, ComposerDraft>,
@@ -15768,6 +15769,7 @@ impl CacheChat {
                 None
             },
             voice_call: None,
+            voice_audio_level: 0.0,
             voice_backend_available: false,
             voice_backend_reason: Some("Chamadas de voz não disponíveis neste build.".into()),
             drafts: HashMap::new(),
@@ -22993,11 +22995,14 @@ impl CacheChat {
                 self.voice_backend_reason = reason;
             }
             CallEvent::Changed { call } => {
+                self.voice_audio_level = 0.0;
                 self.voice_call = Some(call);
             }
-            // Signaling is owned by the call engine/core. The UI never parses
-            // or displays opaque signaling payloads.
-            CallEvent::Signaling { .. } => {}
+            CallEvent::AudioLevel { call_id, level } => {
+                if self.voice_call.as_ref().is_some_and(|call| call.call_id == call_id) {
+                    self.voice_audio_level = level.clamp(0.0, 1.0);
+                }
+            }
         }
     }
 
@@ -23030,6 +23035,8 @@ impl CacheChat {
             elapsed,
             muted: call.muted,
             error: call.error.clone(),
+            verification_code: call.verification_code.clone(),
+            audio_level: self.voice_audio_level,
             backend_available: self.voice_backend_available,
             backend_reason: self.voice_backend_reason.clone(),
         };
