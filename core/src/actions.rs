@@ -415,6 +415,94 @@ pub async fn delete_messages(
     Ok(())
 }
 
+/// What the supergroup delete box also does to the author of the deleted
+/// messages (tdesktop's DeleteMessagesBox moderation checkboxes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Moderation {
+    pub sender_id: i64,
+    pub ban: bool,
+    pub report_spam: bool,
+    pub delete_all: bool,
+}
+
+/// Runs the checked moderation actions in tdesktop's order: ban, report
+/// spam (with the deleted ids), then delete all of the sender's messages.
+pub async fn moderate_participant(
+    tg: &Telegram,
+    peer_id: i64,
+    ids: &[i32],
+    moderation: Moderation,
+) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    let channel = resolve_peer(&handles, peer_id).await?;
+    let participant = resolve_peer(&handles, moderation.sender_id).await?;
+    if moderation.ban {
+        // tdesktop's ChatParticipants::kick: view_messages banned forever.
+        let banned_rights = tl::types::ChatBannedRights {
+            view_messages: true,
+            send_messages: false,
+            send_media: false,
+            send_stickers: false,
+            send_gifs: false,
+            send_games: false,
+            send_inline: false,
+            embed_links: false,
+            send_polls: false,
+            change_info: false,
+            invite_users: false,
+            pin_messages: false,
+            manage_topics: false,
+            send_photos: false,
+            send_videos: false,
+            send_roundvideos: false,
+            send_audios: false,
+            send_voices: false,
+            send_docs: false,
+            send_plain: false,
+            edit_rank: false,
+            send_reactions: false,
+            manage_linked_peers: false,
+            until_date: 0,
+        }
+        .into();
+        handles
+            .client
+            .invoke(&tl::functions::channels::EditBanned {
+                channel: (&channel).into(),
+                participant: (&participant).into(),
+                banned_rights,
+            })
+            .await?;
+    }
+    if moderation.report_spam {
+        handles
+            .client
+            .invoke(&tl::functions::channels::ReportSpam {
+                channel: (&channel).into(),
+                participant: (&participant).into(),
+                id: ids.to_vec(),
+            })
+            .await?;
+    }
+    if moderation.delete_all {
+        // tdesktop's deleteAllFromParticipantSend: repeat while the server
+        // reports a positive offset (more history left to delete).
+        loop {
+            let tl::enums::messages::AffectedHistory::History(affected) = handles
+                .client
+                .invoke(&tl::functions::channels::DeleteParticipantHistory {
+                    channel: (&channel).into(),
+                    participant: (&participant).into(),
+                })
+                .await?;
+            if affected.offset <= 0 {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn pin_message(
     tg: &Telegram,
     peer_id: i64,

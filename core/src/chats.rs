@@ -2482,6 +2482,10 @@ pub struct PeerInfo {
     /// or admin with `delete_messages`). None for private chats.
     #[serde(default)]
     pub can_delete_messages: Option<bool>,
+    /// Whether the account may ban members (creator, or admin with
+    /// `ban_users`). None for private chats.
+    #[serde(default)]
+    pub can_ban_users: Option<bool>,
     /// Slow mode interval; None when off or the account is exempt (admin/creator).
     #[serde(default)]
     pub slowmode_seconds: Option<i32>,
@@ -2740,7 +2744,8 @@ async fn peer_info_impl(
         muted: extra.muted,
         can_manage,
         can_pin_messages: peer_pin_messages_permission(&peer, unix_now()),
-        can_delete_messages: peer_delete_messages_permission(&peer),
+        can_delete_messages: peer_admin_permission(&peer, |r| r.delete_messages),
+        can_ban_users: peer_admin_permission(&peer, |r| r.ban_users),
         slowmode_seconds: extra.slowmode_seconds.filter(|_| !can_manage),
         slowmode_next_send_date: extra.slowmode_next_send_date.filter(|_| !can_manage),
         verified: summary.verified,
@@ -2825,11 +2830,15 @@ fn peer_pin_messages_permission(peer: &Peer, now: i64) -> Option<bool> {
     }
 }
 
-/// tdesktop's `canDeleteMessages()`: creator, or admin with `delete_messages`.
-fn peer_delete_messages_permission(peer: &Peer) -> Option<bool> {
+/// tdesktop's `canDeleteMessages()` / `canBanMembers()`: creator, or admin
+/// with the given right (`delete_messages`, `ban_users`).
+fn peer_admin_permission(
+    peer: &Peer,
+    right: impl Fn(&tl::types::ChatAdminRights) -> bool,
+) -> Option<bool> {
     use tl::enums::{Chat as ChatType, ChatAdminRights};
     let allowed = |creator: bool, rights: Option<&ChatAdminRights>| {
-        Some(creator || matches!(rights, Some(ChatAdminRights::Rights(r)) if r.delete_messages))
+        Some(creator || matches!(rights, Some(ChatAdminRights::Rights(r)) if right(r)))
     };
     match peer {
         Peer::Group(group) => match &group.raw {
