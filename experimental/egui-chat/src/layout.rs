@@ -285,6 +285,12 @@ pub struct Preferences {
     /// Send with Enter instead of Ctrl+Enter in the message composer.
     #[serde(default = "default_send_on_enter")]
     pub send_on_enter: bool,
+    /// Align incoming chat messages to the left (legacy preferences default to tdesktop).
+    #[serde(default = "default_true")]
+    pub incoming_messages_left: bool,
+    /// Align the account's own messages to the left; the normal right alignment is false.
+    #[serde(default)]
+    pub outgoing_messages_left: bool,
     /// Most recently used emoji from the composer picker, newest first.
     /// tdesktop keeps the recents list at roughly 18 entries.
     pub emoji_recents: Vec<String>,
@@ -338,6 +344,8 @@ impl Default for Preferences {
             follow_system_theme: false,
             visual_v2: false,
             send_on_enter: true,
+            incoming_messages_left: true,
+            outgoing_messages_left: false,
             emoji_recents: Vec::new(),
             emoji_skin_tone: 0,
             interface_scale: None,
@@ -373,6 +381,8 @@ mod tests {
         assert!(!parsed.visual_v2);
         assert!(parsed.send_on_enter);
         assert!(parsed.language.is_empty());
+        assert!(parsed.incoming_messages_left);
+        assert!(!parsed.outgoing_messages_left);
     }
 
     #[test]
@@ -395,6 +405,18 @@ mod tests {
         let json = serde_json::to_string(&prefs).unwrap();
         let restored: Preferences = serde_json::from_str(&json).unwrap();
         assert!(restored.send_on_enter);
+    }
+
+    #[test]
+    fn message_alignment_preferences_round_trip_independently() {
+        let prefs = Preferences {
+            incoming_messages_left: false,
+            outgoing_messages_left: true,
+            ..Default::default()
+        };
+        let restored: Preferences = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert!(!restored.incoming_messages_left);
+        assert!(restored.outgoing_messages_left);
     }
 
     #[test]

@@ -166,11 +166,22 @@ fn bubble_horizontal_x(
     }
 }
 
-fn sender_avatar_rect(column: Rect, bubble_bottom: f32, visual_v2: bool, theme: Theme) -> Rect {
+fn sender_avatar_rect(
+    column: Rect,
+    bubble_bottom: f32,
+    left_aligned: bool,
+    visual_v2: bool,
+    theme: Theme,
+) -> Rect {
     let size = sender_avatar_size(visual_v2, theme);
     let av_r = size * 0.5;
     let left_inset = if visual_v2 { 10.0 } else { 12.0 };
-    let center = pos2(column.left() + left_inset + av_r, bubble_bottom - av_r);
+    let x = if left_aligned {
+        column.left() + left_inset + av_r
+    } else {
+        column.right() - left_inset - av_r
+    };
+    let center = pos2(x, bubble_bottom - av_r);
     Rect::from_center_size(center, vec2(size, size))
 }
 
@@ -1929,6 +1940,31 @@ impl Bubble {
         search: Option<&SearchHighlight>,
         replies: &ReplyLookup<'_>,
     ) -> Self {
+        Self::measure_with_alignment(
+            ui, rows, index, limit, group, true, left_align_out, revealed_spoiler,
+            theme, message_scale, large_emoji, unread_index, search, replies,
+        )
+    }
+
+    /// Measures a message while keeping visual side independent of whether it
+    /// was sent or received. Logical direction still owns all colors, checks,
+    /// reply permissions, and delivery state.
+    pub fn measure_with_alignment(
+        ui: &Ui,
+        rows: &[MessageRow],
+        index: usize,
+        limit: f32,
+        group: bool,
+        left_align_in: bool,
+        left_align_out: bool,
+        revealed_spoiler: bool,
+        theme: Theme,
+        message_scale: f32,
+        large_emoji: bool,
+        unread_index: Option<usize>,
+        search: Option<&SearchHighlight>,
+        replies: &ReplyLookup<'_>,
+    ) -> Self {
         let row = &rows[index];
         let is_v2 = theme::is_visual_v2(ui.ctx());
         let colors = theme.colors;
@@ -2068,12 +2104,9 @@ impl Bubble {
         }
         let attached_top = !unread_divider && previous.is_some_and(|p| joins(p, row));
         let tail = unread_index != Some(index + 1) && next.is_none_or(|n| !joins(row, n));
-        let left_aligned = !row.outgoing || left_align_out;
-        let show_sender = group
-            && (!row.outgoing || left_align_out)
-            && !row.sender_name.is_empty()
-            && !attached_top;
-        let avatar = group && (!row.outgoing || left_align_out) && tail && !row.sender_name.is_empty();
+        let left_aligned = if row.outgoing { left_align_out } else { left_align_in };
+        let show_sender = group && !row.outgoing && !row.sender_name.is_empty() && !attached_top;
+        let avatar = group && !row.outgoing && tail && !row.sender_name.is_empty();
 
         // Wrap all link content using the same cap as the final media bubble.
         let limit = if is_v2 && row.web.is_some() && row.image_w > 0 && row.image_h > 0 {
@@ -2873,6 +2906,29 @@ impl Bubble {
         search: Option<&SearchHighlight>,
         replies: &ReplyLookup<'_>,
     ) -> Self {
+        Self::measure_album_with_alignment(
+            ui, rows, start, end, limit, group, true, left_align_out,
+            revealed_spoiler, theme, message_scale, large_emoji, unread_index, search, replies,
+        )
+    }
+
+    pub fn measure_album_with_alignment(
+        ui: &Ui,
+        rows: &[MessageRow],
+        start: usize,
+        end: usize,
+        limit: f32,
+        group: bool,
+        left_align_in: bool,
+        left_align_out: bool,
+        revealed_spoiler: &std::collections::HashSet<(i64, i32)>,
+        theme: Theme,
+        message_scale: f32,
+        large_emoji: bool,
+        unread_index: Option<usize>,
+        search: Option<&SearchHighlight>,
+        replies: &ReplyLookup<'_>,
+    ) -> Self {
         let count = end - start;
         // tdesktop group geometry: albums span the full bubble content width
         // and cells keep their photo aspect ratios (Ui::LayoutMediaGroup).
@@ -2927,12 +2983,13 @@ impl Bubble {
         let bubble_width = (grid_width + pad_x * 2.0).min(limit);
         let first = &rows[start];
         let caption_index = album_caption_index(rows, start, end);
-        let mut bubble = Self::measure(
+        let mut bubble = Self::measure_with_alignment(
             ui,
             rows,
             start,
             bubble_width,
             group,
+            left_align_in,
             left_align_out,
             revealed_spoiler.contains(&(first.peer_id, first.id)),
             theme,
@@ -2943,12 +3000,13 @@ impl Bubble {
             replies,
         );
         if caption_index != start {
-            let caption = Self::measure(
+            let caption = Self::measure_with_alignment(
                 ui,
                 rows,
                 caption_index,
                 bubble_width,
                 group,
+                left_align_in,
                 left_align_out,
                 revealed_spoiler.contains(&(rows[caption_index].peer_id, rows[caption_index].id)),
                 theme,
@@ -2973,12 +3031,13 @@ impl Bubble {
             bubble.search_marks.clear();
         }
 
-        let last = Self::measure(
+        let last = Self::measure_with_alignment(
             ui,
             rows,
             end - 1,
             bubble_width,
             group,
+            left_align_in,
             left_align_out,
             false,
             theme,
@@ -3347,7 +3406,7 @@ impl Bubble {
         }
 
         if self.avatar {
-            let area = sender_avatar_rect(column, rect.bottom(), is_v2, theme);
+            let area = sender_avatar_rect(column, rect.bottom(), self.left_aligned, is_v2, theme);
             let av_r = area.width() * 0.5;
             if let Some(tex) = sender_avatar {
                 egui::Image::new((tex.id(), area.size()))
@@ -5298,6 +5357,103 @@ mod tests {
     }
 
     #[test]
+    fn message_alignment_options_move_bubbles_without_changing_authorship() {
+        let ctx = egui::Context::default();
+        let theme = theme::DEFAULT_THEME;
+        appearance::apply_theme(&ctx, theme);
+        let history = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for visual_v2 in [false, true] {
+                theme::set_visual_v2(ui.ctx(), visual_v2);
+                let active_theme = theme::current(ui.ctx());
+                for incoming_left in [false, true] {
+                    for outgoing_left in [false, true] {
+                        for outgoing in [false, true] {
+                            let row = test_message(
+                                10 + i32::from(outgoing),
+                                outgoing,
+                                42,
+                                "Marina",
+                                "mensagem de teste",
+                            );
+                            let expected_left = if outgoing { outgoing_left } else { incoming_left };
+                            let bubble = Bubble::measure_with_alignment(
+                                ui,
+                                std::slice::from_ref(&row),
+                                0,
+                                430.0,
+                                true,
+                                incoming_left,
+                                outgoing_left,
+                                false,
+                                active_theme,
+                                1.0,
+                                false,
+                                None,
+                                None,
+                                &Default::default(),
+                            );
+                            assert_eq!(bubble.left_aligned, expected_left);
+                            assert_eq!(bubble.avatar, !outgoing, "avatar ownership stays incoming-only");
+                            let text_color = bubble.body.as_ref().unwrap().job.sections[0].format.color;
+                            assert_eq!(
+                                text_color,
+                                if outgoing {
+                                    active_theme.colors.history_text_out_fg
+                                } else {
+                                    active_theme.colors.window_fg
+                                },
+                                "alignment does not change direction colors",
+                            );
+                            let painted = bubble.paint(
+                                ui,
+                                history,
+                                0.0,
+                                &row,
+                                None,
+                                None,
+                                0,
+                                0.0,
+                                active_theme,
+                                AudioDisplay::default(),
+                                None,
+                                None,
+                                false,
+                                false,
+                            );
+                            let column = super::bubble_column_rect(history, visual_v2, active_theme);
+                            if bubble.avatar {
+                                let avatar = super::sender_avatar_rect(
+                                    column,
+                                    painted.bounds.bottom(),
+                                    expected_left,
+                                    visual_v2,
+                                    active_theme,
+                                );
+                                assert_eq!(
+                                    avatar.center().x < column.center().x,
+                                    expected_left,
+                                    "incoming avatar follows visual side",
+                                );
+                            }
+                            let expected_x = super::bubble_horizontal_x(
+                                column,
+                                bubble.width,
+                                expected_left,
+                                bubble.group,
+                                visual_v2,
+                                active_theme,
+                            );
+                            assert!((painted.bounds.left() - expected_x).abs() < 0.5);
+                        }
+                    }
+                }
+            }
+        });
+        result.textures_delta.clear();
+    }
+
+    #[test]
     fn forwarded_message_carries_the_forwarded_from_line() {
         let ctx = egui::Context::default();
         let theme = theme::DEFAULT_THEME;
@@ -5824,11 +5980,11 @@ mod tests {
         // Group sender avatar: 34x34 in v2 vs 33x33 in Classic v1.
         let history = Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 800.0));
         let v2_col = bubble_column_rect(history, true, night);
-        let v2_avatar = sender_avatar_rect(v2_col, 200.0, true, night);
+        let v2_avatar = sender_avatar_rect(v2_col, 200.0, true, true, night);
         assert_eq!(v2_avatar.size(), vec2(34.0, 34.0));
         assert!(v2_avatar.left() >= v2_col.left());
 
-        let v1_avatar = sender_avatar_rect(history, 200.0, false, classic);
+        let v1_avatar = sender_avatar_rect(history, 200.0, true, false, classic);
         assert_eq!(v1_avatar.size(), vec2(33.0, 33.0));
         assert_eq!(v1_avatar.left(), 12.0);
 
