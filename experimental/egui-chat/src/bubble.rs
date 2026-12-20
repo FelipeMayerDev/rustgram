@@ -5697,13 +5697,15 @@ mod tests {
             let media = output.media_rect.unwrap();
             assert_eq!(media.right(), output.bounds.right());
             assert_eq!(media.size(), vec2(220.0, 132.0));
-            assert_eq!(media.top() - output.reply_rect.unwrap().bottom(), 5.0);
+            let quote = output.reply_rect.unwrap();
+            assert!((quote.top() - media.top()).abs() < 0.5);
+            assert!(quote.right() <= media.left());
         });
         result.textures_delta.clear();
     }
 
     #[test]
-    fn v2_sticker_and_round_replies_stack_without_a_card() {
+    fn v2_sticker_and_round_replies_keep_quote_beside_media_without_a_card() {
         let ctx = egui::Context::default();
         theme::set_visual_v2(&ctx, true);
         let theme = theme::current(&ctx);
@@ -5719,8 +5721,8 @@ mod tests {
                     None, None, &Default::default(),
                 );
                 assert!(super::transparent_media(&rows[1], true));
-                assert!(bubble.sticker_reply_stacked);
-                assert_eq!(bubble.width, bubble.media);
+                assert!(!bubble.sticker_reply_stacked);
+                assert!(bubble.width > bubble.media);
                 assert!(bubble.height > bubble.media);
             }
         });

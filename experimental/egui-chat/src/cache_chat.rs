@@ -48954,10 +48954,25 @@ mod tests {
         let (update_tx, update_rx) = std::sync::mpsc::channel();
         app.request = request_tx;
         app.updates = update_rx;
+        let (page_sender, page_receiver) = super::page_request_channel();
+        // Model a first page already handed to the worker. Reconnect must be
+        // able to queue a distinct latest-page reconciliation in that same
+        // revision while the first request is still in flight.
+        page_sender.send(peer, Some(100), app.revision).unwrap();
+        let super::PageRequestEvent::Request(in_flight) = page_receiver.recv() else {
+            panic!("expected the original in-flight page")
+        };
+        assert_eq!((in_flight.peer, in_flight.before), (peer, Some(100)));
+        app.page_requests = Some(page_sender);
         app.event(super::UiEvent::Connection { online: true });
-        assert!(requests.try_iter().any(|request| matches!(request,
-            super::Request::Page { peer: requested_peer, before: None, .. } if requested_peer == peer
-        )));
+        let super::PageRequestEvent::Request(reconciliation) = page_receiver.recv() else {
+            panic!("expected the reconnect page behind the in-flight request")
+        };
+        assert_eq!(
+            (reconciliation.peer, reconciliation.before, reconciliation.window),
+            (peer, None, super::PageWindow::Older)
+        );
+        assert_eq!(reconciliation.revision, app.revision);
 
         // A live update can race the HTTP history read. Its row must survive
         // when the older server response is merged afterward.
@@ -54618,6 +54633,7 @@ mod smart_power_saving_tests {
             let ctx = egui::Context::default();
             ctx.global_style_mut(|style| style.animation_time = 0.0);
             let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
+            app.language = "pt-BR".into();
             app.connected = false;
             app.settings_open = true;
             app.settings_home = false;
