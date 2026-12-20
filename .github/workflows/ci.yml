@@ -106,5 +106,7 @@ jobs:
       # produced by this workflow yet.
       - name: Test Windows voice UI fixtures
         run: cargo test --locked --release --no-default-features voice_call_ui::tests
+      - name: Test Windows voice engine fallback
+        run: cargo test --locked --release --manifest-path ../voip-engine/Cargo.toml
       - name: Build egui Windows x64
         run: cargo build --locked --release --no-default-features --target x86_64-pc-windows-msvc

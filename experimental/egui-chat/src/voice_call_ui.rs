@@ -54,6 +54,7 @@ fn text(source: &str, language: &str) -> String {
         "Connecting…" => "Conectando…".into(),
         "Voice call" => "Chamada de voz".into(),
         "Call ended" => "Chamada encerrada".into(),
+        "Call failed" => "Falha na chamada".into(),
         "Accept" => "Atender".into(),
         "Decline" => "Recusar".into(),
         "Mute microphone" => "Silenciar microfone".into(),
@@ -101,10 +102,19 @@ pub(crate) fn show(ui: &mut Ui, card: &CallCard, language: &str) -> Option<CallA
                         CallPhase::Outgoing => text("Calling…", language),
                         CallPhase::Connecting => text("Connecting…", language),
                         CallPhase::Active => text("Voice call", language),
-                        CallPhase::Ending | CallPhase::Failed => text("Call ended", language),
+                        CallPhase::Ending => text("Call ended", language),
+                        CallPhase::Failed => text("Call failed", language),
                     };
-                    ui.label(RichText::new(title).size(if v2 { 15.0 } else { 14.0 }).strong());
-                    ui.label(RichText::new(&card.peer_name).size(if v2 { 19.0 } else { 17.0 }).strong());
+                    ui.label(
+                        RichText::new(title)
+                            .size(if v2 { 15.0 } else { 14.0 })
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(&card.peer_name)
+                            .size(if v2 { 19.0 } else { 17.0 })
+                            .strong(),
+                    );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if matches!(card.phase, CallPhase::Ending | CallPhase::Failed)
@@ -117,7 +127,11 @@ pub(crate) fn show(ui: &mut Ui, card: &CallCard, language: &str) -> Option<CallA
 
             ui.add_space(if v2 { 12.0 } else { 8.0 });
             if card.phase == CallPhase::Active {
-                ui.label(RichText::new(elapsed_label(card.elapsed)).monospace().size(18.0));
+                ui.label(
+                    RichText::new(elapsed_label(card.elapsed))
+                        .monospace()
+                        .size(18.0),
+                );
             } else if card.phase == CallPhase::Failed {
                 if let Some(error) = &card.error {
                     ui.colored_label(theme.photo_menu.danger, error);
@@ -136,7 +150,11 @@ pub(crate) fn show(ui: &mut Ui, card: &CallCard, language: &str) -> Option<CallA
                             egui::Button::new(text("Accept", language)),
                         );
                         if !card.backend_available {
-                            accept.clone().on_hover_text(card.backend_reason.as_deref().unwrap_or("Voice backend unavailable"));
+                            accept.clone().on_hover_text(
+                                card.backend_reason
+                                    .as_deref()
+                                    .unwrap_or("Voice backend unavailable"),
+                            );
                         }
                         if accept.clicked() {
                             action = Some(CallAction::Accept);
@@ -147,7 +165,11 @@ pub(crate) fn show(ui: &mut Ui, card: &CallCard, language: &str) -> Option<CallA
                         }
                     }
                     CallPhase::Active => {
-                        let mute = if card.muted { "Unmute microphone" } else { "Mute microphone" };
+                        let mute = if card.muted {
+                            "Unmute microphone"
+                        } else {
+                            "Mute microphone"
+                        };
                         if ui.button(text(mute, language)).clicked() {
                             action = Some(CallAction::ToggleMute);
                         }
