@@ -40559,9 +40559,15 @@ impl CacheChat {
         if !ui.is_rect_visible(row) {
             return false;
         }
-        let avatar = member.photo_id.as_deref()
+        // Our own row may come without a photo id: reuse the account photo
+        // the drawer header already shows.
+        let (owner, photo_id) = match (&member.photo_id, &self.my_account) {
+            (None, Some(account)) if member.is_self => (account.id, account.photo_id.clone()),
+            _ => (member.id, member.photo_id.clone()),
+        };
+        let avatar = photo_id.as_deref()
             .and_then(|id| id.parse::<i64>().ok())
-            .and_then(|photo| self.request_avatar_photo(member.id, photo));
+            .and_then(|photo| self.request_avatar_photo(owner, photo));
         let p = ui.painter();
         if response.hovered() {
             p.rect_filled(row, 0, colors.window_bg_over);
@@ -52561,6 +52567,48 @@ mod info_media_page_tests {
                 _ => None,
             }).unwrap_or_else(|| panic!("v2={visual_v2}: member avatar"));
             assert!(avatar.right() < name.x, "v2={visual_v2}: avatar left of the name");
+        }
+    }
+
+    /// Our own member row without a photo id reuses the account photo, V1 and V2.
+    #[test]
+    fn group_profile_self_member_row_uses_account_photo() {
+        for visual_v2 in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, visual_v2, false);
+            app.connected = false;
+            app.dialogs = vec![folder_fixture_dialog(7, "group", "Grupo", 0, false, false, true, 0)];
+            app.peer = Some(7);
+            app.info_modal = true;
+            let mut account = AccountProfile::synthetic();
+            account.photo_id = Some("66".into());
+            let texture = ctx.load_texture("eu", egui::ColorImage::new([2, 2], vec![Color32::RED; 4]), egui::TextureOptions::LINEAR);
+            app.avatars.insert((account.id, 66), Some(texture.clone()));
+            app.group_members.insert(7, vec![online::GroupMember {
+                id: account.id,
+                name: "Eu".into(),
+                username: String::new(),
+                rank: String::new(),
+                administrator: false,
+                creator: false,
+                is_self: true,
+                photo_id: None,
+                presence: rustgram_core::store::chats::Presence { kind: "recently", at: 0 },
+            }]);
+            app.my_account = Some(account);
+            let mut shapes = Vec::new();
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 1400.0))),
+                    ..Default::default()
+                }, |ui| app.info_modal_layer(ui.ctx()));
+                out.textures_delta.clear();
+                shapes = out.shapes;
+            }
+            assert!(shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(rect) if rect.fill_texture_id() == texture.id())),
+                "v2={visual_v2}: own account photo in the member row");
         }
     }
 

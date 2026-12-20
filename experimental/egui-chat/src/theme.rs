@@ -456,6 +456,15 @@ pub struct Palette {
     /// (#4388F5) reads as a full-width selection on white.
     #[serde(deserialize_with = "color")]
     pub shared_media_placeholder_bg: Color32,
+    /// #17212B — historyUnreadBarBg: "Mensagens não lidas" history bar.
+    #[serde(deserialize_with = "color")]
+    pub history_unread_bar_bg: Color32,
+    /// #0A121B — historyUnreadBarBorder: its 1px top/bottom lines.
+    #[serde(deserialize_with = "color")]
+    pub history_unread_bar_border: Color32,
+    /// #6AB3F3 — historyUnreadBarFg: its centered label.
+    #[serde(deserialize_with = "color")]
+    pub history_unread_bar_fg: Color32,
 }
 
 impl Default for Palette {
@@ -857,6 +866,9 @@ pub const DEFAULT_THEME: Theme = Theme {
         wallpaper_scrim_fg: Color32::from_rgba_unmultiplied_const(0x04, 0x07, 0x0A, 0x4D),
         drawer_scrim_fg: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 0xA4),
         shared_media_placeholder_bg: Color32::from_rgb(0x2B, 0x52, 0x78),
+        history_unread_bar_bg: Color32::from_rgb(0x17, 0x21, 0x2B),
+        history_unread_bar_border: Color32::from_rgb(0x0A, 0x12, 0x1B),
+        history_unread_bar_fg: Color32::from_rgb(0x6A, 0xB3, 0xF3),
     },
     metrics: Metrics {
         top_bar_height: 54.0,
@@ -1096,6 +1108,9 @@ pub const LIGHT_THEME: Theme = Theme {
         // Muted placeholder tile: the day row-hover gray, not the loud
         // selected-row blue (see the field doc).
         shared_media_placeholder_bg: Color32::from_rgb(0xF1, 0xF1, 0xF1),
+        history_unread_bar_bg: Color32::from_rgb(0xFC, 0xFB, 0xFA),
+        history_unread_bar_border: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 0x18),
+        history_unread_bar_fg: Color32::from_rgb(0x53, 0x8B, 0xB4),
     },
     metrics: DEFAULT_THEME.metrics,
     typography: DEFAULT_THEME.typography,

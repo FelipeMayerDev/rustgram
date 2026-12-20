@@ -945,6 +945,9 @@ pub fn apply_to_theme(mut base: Theme, palette: &OmarchyPalette, visual_v2: bool
             Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x7F)
         },
         shared_media_placeholder_bg: surface_alt,
+        history_unread_bar_bg: window_bg,
+        history_unread_bar_border: border,
+        history_unread_bar_fg: active_text,
     };
 
     base.colors = colors;

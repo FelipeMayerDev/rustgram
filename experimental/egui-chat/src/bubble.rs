@@ -13,7 +13,7 @@ use crate::rich_text::{self, EmojiSpan, LinkSpan};
 use crate::visual_v2::{WebV2Metrics, v2_chat_column_rect};
 use crate::{appearance::Icon, icons};
 
-pub const UNREAD_DIVIDER_HEIGHT: f32 = 30.0;
+pub const UNREAD_DIVIDER_HEIGHT: f32 = 32.0;
 
 /// Visual v2 (Telegram Web K) bubble drop shadow `rgba(16, 35, 47, 0.15)`.
 const V2_BUBBLE_SHADOW_RGB: (u8, u8, u8) = (16, 16, 16);
@@ -4647,19 +4647,24 @@ fn paint_date_pill_at(
 }
 
 fn paint_unread_divider(p: &egui::Painter, history: Rect, center_y: f32, theme: Theme) {
-    // tdesktop: full-width dark bar with a centered white label, no side rules
-    // (sampled bar bg 23,33,43 on its dark theme).
+    // tdesktop HistoryView::UnreadBar::paint: full-width historyUnreadBarBg
+    // strip, 1px historyUnreadBarBorder lines top and bottom, centered
+    // historyUnreadBarFg label.
+    let colors = theme.colors;
     let label = p.layout_no_wrap(
         "Mensagens não lidas".to_owned(),
         appearance::themed_font(p.ctx(), appearance::STYLE_CAPTION_STRONG),
-        theme.colors.window_fg_active,
+        colors.history_unread_bar_fg,
     );
     let bar = Rect::from_min_size(
         pos2(history.left(), center_y - UNREAD_DIVIDER_HEIGHT * 0.5),
         vec2(history.width(), UNREAD_DIVIDER_HEIGHT),
     );
-    p.rect_filled(bar, 0.0, Color32::from_rgb(23, 33, 43));
-    p.galley(bar.center() - label.size() * 0.5, label, theme.colors.window_fg_active);
+    p.rect_filled(bar, 0.0, colors.history_unread_bar_bg);
+    let line = |y: f32| Rect::from_x_y_ranges(bar.x_range(), y..=y + 1.0);
+    p.rect_filled(line(bar.top()), 0.0, colors.history_unread_bar_border);
+    p.rect_filled(line(bar.bottom() - 1.0), 0.0, colors.history_unread_bar_border);
+    p.galley(bar.center() - label.size() * 0.5, label, colors.history_unread_bar_fg);
 }
 
 /// Video notes are circles of this diameter (Web A: 240 px).
@@ -4930,6 +4935,43 @@ fn paint_custom_emoji(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unread_bar_paints_theme_tokens_in_v1_and_v2_day_and_night() {
+        use eframe::egui::{self, Shape, pos2, vec2};
+        for (theme, light) in [
+            (super::theme::DEFAULT_THEME, false),
+            (super::theme::LIGHT_THEME, true),
+            (crate::visual_v2::WEB_V2_NIGHT_THEME, false),
+            (crate::visual_v2::WEB_V2_DAY_THEME, true),
+        ] {
+            let ctx = egui::Context::default();
+            super::appearance::apply_theme(&ctx, theme);
+            let result = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let history = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0));
+                super::paint_unread_divider(ui.painter(), history, 100.0, theme);
+            });
+            let mut fills = Vec::new();
+            let mut label = None;
+            for clipped in &result.shapes {
+                match &clipped.shape {
+                    Shape::Rect(rect) => fills.push((rect.rect, rect.fill)),
+                    Shape::Text(text) => label = Some(text.fallback_color),
+                    _ => {}
+                }
+            }
+            let colors = theme.colors;
+            let (bar, bg) = fills[0];
+            assert_eq!(bg, colors.history_unread_bar_bg);
+            assert_eq!(bar.height(), super::UNREAD_DIVIDER_HEIGHT);
+            assert_eq!(bar.width(), 600.0);
+            assert!(fills[1..].iter().all(|(r, c)| r.height() == 1.0 && *c == colors.history_unread_bar_border));
+            assert_eq!(fills.len(), 3, "bar + top/bottom border");
+            assert_eq!(label, Some(colors.history_unread_bar_fg));
+            // Day themes must not paint the old solid near-black strip.
+            assert_eq!(bg.r() > 0xF0, light);
+        }
+    }
+
     #[test]
     fn classic_selection_checkbox_uses_the_same_left_gutter_for_both_directions() {
         use eframe::egui::{Rect, pos2, vec2};
