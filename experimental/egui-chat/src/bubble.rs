@@ -2167,7 +2167,7 @@ impl Bubble {
 
         let is_sticker = row.kind == "sticker";
         let bare_sticker = transparent_media(row, is_v2);
-        let sticker_reply_stacked = bare_sticker && (is_v2 || limit < V1_STICKER_STACK_BREAKPOINT);
+        let sticker_reply_stacked = bare_sticker && limit < V1_STICKER_STACK_BREAKPOINT;
         let (reply_name, reply_text, reply_color, reply_thumb, reply_thumb_sticker) = if let Some(reply_id) = row.reply_to_id {
             let target = rows
                 .binary_search_by_key(&reply_id, |r| r.id)
@@ -2745,12 +2745,16 @@ impl Bubble {
         let height = if bare_sticker && !standalone_media {
             let header_padding = if is_v2 && (sender.is_some() || forward.is_some()) { 10.0 } else { 0.0 };
             let reply_trim = if is_v2 && reply_name.is_some() { 5.0 } else { 0.0 };
-            header_padding - reply_trim + forward.as_ref().map_or(0.0, |f| f.size().y + 3.0) + v1_bare_sticker_height(
-                sender.as_ref().map_or(0.0, |s| s.size().y + 3.0),
-                reply_height(reply_name.as_ref(), reply_text.as_ref(), reply_thumb),
-                media,
-                reactions_height,
-            )
+            let sender_height = sender.as_ref().map_or(0.0, |s| s.size().y + 3.0);
+            let reply_h = reply_height(reply_name.as_ref(), reply_text.as_ref(), reply_thumb);
+            let body_height = if sticker_reply_stacked {
+                v1_bare_sticker_height(sender_height, reply_h, media, reactions_height)
+            } else {
+                sender_height + reply_h.max(media + if media > 0.0 { 4.0 } else { 0.0 }) + reactions_height
+            };
+            header_padding - reply_trim
+                + forward.as_ref().map_or(0.0, |f| f.size().y + 3.0)
+                + body_height
         } else if standalone_media && standalone_emoji {
             width + 18.0
         } else if standalone_media {
@@ -3556,6 +3560,10 @@ impl Bubble {
             if compact_header {
                 y += 6.0;
             }
+            let side_sticker_reply = bare_sticker
+                && !self.sticker_reply_stacked
+                && self.reply_name.is_some();
+            let mut side_reply_bottom = None;
             if let (Some(rn), Some(rt)) = (&self.reply_name, &self.reply_text) {
                 let rh = reply_height(self.reply_name.as_ref(), self.reply_text.as_ref(), self.reply_thumb);
                 let reply_width = if bare_sticker {
@@ -3567,7 +3575,12 @@ impl Bubble {
                 } else {
                     inner_w
                 };
-                let area = Rect::from_min_size(pos2(inner_x, y), vec2(reply_width, rh));
+                let reply_x = if side_sticker_reply && !row.outgoing {
+                    (rect.right() - self.pad_x - reply_width).max(inner_x)
+                } else {
+                    inner_x
+                };
+                let area = Rect::from_min_size(pos2(reply_x, y), vec2(reply_width, rh));
                 let rstyle = if bare_sticker {
                     v1_sticker_reply_box_style()
                 } else {
@@ -3616,7 +3629,11 @@ impl Bubble {
                         }
                     }
                 }
-                y += rh + if bare_sticker && !is_v2 { 10.0 } else { 5.0 };
+                if side_sticker_reply {
+                    side_reply_bottom = Some(y + rh);
+                } else {
+                    y += rh + if bare_sticker && !is_v2 { 10.0 } else { 5.0 };
+                }
             }
 
             let is_preview = !self.preview.is_empty();
@@ -3727,6 +3744,9 @@ impl Bubble {
         }
                 }
                 y += self.media + if self.body.is_some() { 6.0 } else { 4.0 };
+                if side_sticker_reply && let Some(reply_bottom) = side_reply_bottom {
+                    y = y.max(reply_bottom + 4.0);
+                }
             }
 
             if let Some(card) = &self.document_card {
@@ -5242,6 +5262,57 @@ mod tests {
                 bubble.reply_name.as_ref().unwrap().job.sections[0].format.color,
                 Color32::WHITE,
             );
+        });
+        result.textures_delta.clear();
+    }
+
+    #[test]
+    fn visual_v2_sticker_reply_quote_sits_beside_media_and_stacks_when_narrow() {
+        let ctx = egui::Context::default();
+        let theme = theme::DEFAULT_THEME;
+        appearance::apply_theme(&ctx, theme);
+        let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for outgoing in [false, true] {
+                let target = test_message(1, false, 11, "Ana", "Mensagem original citada");
+                let mut reply = test_message(2, outgoing, 12, "Bia", "");
+                reply.kind = "sticker".into();
+                reply.reply_to_id = Some(1);
+                let rows = [target, reply];
+                let wide = Bubble::measure(
+                    ui, &rows, 1, 520.0, true, false, false, theme, 1.0, true, None, None,
+                    &Default::default(),
+                );
+                assert!(!wide.sticker_reply_stacked);
+                let painted = wide.paint(
+                    ui, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), 0.0,
+                    &rows[1], None, None, 0, 0.0, theme, AudioDisplay::default(),
+                    None, None, false, false,
+                );
+                let quote = painted.reply_rect.expect("quote block");
+                let sticker = painted.media_rect.expect("large sticker");
+                assert!((quote.top() - sticker.top()).abs() < 0.5, "quote and sticker align at top");
+                if outgoing {
+                    assert!(quote.right() <= sticker.left(), "sent sticker mirrors quote to its left");
+                } else {
+                    assert!(sticker.right() <= quote.left(), "received sticker keeps quote on the right");
+                }
+
+                let narrow = Bubble::measure(
+                    ui, &rows, 1, 250.0, true, false, false, theme, 1.0, true, None, None,
+                    &Default::default(),
+                );
+                assert!(narrow.sticker_reply_stacked);
+                let narrow_painted = narrow.paint(
+                    ui, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), 0.0,
+                    &rows[1], None, None, 0, 0.0, theme, AudioDisplay::default(),
+                    None, None, false, false,
+                );
+                assert!(narrow_painted.reply_rect.unwrap().bottom() <= narrow_painted.media_rect.unwrap().top());
+                assert!(narrow.width <= 250.0, "narrow bubble must respect available width");
+            }
+            let (text_width, show_thumb) = super::v1_sticker_reply_text_width(72.0, true, true);
+            assert!(!show_thumb);
+            assert!(text_width >= 40.0);
         });
         result.textures_delta.clear();
     }

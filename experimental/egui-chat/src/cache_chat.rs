@@ -94,17 +94,16 @@ const DEMO_CACHE_SIZE: u64 = 428_000_000;
 
 fn hover_reply_rect(bounds: Rect, clip: Rect, has_sender: bool) -> Rect {
     let size = vec2(78.0, 24.0);
-    let top = (bounds.top() - 10.0).max(clip.top());
-    let right = bounds.right() + 4.0;
-    let left = bounds.left() - size.x - 4.0;
-    let x = if has_sender && right + size.x <= clip.right() {
-        right
-    } else if has_sender && left >= clip.left() {
-        left
-    } else {
-        (bounds.right() - size.x).max(clip.left())
-    };
-    Rect::from_min_size(pos2(x, top), size)
+    let right = Rect::from_min_size(pos2(bounds.right() + 4.0, bounds.top()), size);
+    let left = Rect::from_min_size(pos2(bounds.left() - size.x - 4.0, bounds.top()), size);
+    let above = Rect::from_min_size(pos2(bounds.right() - size.x, bounds.top() - size.y - 2.0), size);
+    let below = Rect::from_min_size(pos2(bounds.right() - size.x, bounds.bottom() + 2.0), size);
+    let sides = if has_sender { [right, left] } else { [left, right] };
+    sides
+        .into_iter()
+        .chain([above, below])
+        .find(|candidate| clip.contains_rect(*candidate) && !candidate.intersects(bounds))
+        .unwrap_or(Rect::NOTHING)
 }
 
 fn should_hide_to_tray(
@@ -42596,29 +42595,64 @@ impl CacheChat {
             let pointer = ui.input(|i| i.pointer.hover_pos())
                 .filter(|p| clip.contains(*p) && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()));
             let delay = Duration::from_millis(800);
+            let bar_width = emojis.len() as f32 * 24.0;
             let mut overlay = None;
-            if !selection_mode && self.connected && let Some(pos) = pointer {
+            let expanded = interaction_targets.iter().find_map(|(index, _, _)| {
+                let row = &self.history[*index];
+                let key = (row.peer_id, row.id);
+                let popup_id = ui.scope_id().with((key, "hover-react-more-popup"));
+                egui::Popup::is_id_open(ui.ctx(), popup_id).then_some((*index, key, popup_id))
+            });
+            if let Some((index, key, _)) = expanded {
+                let bounds = interaction_targets.iter().find(|(i, _, _)| *i == index)
+                    .map(|(_, output, _)| output.bounds).unwrap_or(Rect::NOTHING);
+                let row = &self.history[index];
+                let mut chip = hover_reply_rect(bounds, clip, !row.sender_name.is_empty());
+                if chip.is_positive()
+                    && interaction_targets.iter().any(|(other_index, other, _)| {
+                        *other_index != index && chip.intersects(other.bounds)
+                    })
+                {
+                    chip = Rect::NOTHING;
+                }
+                let neighbors = interaction_targets.iter()
+                    .filter(|(other, _, _)| *other != index)
+                    .map(|(_, other, _)| other.bounds)
+                    .chain(std::iter::once(bounds))
+                    .chain(chip.is_positive().then_some(chip));
+                let bar = quick_reaction_bar_rect(bounds, clip, bar_width, neighbors);
+                let started = self.hover_overlay_since.filter(|(k, _)| *k == key)
+                    .map_or_else(Instant::now, |(_, at)| at);
+                overlay = Some((index, key, bar, chip, started));
+            }
+            if overlay.is_none() && !selection_mode && self.connected && let Some(pos) = pointer {
                 for (index, output, _) in &interaction_targets {
                     let row = &self.history[*index];
                     if row.kind == "service" { continue; }
                     let key = (row.peer_id, row.id);
                     let bounds = output.bounds;
-                    let bar_width = emojis.len() as f32 * 24.0;
                     let since = self.hover_overlay_since.filter(|(k, _)| *k == key);
                     if since.is_none() && !bounds.contains(pos) { continue; }
-                    let chip = hover_reply_rect(bounds, clip, !row.sender_name.is_empty());
+                    let mut chip = hover_reply_rect(bounds, clip, !row.sender_name.is_empty());
+                    if chip.is_positive() && interaction_targets.iter().any(|(other_index, other, _)| {
+                        *other_index != *index && chip.intersects(other.bounds)
+                    }) {
+                        chip = Rect::NOTHING;
+                    }
                     let neighbors = interaction_targets.iter()
                         .filter(|(other, _, _)| *other != *index)
                         .map(|(_, other, _)| other.bounds)
-                        .chain(std::iter::once(chip));
+                        .chain(std::iter::once(bounds))
+                        .chain(chip.is_positive().then_some(chip));
                     let bar = quick_reaction_bar_rect(bounds, clip, bar_width, neighbors);
                     let bridge = Rect::from_two_pos(
                         pos2(bar.left(), bar.bottom()),
                         pos2(bar.right(), bounds.top()),
                     );
                     let keep = since.is_some_and(|(_, at)| at.elapsed() >= delay)
-                        && (bar.expand(3.0).contains(pos) || chip.expand(4.0).contains(pos)
-                            || (bar.bottom() <= bounds.top() && bridge.contains(pos)));
+                        && (bar.is_positive() && bar.expand(3.0).contains(pos)
+                            || chip.is_positive() && chip.expand(4.0).contains(pos)
+                            || (bar.is_positive() && bar.bottom() <= bounds.top() && bridge.contains(pos)));
                     if keep || bounds.contains(pos) {
                         overlay = Some((*index, key, bar, chip, since.map_or_else(Instant::now, |(_, at)| at)));
                         if keep { break; }
@@ -43510,76 +43544,110 @@ impl CacheChat {
                     if fade < 1.0 {
                         ui.ctx().request_repaint();
                     }
-                    let chip = ui.interact(
-                        chip_rect,
-                        ui.scope_id().with((key, "hover-reply")),
-                        egui::Sense::click(),
-                    );
-                    let chip_fill = if chip.hovered() {
-                        colors.menu_item_bg_over
-                    } else {
-                        colors.menu_bg
-                    };
-                    ui.painter()
-                        .rect_filled(chip_rect, 11, chip_fill.gamma_multiply(fade));
-                    ui.painter().text(
-                        chip_rect.center(),
-                        Align2::CENTER_CENTER,
-                        settings_text("Responder", &self.language),
-                        appearance::themed_font(ui.ctx(), appearance::STYLE_CAPTION),
-                        colors.window_fg.gamma_multiply(fade),
-                    );
-                    if chip.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if chip.clicked() {
-                        begin_composer_reply(
-                            &mut self.composing,
-                            &mut self.composer_focus_pending,
-                            row.id,
-                        );
-                    }
-
-                    ui.painter().rect_filled(
-                        bar_rect,
-                        15,
-                        colors.menu_bg.gamma_multiply(fade),
-                    );
-                    for (emoji_index, emoji) in emojis.iter().enumerate() {
-                        let cell = Rect::from_min_size(
-                            pos2(
-                                bar_rect.left() + emoji_index as f32 * 24.0,
-                                bar_rect.top(),
-                            ),
-                            vec2(24.0, 24.0),
-                        );
-                        let cell = ui.interact(
-                            cell,
-                            egui::Id::unique(("hover-react", key, emoji_index)),
+                    if chip_rect.is_positive() {
+                        let chip = ui.interact(
+                            chip_rect,
+                            ui.scope_id().with((key, "hover-reply")),
                             egui::Sense::click(),
                         );
-                        if cell.hovered() {
-                            ui.painter().rect_filled(
-                                cell.rect,
-                                15,
-                                colors.dialogs_bg_over.gamma_multiply(fade),
-                            );
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
+                        let chip_fill = if chip.hovered() {
+                            colors.menu_item_bg_over
+                        } else {
+                            colors.menu_bg
+                        };
+                        ui.painter()
+                            .rect_filled(chip_rect, 11, chip_fill.gamma_multiply(fade));
                         ui.painter().text(
-                            cell.rect.center(),
+                            chip_rect.center(),
                             Align2::CENTER_CENTER,
-                            *emoji,
-                            egui::FontId::proportional(14.0),
+                            settings_text("Responder", &self.language),
+                            appearance::themed_font(ui.ctx(), appearance::STYLE_CAPTION),
                             colors.window_fg.gamma_multiply(fade),
                         );
-                        if cell.clicked() {
-                            let _ = self.request.send(Request::React {
-                                peer: key.0,
-                                id: key.1,
-                                emoji: emoji.to_string(),
-                                current: row.reactions.clone(),
+                        if chip.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if chip.clicked() {
+                            begin_composer_reply(
+                                &mut self.composing,
+                                &mut self.composer_focus_pending,
+                                row.id,
+                            );
+                        }
+                    }
+
+                    if bar_rect.is_positive() && bar_rect.width() < emojis.len() as f32 * 24.0 {
+                        let button = ui.interact(
+                            bar_rect,
+                            ui.scope_id().with((key, "hover-react-more")),
+                            egui::Sense::click(),
+                        );
+                        ui.painter().rect_filled(bar_rect, 12, colors.menu_bg.gamma_multiply(fade));
+                        ui.painter().text(
+                            bar_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "⋯",
+                            appearance::themed_font(ui.ctx(), appearance::STYLE_CAPTION),
+                            colors.window_fg.gamma_multiply(fade),
+                        );
+                        if button.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        egui::Popup::menu(&button)
+                            .id(ui.scope_id().with((key, "hover-react-more-popup")))
+                            .show(|ui| {
+                                ui.set_min_width(120.0);
+                                for emoji in emojis {
+                                    if ui.button(emoji).clicked() {
+                                        let _ = self.request.send(Request::React {
+                                            peer: key.0,
+                                            id: key.1,
+                                            emoji: emoji.to_owned(),
+                                            current: row.reactions.clone(),
+                                        });
+                                        ui.close();
+                                    }
+                                }
                             });
+                    } else if bar_rect.is_positive() {
+                        ui.painter()
+                            .rect_filled(bar_rect, 15, colors.menu_bg.gamma_multiply(fade));
+                        for (emoji_index, emoji) in emojis.iter().enumerate() {
+                            let cell = Rect::from_min_size(
+                                pos2(
+                                    bar_rect.left() + emoji_index as f32 * 24.0,
+                                    bar_rect.top(),
+                                ),
+                                vec2(24.0, 24.0),
+                            );
+                            let cell = ui.interact(
+                                cell,
+                                egui::Id::unique(("hover-react", key, emoji_index)),
+                                egui::Sense::click(),
+                            );
+                            if cell.hovered() {
+                                ui.painter().rect_filled(
+                                    cell.rect,
+                                    15,
+                                    colors.dialogs_bg_over.gamma_multiply(fade),
+                                );
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            ui.painter().text(
+                                cell.rect.center(),
+                                Align2::CENTER_CENTER,
+                                *emoji,
+                                egui::FontId::proportional(14.0),
+                                colors.window_fg.gamma_multiply(fade),
+                            );
+                            if cell.clicked() {
+                                let _ = self.request.send(Request::React {
+                                    peer: key.0,
+                                    id: key.1,
+                                    emoji: emoji.to_string(),
+                                    current: row.reactions.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -43826,7 +43894,7 @@ fn quick_reaction_bar_rect(
     let left = (bounds.right().min(clip.right()) - width).max(clip.left());
     let below = Rect::from_min_size(pos2(left, bounds.bottom() + 2.0), vec2(width, 24.0));
     let above = Rect::from_min_size(pos2(left, bounds.top() - 26.0), vec2(width, 24.0));
-    let neighbors: Vec<_> = neighbors.into_iter().collect();
+    let neighbors: Vec<_> = neighbors.into_iter().chain(std::iter::once(bounds)).collect();
     let clear = |candidate: Rect| {
         candidate.top() >= clip.top()
             && candidate.bottom() <= clip.bottom()
@@ -43837,15 +43905,19 @@ fn quick_reaction_bar_rect(
     } else if clear(above) {
         above
     } else {
-        // Dense history: prefer the side margin, then the hovered row itself.
-        let y = (bounds.bottom().min(clip.bottom()) - 24.0).max(clip.top());
-        for x in [bounds.right() + 2.0, bounds.left() - width - 2.0] {
-            let side = Rect::from_min_size(pos2(x, y), vec2(width, 24.0));
-            if clip.contains_rect(side) && clear(side) {
-                return side;
+        // Dense history: reserve only a compact trigger in a free side margin.
+        // Its popup expands on click, so the resting control never covers text.
+        for side_width in [width, 28.0] {
+            for y in [bounds.top(), bounds.center().y - 12.0, bounds.bottom() - 24.0] {
+                for x in [bounds.right() + 2.0, bounds.left() - side_width - 2.0] {
+                    let side = Rect::from_min_size(pos2(x, y), vec2(side_width, 24.0));
+                    if clip.contains_rect(side) && clear(side) {
+                        return side;
+                    }
+                }
             }
         }
-        Rect::from_min_size(pos2(left, y), vec2(width, 24.0))
+        Rect::NOTHING
     }
 }
 
@@ -51974,6 +52046,7 @@ mod tests {
         let chip = hover_reply_rect(bounds, clip, true);
 
         assert!(chip.right() <= clip.right());
+        assert!(clip.contains_rect(chip));
         assert!(
             !chip.intersects(bounds),
             "reply chip overlaps sender header area: {chip:?} vs {bounds:?}"
@@ -52026,6 +52099,33 @@ mod tests {
         let previous = Rect::from_min_size(pos2(40.0, 20.0), vec2(240.0, 58.0));
         let dense = quick_reaction_bar_rect(hovered, clip, 144.0, [previous, next_message]);
         assert!(!dense.intersects(previous) && !dense.intersects(next_message));
+        assert!(!dense.intersects(hovered), "dense fallback must preserve message content");
+        assert!(clip.contains_rect(dense));
+    }
+
+    #[test]
+    fn dense_hover_actions_use_only_free_margin_or_disappear_when_narrow() {
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 220.0));
+        let hovered = Rect::from_min_size(pos2(100.0, 70.0), vec2(290.0, 70.0));
+        // Rows above and below remove the vertical landing areas. The right
+        // margin only fits the compact trigger, which remains outside all text.
+        let neighbors = [
+            Rect::from_min_size(pos2(0.0, 20.0), vec2(420.0, 45.0)),
+            Rect::from_min_size(pos2(0.0, 150.0), vec2(420.0, 60.0)),
+        ];
+        let compact = quick_reaction_bar_rect(hovered, clip, 144.0, neighbors);
+        assert_eq!(compact.width(), 28.0);
+        assert!(!compact.intersects(hovered));
+        assert!(neighbors.iter().all(|row| !compact.intersects(*row)));
+        assert!(clip.contains_rect(compact));
+
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 220.0));
+        let narrow_bubble = Rect::from_min_size(pos2(20.0, 70.0), vec2(280.0, 70.0));
+        let no_margin = quick_reaction_bar_rect(narrow_bubble, narrow, 144.0, [
+            Rect::from_min_size(pos2(0.0, 20.0), vec2(300.0, 45.0)),
+            Rect::from_min_size(pos2(0.0, 150.0), vec2(300.0, 60.0)),
+        ]);
+        assert!(!no_margin.is_positive(), "never fall back over a bubble's text");
     }
 
     /// Drives the whole conversation (classic or V2) with simulated input and
