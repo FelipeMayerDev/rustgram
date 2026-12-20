@@ -1,9 +1,11 @@
 //! Video on Linux through GStreamer: a `playbin` whose video sink is an
-//! `appsink` that hands out RGBA frames. Nothing runs on our own threads;
-//! GStreamer's streaming threads decode, the UI thread pulls.
+//! `appsink` that hands out RGBA frames. GStreamer's streaming threads decode,
+//! the UI thread pulls; only teardown runs on a thread of our own (see Drop).
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::sync::{Condvar, Mutex, Once};
+use std::time::Duration;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -76,6 +78,10 @@ struct GstPlayer {
 
 pub fn open(path: &Path, options: Options) -> Result<Box<dyn Player>, String> {
     gst::init().map_err(|e| format!("GStreamer init failed: {e}"))?;
+    static AT_EXIT: Once = Once::new();
+    AT_EXIT.call_once(|| unsafe {
+        atexit(wait_for_teardowns);
+    });
 
     let missing = |name: &str| {
         format!(
@@ -336,11 +342,33 @@ impl Player for GstPlayer {
     }
 }
 
+/// Pipelines still being torn down off the UI thread.
+static TEARDOWNS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+}
+
+/// Runs at `exit()`, before shared-library destructors: a playbin disposed
+/// while the VA-API driver (iHD) runs its own destructor double-frees.
+extern "C" fn wait_for_teardowns() {
+    let (pending, done) = &TEARDOWNS;
+    let Ok(guard) = pending.lock() else { return };
+    let _ = done.wait_timeout_while(guard, Duration::from_secs(3), |n| *n > 0);
+}
+
 impl Drop for GstPlayer {
     fn drop(&mut self) {
-        // Stopping a decoder can wait for its streaming threads.
-        self.pipeline.call_async(|pipeline| {
+        // Stopping a decoder can wait for its streaming threads, so it runs
+        // off the UI thread; the thread owns the last reference so the
+        // pipeline is fully disposed before the count drops.
+        let pipeline = self.pipeline.clone();
+        *TEARDOWNS.0.lock().unwrap() += 1;
+        std::thread::spawn(move || {
             let _ = pipeline.set_state(gst::State::Null);
+            drop(pipeline);
+            *TEARDOWNS.0.lock().unwrap() -= 1;
+            TEARDOWNS.1.notify_all();
         });
     }
 }
