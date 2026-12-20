@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "native"]
+members = ["core", "native", "experimental/voip-engine"]
 
 # Size first: the whole point of the project is a small footprint.
 [profile.release]

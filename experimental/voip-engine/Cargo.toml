@@ -1,0 +1,17 @@
+[package]
+name = "voip-engine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "build.rs"
+
+[features]
+default = []
+native-tgcalls = []
+
+[build-dependencies]
+cc = "1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+

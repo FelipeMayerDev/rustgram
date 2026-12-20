@@ -1,0 +1,5 @@
+# Official Telegram media engine revision audited for this bridge.
+TGCALLS_REPOSITORY=https://github.com/TelegramMessenger/tgcalls.git
+TGCALLS_REVISION=eee7f4cc783e13937f0bda8f9a8229027ce79898
+# tgcalls does not publish standalone Linux binaries. It must be built against
+# the matching WebRTC tree and external targets from Telegram Desktop.
