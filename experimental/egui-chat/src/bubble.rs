@@ -3839,33 +3839,39 @@ impl Bubble {
                         _ if self.spoiler_hidden => {
                             let area = rect.shrink2(vec2(-1.0, 1.5));
                             p.rect_filled(area, 3, spoiler_bg);
-                            let band = 22.0;
-                            let travel = area.width() + band * 2.0;
-                            let x = area.left() - band + (p.ctx().input(|input| input.time) as f32 * 55.0) % travel;
-                            p.with_clip_rect(area).add(Shape::convex_polygon(
-                                vec![
-                                    pos2(x, area.top()),
-                                    pos2(x + band, area.top()),
-                                    pos2(x + band - 8.0, area.bottom()),
-                                    pos2(x - 8.0, area.bottom()),
-                                ],
-                                colors.window_fg.gamma_multiply(0.10),
-                                Stroke::NONE,
-                            ));
-                            p.ctx().request_repaint();
+                            if crate::power::effects_allowed(p.ctx()) {
+                                let band = 22.0;
+                                let travel = area.width() + band * 2.0;
+                                let x = area.left() - band + (p.ctx().input(|input| input.time) as f32 * 55.0) % travel;
+                                p.with_clip_rect(area).add(Shape::convex_polygon(
+                                    vec![
+                                        pos2(x, area.top()),
+                                        pos2(x + band, area.top()),
+                                        pos2(x + band - 8.0, area.bottom()),
+                                        pos2(x - 8.0, area.bottom()),
+                                    ],
+                                    colors.window_fg.gamma_multiply(0.10),
+                                    Stroke::NONE,
+                                ));
+                                p.ctx().request_repaint();
+                            }
                         }
                         // Just revealed: the cover dissolves instead of vanishing.
                         "spoiler" => {
                             let id = spoiler_reveal_id(row.peer_id, row.id);
-                            let now = p.ctx().input(|input| input.time);
-                            if let Some(at) = p.ctx().data(|d| d.get_temp::<f64>(id)) {
-                                let t = ((now - at) as f32 / 0.5).clamp(0.0, 1.0);
-                                if t < 1.0 {
-                                    let area = rect.shrink2(vec2(-1.0, 1.5));
-                                    p.rect_filled(area, 3, spoiler_bg.gamma_multiply(1.0 - crate::motion::ease(t)));
-                                    p.ctx().request_repaint();
-                                } else {
-                                    p.ctx().data_mut(|d| d.remove::<f64>(id));
+                            if !crate::power::effects_allowed(p.ctx()) {
+                                p.ctx().data_mut(|d| d.remove::<f64>(id));
+                            } else {
+                                let now = p.ctx().input(|input| input.time);
+                                if let Some(at) = p.ctx().data(|d| d.get_temp::<f64>(id)) {
+                                    let t = ((now - at) as f32 / 0.5).clamp(0.0, 1.0);
+                                    if t < 1.0 {
+                                        let area = rect.shrink2(vec2(-1.0, 1.5));
+                                        p.rect_filled(area, 3, spoiler_bg.gamma_multiply(1.0 - crate::motion::ease(t)));
+                                        p.ctx().request_repaint();
+                                    } else {
+                                        p.ctx().data_mut(|d| d.remove::<f64>(id));
+                                    }
                                 }
                             }
                         }

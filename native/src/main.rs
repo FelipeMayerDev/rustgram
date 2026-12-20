@@ -1834,6 +1834,65 @@ impl App {
                     }
                     self.add_message(message);
                 }
+                UiEvent::TopicMessage { message, peer, .. } => {
+                    // This client has no forum-thread timeline yet. Keep the
+                    // conversation list current without inserting a reply in
+                    // the main chat history or marking that history read.
+                    if let Some(sender) = message.sender_id {
+                        self.typing.remove(message.peer_id, sender);
+                    }
+                    match self.dialogs.iter_mut().find(|dialog| dialog.id == message.peer_id) {
+                        Some(dialog) if message.id > dialog.last_id => {
+                            dialog.last_text = format::message_preview(&message);
+                            dialog.last_date = message.date;
+                            dialog.last_outgoing = message.outgoing;
+                            dialog.last_id = message.id;
+                            dialog.details.last_sender.clone_from(&message.sender_name);
+                            dialog.details.last_kind.clone_from(&message.kind);
+                            dialog.details.last_file_name.clone_from(&message.file_name);
+                            dialog.details.last_has_image = message.image_w > 0 && message.image_h > 0;
+                            dialog.details.unread_mentions += i32::from(message.unread_mention && !message.outgoing);
+                            if !message.outgoing { dialog.unread = dialog.unread.saturating_add(1); }
+                        }
+                        Some(_) => {}
+                        None => self.dialogs.push(DialogRow {
+                            details: rustgram_core::store::chats::DialogDetails {
+                                verified: peer.verified,
+                                unread_mentions: i32::from(message.unread_mention && !message.outgoing),
+                                last_sender: message.sender_name.clone(),
+                                last_kind: message.kind.clone(),
+                                last_file_name: message.file_name.clone(),
+                                last_has_image: message.image_w > 0 && message.image_h > 0,
+                                last_sticker_emoji: String::new(),
+                                last_stripped_thumb: Vec::new(),
+                                last_album: Vec::new(),
+                                draft: None,
+                            },
+                            id: message.peer_id,
+                            can_post: peer.kind != "channel",
+                            can_send_text: peer.kind != "channel",
+                            can_send_media: peer.kind != "channel",
+                            can_send_polls: peer.kind != "channel",
+                            kind: peer.kind,
+                            title: peer.title,
+                            last_text: format::message_preview(&message),
+                            last_date: message.date,
+                            last_outgoing: message.outgoing,
+                            last_id: message.id,
+                            unread: i32::from(!message.outgoing),
+                            read_inbox: None,
+                            pinned: false,
+                            archived: false,
+                            photo_id: peer.photo_id,
+                            read_outbox: 0,
+                            unread_reactions: 0,
+                            muted: false,
+                            contact: false,
+                            bot: false,
+                            presence: None,
+                        }),
+                    }
+                }
                 UiEvent::Edited { message } => {
                     if let Some(dialog) = self
                         .dialogs

@@ -261,6 +261,23 @@ pub struct Preferences {
     /// Defaults to night so pre-light-theme preferences stay dark.
     #[serde(default = "default_night_mode")]
     pub night_mode: bool,
+    /// Follow Omarchy when its theme files are available; manual mode is retained otherwise.
+    #[serde(default = "default_true")]
+    pub follow_omarchy: bool,
+    #[serde(default)]
+    pub high_contrast: bool,
+    /// Per conversation local palette override; keys are Telegram peer IDs.
+    #[serde(default)]
+    pub chat_theme_modes: BTreeMap<i64, bool>,
+    /// Selected Telegram theme catalog entry for each conversation, applied locally.
+    #[serde(default)]
+    pub chat_telegram_theme_ids: BTreeMap<i64, String>,
+    /// Selected account theme catalog entry, applied locally across conversations.
+    #[serde(default)]
+    pub account_telegram_theme_id: Option<String>,
+    /// Follow GNOME's event-driven color-scheme setting where supported.
+    #[serde(default)]
+    pub follow_system_theme: bool,
     /// True while Visual v2 (Telegram Web K `rounded-sections` mode) is active;
     /// false preserves Classic v1 (`tdesktop` 7.3.2 layout and palette).
     #[serde(default)]
@@ -296,6 +313,10 @@ pub struct Preferences {
     >,
     pub auto_lock_duration: AutoLockDuration,
     pub auto_download: AutoDownloadSettings,
+    #[serde(default)]
+    pub power_saving: crate::power::PowerSavingSettings,
+    #[serde(default)]
+    pub mcp_policy: crate::cache_chat::mcp::McpPolicy,
 }
 
 impl Default for Preferences {
@@ -309,6 +330,12 @@ impl Default for Preferences {
             wallpaper_pattern: true,
             wallpaper_index: 0,
             night_mode: true,
+            follow_omarchy: true,
+            high_contrast: false,
+            chat_theme_modes: BTreeMap::new(),
+            chat_telegram_theme_ids: BTreeMap::new(),
+            account_telegram_theme_id: None,
+            follow_system_theme: false,
             visual_v2: false,
             send_on_enter: true,
             emoji_recents: Vec::new(),
@@ -328,6 +355,8 @@ impl Default for Preferences {
             shortcut_bindings: BTreeMap::new(),
             auto_lock_duration: AutoLockDuration::Never,
             auto_download: AutoDownloadSettings::default(),
+            power_saving: crate::power::PowerSavingSettings::default(),
+            mcp_policy: crate::cache_chat::mcp::McpPolicy::default(),
         }
     }
 }
@@ -380,6 +409,20 @@ mod tests {
     }
 
     #[test]
+    fn per_chat_theme_choice_round_trips_independently() {
+        let prefs = Preferences {
+            chat_theme_modes: BTreeMap::from([(17, false), (23, true)]),
+            chat_telegram_theme_ids: BTreeMap::from([(17, "chat:🌙".to_owned())]),
+            account_telegram_theme_id: Some("account:midnight".to_owned()),
+            ..Default::default()
+        };
+        let restored: Preferences = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(restored.chat_theme_modes, BTreeMap::from([(17, false), (23, true)]));
+        assert_eq!(restored.chat_telegram_theme_ids, BTreeMap::from([(17, "chat:🌙".to_owned())]));
+        assert_eq!(restored.account_telegram_theme_id.as_deref(), Some("account:midnight"));
+    }
+
+    #[test]
     fn auto_download_defaults_follow_tdesktop() {
         let parsed: Preferences = serde_json::from_str(r#"{"info_open":true}"#).unwrap();
         let auto = parsed.auto_download;
@@ -388,6 +431,31 @@ mod tests {
         assert!(auto.videos);
         assert!(!auto.files);
         assert_eq!(auto.limit_mb, 30);
+        assert_eq!(
+            parsed.power_saving,
+            crate::power::PowerSavingSettings::default()
+        );
+    }
+
+    #[test]
+    fn preferences_round_trip_power_saving_settings() {
+        let mut power_saving = crate::power::PowerSavingSettings::default();
+        power_saving.enabled = true;
+        power_saving.gifs = false;
+        power_saving.videos = false;
+        power_saving.stickers = false;
+        power_saving.emoji = false;
+        power_saving.effects = false;
+        power_saving.prefetch = false;
+        power_saving.texture_budget_mb = 64;
+        power_saving.repaint_diagnostics = true;
+        let prefs = Preferences {
+            power_saving,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&prefs).unwrap();
+        let restored: Preferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.power_saving, power_saving);
     }
 
     #[test]
@@ -406,6 +474,40 @@ mod tests {
         }
         .allows("gif", 1));
         assert!(auto.allows("sticker", 1));
+    }
+
+    #[test]
+    fn legacy_preferences_deserialize_mcp_policy_as_deny_all() {
+        let parsed: Preferences = serde_json::from_str(r#"{"info_open":true}"#).unwrap();
+        assert_eq!(parsed.mcp_policy, crate::cache_chat::mcp::McpPolicy::deny_all());
+        assert_eq!(
+            parsed.mcp_policy.scope,
+            crate::cache_chat::mcp::McpScope::Restricted
+        );
+        assert!(!parsed.mcp_policy.allow_read);
+        assert!(!parsed.mcp_policy.allow_write);
+        assert!(parsed.mcp_policy.allowed_folders.is_empty());
+        assert!(parsed.mcp_policy.allowed_chats.is_empty());
+        assert!(parsed.mcp_policy.allowed_tools.is_empty());
+    }
+
+    #[test]
+    fn preferences_round_trip_granular_mcp_policy() {
+        let mut policy = crate::cache_chat::mcp::McpPolicy::deny_all();
+        policy.scope = crate::cache_chat::mcp::McpScope::Restricted;
+        policy.allow_read = true;
+        policy.allow_write = false;
+        policy.allowed_folders.insert(2);
+        policy.allowed_chats.insert(101);
+        policy.allowed_tools.insert("list_chats".to_owned());
+        policy.allowed_tools.insert("get_messages".to_owned());
+        let prefs = Preferences {
+            mcp_policy: policy.clone(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&prefs).unwrap();
+        let restored: Preferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.mcp_policy, policy);
     }
 
     #[test]

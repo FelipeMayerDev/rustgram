@@ -93,8 +93,72 @@ enum Key {
     Message(i64, i32),
     Panel(i64),
     Emoji(i64),
+    HoverEmoji(i64),
     Fixture(u8),
     Single(i64, i32, i64),
+}
+
+fn key_is_emoji(key: Key) -> bool {
+    matches!(key, Key::Emoji(_) | Key::HoverEmoji(_) | Key::Single(..))
+}
+
+/// Stops workers belonging to categories currently disabled by smart power
+/// saving (or all workers while the window is hidden/minimized), keeping their
+/// last uploaded static frame so visuals freeze cleanly and resume on return.
+pub fn apply_power_policy(allow_stickers: bool, allow_emoji: bool) {
+    if allow_stickers && allow_emoji {
+        return;
+    }
+    let Some(lock) = MANAGER.get() else {
+        return;
+    };
+    let Ok(mut manager) = lock.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    for player in manager.players.values_mut() {
+        let allowed = if key_is_emoji(player.key) {
+            allow_emoji
+        } else {
+            allow_stickers
+        };
+        if !allowed {
+            if let Some(worker) = player.worker.take() {
+                worker.stop.store(true, Ordering::Relaxed);
+            }
+            player.active_since = None;
+            player.demoted_until = None;
+            player.waiting_since = Some(now);
+        }
+    }
+}
+
+/// Number of background sticker/emoji render workers currently running.
+pub fn active_worker_count() -> usize {
+    let Some(lock) = MANAGER.get() else {
+        return 0;
+    };
+    let Ok(manager) = lock.lock() else {
+        return 0;
+    };
+    manager
+        .players
+        .values()
+        .filter(|player| player.worker.is_some())
+        .count()
+}
+
+fn paused_texture(key: Key) -> Option<TextureHandle> {
+    let lock = MANAGER.get()?;
+    let mut manager = lock.lock().ok()?;
+    let player = manager.players.get_mut(&key)?;
+    if let Some(worker) = player.worker.take() {
+        worker.stop.store(true, Ordering::Relaxed);
+    }
+    player.active_since = None;
+    player.demoted_until = None;
+    player.waiting_since = Some(Instant::now());
+    player.texture.as_ref().map(|(texture, _)| texture.clone())
 }
 
 /// What the UI thread knows about one animating sticker.
@@ -298,6 +362,10 @@ pub fn bubble_frame(ctx: &Context, area: egui::Rect, row: &MessageRow) -> Option
     if row.kind != "sticker" {
         return None;
     }
+    let key = Key::Message(row.peer_id, row.id);
+    if !crate::power::stickers_allowed(ctx) {
+        return paused_texture(key);
+    }
     let source = if let Some(path) = fixture_file() {
         // Fixture rows carry no real document: animate the configured file.
         Source::Fixture(path)
@@ -312,7 +380,7 @@ pub fn bubble_frame(ctx: &Context, area: egui::Rect, row: &MessageRow) -> Option
         return None;
     };
     let side = area.width().min(area.height()).min(BUBBLE_SIDE);
-    frame(ctx, Key::Message(row.peer_id, row.id), source, side)
+    frame(ctx, key, source, side)
 }
 
 /// The animated frame for a sticker panel tile, else `fallback` — the static
@@ -324,8 +392,12 @@ pub fn panel_frame(
     side: f32,
     fallback: Option<TextureHandle>,
 ) -> Option<TextureHandle> {
+    let key = Key::Panel(media.id);
+    if !crate::power::stickers_allowed(ctx) {
+        return paused_texture(key).or(fallback);
+    }
     let source = Source::Panel(media.id, media.clone());
-    frame(ctx, Key::Panel(media.id), source, side).or(fallback)
+    frame(ctx, key, source, side).or(fallback)
 }
 
 /// The animated frame for one offline fixture panel tile. With both
@@ -336,6 +408,10 @@ pub fn fixture_frame(
     index: usize,
     fallback: Option<TextureHandle>,
 ) -> Option<TextureHandle> {
+    let key = Key::Fixture(index as u8);
+    if !crate::power::stickers_allowed(ctx) {
+        return paused_texture(key).or(fallback);
+    }
     let webm = webm_fixture_file();
     let path = match (fixture_file(), webm) {
         (Some(tgs), Some(webm)) => {
@@ -349,7 +425,6 @@ pub fn fixture_frame(
         (None, Some(webm)) => webm,
         (None, None) => return fallback,
     };
-    let key = Key::Fixture(index as u8);
     frame(ctx, key, Source::Fixture(path), 58.0).or(fallback)
 }
 
@@ -360,8 +435,12 @@ pub fn emoji_frame(ctx: &Context, document_id: i64, side: f32) -> Option<Texture
     if document_id <= 0 {
         return None;
     }
+    let key = Key::Emoji(document_id);
+    if !crate::power::emoji_allowed(ctx) {
+        return paused_texture(key);
+    }
     let source = fixture_file().map_or(Source::Emoji(document_id), Source::Fixture);
-    frame(ctx, Key::Emoji(document_id), source, side)
+    frame(ctx, key, source, side)
 }
 
 fn standard_emoji(ctx: &Context, text: &str) -> Option<Arc<ComposerMedia>> {
@@ -393,11 +472,18 @@ fn standard_emoji(ctx: &Context, text: &str) -> Option<Arc<ComposerMedia>> {
 }
 
 pub fn hover_emoji(ctx: &Context, text: &str) -> Option<TextureHandle> {
+    if !crate::power::emoji_allowed(ctx) {
+        return None;
+    }
     let media = standard_emoji(ctx, text)?;
-    panel_frame(ctx, &media, 30.0, None)
+    let key = Key::HoverEmoji(media.id);
+    frame(ctx, key, Source::Panel(media.id, media), 30.0)
 }
 
 pub fn single_frame(ctx: &Context, row: &MessageRow, custom: Option<i64>, side: f32, replay: bool) -> Option<TextureHandle> {
+    if !crate::power::emoji_allowed(ctx) {
+        return custom.and_then(|id| paused_texture(Key::Single(row.peer_id, row.id, id)));
+    }
     let (id, source) = if let Some(id) = custom {
         (id, Source::Emoji(id))
     } else {
@@ -714,6 +800,20 @@ fn start_if_needed(
 /// The worker is registered before the thread starts, so no frame races
 /// the registration.
 fn spawn_worker(key: Key, path: PathBuf, size: (u32, u32), ctx: Context, max_frames: usize) {
+    let allowed = if key_is_emoji(key) {
+        crate::power::emoji_allowed(&ctx)
+    } else {
+        crate::power::stickers_allowed(&ctx)
+    };
+    if !allowed {
+        let mut manager = manager().lock().unwrap();
+        if let Some(player) = manager.players.get_mut(&key) {
+            player.fetching = false;
+            player.active_since = None;
+            player.waiting_since = Some(Instant::now());
+        }
+        return;
+    }
     let worker = Arc::new(Worker {
         stop: AtomicBool::new(false),
         done: AtomicBool::new(false),
@@ -1447,5 +1547,141 @@ mod tests {
             cache.put(number, mib.clone());
         }
         assert_eq!(cache.len(), FRAME_CACHE_BYTES / (512 * 512 * 4));
+    }
+
+    #[test]
+    fn power_policy_stops_sticker_and_emoji_workers_granularly() {
+        let now = Instant::now();
+        let sticker_key = Key::Message(990_001, 1);
+        let emoji_key = Key::Emoji(990_002);
+        let sticker_worker = Arc::new(Worker {
+            stop: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            frames: Mutex::new(VecDeque::new()),
+        });
+        let emoji_worker = Arc::new(Worker {
+            stop: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            frames: Mutex::new(VecDeque::new()),
+        });
+        {
+            let mut mgr = manager().lock().unwrap();
+            mgr.players.insert(
+                sticker_key,
+                Player {
+                    key: sticker_key,
+                    source: Source::Message(990_001, 1),
+                    fetching: false,
+                    failed: false,
+                    demoted_until: None,
+                    waiting_since: None,
+                    active_since: Some(now),
+                    worker: Some(sticker_worker.clone()),
+                    texture: None,
+                    rendered_at: (64, 64),
+                    last_seen: now,
+                },
+            );
+            mgr.players.insert(
+                emoji_key,
+                Player {
+                    key: emoji_key,
+                    source: Source::Emoji(990_002),
+                    fetching: false,
+                    failed: false,
+                    demoted_until: None,
+                    waiting_since: None,
+                    active_since: Some(now),
+                    worker: Some(emoji_worker.clone()),
+                    texture: None,
+                    rendered_at: (32, 32),
+                    last_seen: now,
+                },
+            );
+        }
+
+        // Disabling stickers stops only sticker workers; emoji keeps running.
+        apply_power_policy(false, true);
+        assert!(sticker_worker.stop.load(Ordering::Relaxed));
+        assert!(!emoji_worker.stop.load(Ordering::Relaxed));
+
+        // Disabling emoji (or suspending) stops emoji workers too.
+        apply_power_policy(false, false);
+        assert!(emoji_worker.stop.load(Ordering::Relaxed));
+
+        // Clean up test keys from the shared manager.
+        let mut mgr = manager().lock().unwrap();
+        mgr.players.remove(&sticker_key);
+        mgr.players.remove(&emoji_key);
+    }
+
+    #[test]
+    fn disabled_stickers_and_emoji_request_no_repaints() {
+        let ctx = Context::default();
+        let mut settings = crate::power::PowerSavingSettings::default();
+        settings.stickers = false;
+        settings.emoji = false;
+        crate::power::sync_context(
+            &ctx,
+            &settings,
+            crate::power::WindowState::Active,
+            false,
+            false,
+        );
+        let row = MessageRow {
+            id: 42,
+            peer_id: 77,
+            sender_id: None,
+            sender_name: String::new(),
+            sender_photo: None,
+            unread_mention: false,
+            media_unread: false,
+            sender_rank: String::new(),
+            date: 0,
+            text: "🔥".into(),
+            kind: "sticker".into(),
+            sticker_emoji: "🔥".into(),
+            special_media: None,
+            outgoing: false,
+            protected: false,
+            edited: false,
+            send_state: Default::default(),
+            image_w: 128,
+            image_h: 128,
+            file_name: "demo.tgs".into(),
+            file_size: 1024,
+            playable: true,
+            duration: 0,
+            waveform: Vec::new(),
+            track: String::new(),
+            grouped_id: None,
+            reactions: Vec::new(),
+            reply_to_id: None,
+            comments: 0,
+            views: 0,
+            forward_from: String::new(),
+            forward_id: 0,
+            entities: Vec::new(),
+            web: None,
+            buttons: Vec::new(),
+            poll: None,
+        };
+        for _ in 0..2 {
+            let mut bootstrap = ctx.run_ui(egui::RawInput::default(), |_| {});
+            bootstrap.textures_delta.clear();
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(128.0, 128.0));
+            assert!(bubble_frame(ui.ctx(), area, &row).is_none());
+            assert!(emoji_frame(ui.ctx(), 990_003, 24.0).is_none());
+            assert!(hover_emoji(ui.ctx(), "🔥").is_none());
+        });
+        out.textures_delta.clear();
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|vp| vp.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert_eq!(delay, Duration::MAX);
     }
 }

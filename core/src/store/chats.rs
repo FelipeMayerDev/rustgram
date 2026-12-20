@@ -232,7 +232,8 @@ pub struct MessageRow {
     /// (see `waveform`); fresh history brings them.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub forward_from: String,
-    /// The original peer of a forwarded message, when Telegram sent one.
+    /// The source peer of a forwarded message. In Saved Messages this prefers
+    /// Telegram's `saved_peer_id` / `saved_from_peer` over the forward author.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub forward_id: i64,
     /// Formatting and links inside `text` (offsets in UTF-16 units, as in
@@ -497,6 +498,8 @@ pub const SCHEMA: &str = "
         duration INTEGER NOT NULL,
         comments INTEGER NOT NULL,
         protected INTEGER NOT NULL DEFAULT 1,
+        forward_from TEXT NOT NULL DEFAULT '',
+        forward_id INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (peer_id, id)) WITHOUT ROWID;";
 
 /// Stores one page of the dialog list. `start` is the position of the first
@@ -736,7 +739,7 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
     {
         let mut stmt = tx.prepare(
             "INSERT OR REPLACE INTO messages
-             VALUES (?1, ?2, ?3, enc(?4), ?5, enc(?6), ?7, ?8, ?9, ?10, ?11, enc(?12), ?13, ?14, ?15, ?16, ?17, enc(?18), enc(?19), ?20, ?21, ?22)",
+             VALUES (?1, ?2, ?3, enc(?4), ?5, enc(?6), ?7, ?8, ?9, ?10, ?11, enc(?12), ?13, ?14, ?15, ?16, ?17, enc(?18), enc(?19), ?20, ?21, ?22, enc(?23), ?24)",
         )?;
         for row in rows {
             stmt.execute(params![
@@ -762,6 +765,8 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
                 row.duration,
                 row.comments,
                 row.protected,
+                row.forward_from,
+                row.forward_id,
             ])?;
         }
     }
@@ -836,7 +841,7 @@ pub fn load_messages(
 ) -> rusqlite::Result<Vec<MessageRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, peer_id, sender_id, dec(sender_name), date, dec(text), kind, outgoing, edited,
-                image_w, image_h, dec(file_name), file_size, playable, grouped_id, reactions, reply_to_id, dec(entities), dec(web), duration, comments, protected
+                image_w, image_h, dec(file_name), file_size, playable, grouped_id, reactions, reply_to_id, dec(entities), dec(web), duration, comments, protected, dec(forward_from), forward_id
          FROM messages WHERE peer_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
     )?;
     stmt.query_map(
@@ -871,8 +876,8 @@ pub fn load_messages(
                 duration: row.get(19)?,
                 comments: row.get(20)?,
                 views: 0,
-                forward_from: String::new(),
-                forward_id: 0,
+                forward_from: row.get(22)?,
+                forward_id: row.get(23)?,
                 waveform: Vec::new(),
                 sender_photo: None,
                 unread_mention: false,
@@ -901,6 +906,7 @@ pub fn media_counts(conn: &Connection, peer_id: i64) -> rusqlite::Result<Vec<(St
 mod tests {
     use super::*;
     use crate::store;
+    use std::sync::Arc;
 
     /// The UI opens its own connection for the synchronous first page while
     /// the worker keeps writing: WAL must let both run without BUSY errors
@@ -1075,6 +1081,37 @@ mod tests {
         assert_eq!(page[0], message(10));
         assert_eq!(ids(&load_messages(&conn, 7, Some(7), 4).unwrap()), [6, 5, 4, 3]);
         assert!(load_messages(&conn, 8, None, 4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn saved_forward_origin_roundtrips_and_forward_name_uses_encrypted_text() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let (_, key) = crate::vault::create("local-test-passcode").unwrap();
+        crate::store::crypt::use_key(&conn, Some(Arc::new(key))).unwrap();
+
+        let mut known_origin = message(1);
+        known_origin.forward_id = -100_123;
+        known_origin.forward_from = "Canal de origem".into();
+        let mut hidden_origin = message(2);
+        hidden_origin.forward_id = 0;
+        hidden_origin.forward_from = "Autor oculto".into();
+        save_messages(&mut conn, &[known_origin, hidden_origin]).unwrap();
+
+        let raw_name: Vec<u8> = conn
+            .query_row(
+                "SELECT forward_from FROM messages WHERE id = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!raw_name.windows("Autor oculto".len()).any(|bytes| bytes == b"Autor oculto"));
+
+        let loaded = load_messages(&conn, 7, None, 5).unwrap();
+        assert_eq!(loaded[0].forward_from, "Autor oculto");
+        assert_eq!(loaded[0].forward_id, 0);
+        assert_eq!(loaded[1].forward_from, "Canal de origem");
+        assert_eq!(loaded[1].forward_id, -100_123);
     }
 
     #[test]

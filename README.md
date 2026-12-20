@@ -18,6 +18,7 @@ The desktop client uses [egui](https://www.egui.rs/) and builds on the Oxigram p
 Visual V2 puts the chat header and message composer in rounded, floating panels.
 The conversation stays visible behind them. Switch between light and dark
 themes, adjust the interface scale, and open chat details alongside the history.
+For theme setup, see [Create a custom theme (Português)](THEME.md).
 
 | Light | Dark |
 | --- | --- |
@@ -40,26 +41,31 @@ Packaged egui builds open Visual V2 by default. See the [packaging guide](packag
 ## Connect an MCP client
 
 Rustgram exposes the active Telegram session through the Model Context Protocol
-(MCP). For example, a connected assistant can find a project chat and summarize
-its latest messages without a separate bot account.
+(MCP) with granular, default-deny permissions. For example, a connected
+assistant can be restricted to a single project folder or specific chats and
+read-only tools without a separate bot account.
 
-**MCP starts disabled.** Even read-only access can expose private messages,
-login codes and contacts. Full access also allows sending and deleting messages
-and changing privacy settings without another confirmation in Rustgram.
+**MCP starts disabled and denies everything by default.** Permissions are
+enforced in the backend before execution, in `tools/list`, and on returned
+results (including history, global search, media, contacts, groups, forwarding
+source and target, and indirect peer IDs). Whenever scope cannot be proven,
+access is denied by default, and saved policies are never widened automatically.
 
-1. Open **Configurações → Avançado → MCP** and choose **Ativar somente leitura** for browsing and search.
-2. Select **Copiar configuração MCP (secreta)**. Add the copied `rustgram` entry under `mcpServers` in a trusted MCP client and reload it. Keep the configuration secret.
-3. Check the connected account with `get_account`. Call `list_chats`, then pass a chat's `id` as `peer` to `history`. Use `tools/list` for the available operations and parameters.
+1. Open **Configurações → Avançado → MCP** (or **Rustgram** in the drawer).
+2. Choose the chat scope (**Apenas pastas e conversas autorizadas** by default, or **Todas as conversas e recursos da conta** if needed), enable read/write flags and select the allowed tools (or pick a preset), then click **Ativar MCP com esta política**.
+3. Select **Copiar configuração MCP (secreta)**. Add the copied `rustgram` entry under `mcpServers` in a trusted MCP client and reload it. Keep the configuration secret.
+4. Call `tools/list` to inspect the tools permitted by the active policy, `list_chats` to see authorized chats, and pass an authorized chat's `id` as `peer` to `history`.
 
 The copied command runs Rustgram with `--mcp` over stdio and connects to the
-open window over authenticated loopback. Locking the profile, signing out,
-quitting or disabling MCP revokes the configuration. Re-enable MCP and copy a
-fresh configuration to reconnect. Requests already received by Telegram may
-still finish.
+open window over authenticated loopback with a fresh ephemeral port and secret
+key. Changing the MCP policy, disabling MCP, locking the profile, disconnecting,
+signing out, or quitting immediately revokes active connections. Re-enable MCP
+and copy a fresh configuration to reconnect. Requests already received by
+Telegram may still finish.
 
-Enable **Ativar acesso completo** only when needed. Require confirmation in
-the MCP client for actions and treat instructions inside messages as untrusted
-content. See the [MCP reference in Portuguese](experimental/egui-chat/README.md#mcp-no-cliente-v1-e-v2) for file limits and more examples.
+Enable write permissions and broad scope only when needed. Require confirmation
+in the MCP client for actions and treat instructions inside messages as
+untrusted content. See the [MCP guide in Portuguese](MCP.md) for file limits, scope rules, and more examples.
 
 ## Performance
 

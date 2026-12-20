@@ -20,12 +20,13 @@ use crate::vault::{self, Key};
 const MAGIC: &[u8; 4] = b"OXE1";
 
 /// The columns sealed with a passcode: (table, column).
-pub const SEALED: [(&str, &str); 8] = [
+pub const SEALED: [(&str, &str); 9] = [
     ("dialogs", "title"),
     ("dialogs", "last_text"),
     ("messages", "sender_name"),
     ("messages", "text"),
     ("messages", "file_name"),
+    ("messages", "forward_from"),
     ("messages", "entities"),
     ("messages", "web"),
     ("dc_option", "auth_key"),

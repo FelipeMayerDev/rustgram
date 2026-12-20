@@ -22,7 +22,7 @@ serde_json = "1"
 schemars = "1.2"
 getrandom = "0.4"
 base64 = "0.22"
-eframe = { version = "0.37", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "links", "persistence"] }
+eframe = { version = "0.37", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "links", "persistence", "accesskit"] }
 # Keep clipboard support through arboard. A second wl_data_device from
 # smithay-clipboard intercepts file drags on Hyprland before our receiver.
 egui-winit = { version = "0.37", default-features = false, features = ["arboard"] }

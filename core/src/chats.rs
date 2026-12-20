@@ -1020,6 +1020,111 @@ pub async fn send_message(
     save_sent_message(&handles, peer_id, reply_to, sent)
 }
 
+/// Sends a forum message with Telegram's explicit thread root. Replies always
+/// carry both the selected reply target and `top_msg_id`, so no caller can
+/// accidentally fall through to the forum's main chat.
+pub async fn send_topic_message(
+    tg: &Telegram,
+    peer_id: i64,
+    topic_id: i32,
+    text: &str,
+    reply_to: Option<i32>,
+    send_as_id: Option<i64>,
+    silent: bool,
+) -> Result<MessageRow, UiError> {
+    let text = text.trim();
+    if topic_id <= 0 { return Err(UiError::new("FORUM_TOPIC_INVALID", "invalid forum topic")); }
+    if text.is_empty() { return Err(UiError::new("MESSAGE_EMPTY", "message is empty")); }
+    if text.encode_utf16().count() > MAX_MESSAGE_LEN { return Err(UiError::new("MESSAGE_TOO_LONG", "message is too long")); }
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let send_as = match send_as_id {
+        Some(id) => Some(resolve_send_as(&handles, &peer, id).await?),
+        None => None,
+    };
+    let (plain, entities) = crate::markup::parse(text);
+    let entities = resolve_input_mention_entities(&handles.session, entities).await?;
+    let random_id = random_message_id()?;
+    let target = reply_to.unwrap_or(topic_id);
+    let updates = handles.client.invoke(&tl::functions::messages::SendMessage {
+        no_webpage: false,
+        silent,
+        background: false,
+        clear_draft: false,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        allow_paid_floodskip: false,
+        peer: (&peer).into(),
+        reply_to: Some(topic_reply_header(topic_id, target)),
+        message: plain,
+        random_id,
+        reply_markup: None,
+        entities: (!entities.is_empty()).then_some(entities),
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_stars: None,
+        suggested_post: None,
+        rich_message: None,
+    }).await?;
+    let message_id = sent_message_id(updates, random_id)
+        .ok_or_else(|| UiError::new("SEND_FAILED", "Telegram did not return the sent topic message"))?;
+    let sent = handles.client.get_messages_by_id(peer, &[message_id]).await?.into_iter().next().flatten()
+        .ok_or_else(|| UiError::new("SEND_FAILED", "Telegram did not return the sent topic message"))?;
+    let row = message_row(&sent, peer_id);
+    // The thread UI owns this row; caching it as ordinary chat history would
+    // leak the reply into the main conversation after reopening the chat.
+    let _ = save_topic_draft(tg, peer_id, topic_id, "", None).await;
+    Ok(row)
+}
+
+/// Saves/clears a cloud draft in one forum topic by setting its thread root.
+pub async fn save_topic_draft(
+    tg: &Telegram,
+    peer_id: i64,
+    topic_id: i32,
+    text: &str,
+    reply_to: Option<i32>,
+) -> Result<(), UiError> {
+    if topic_id <= 0 { return Err(UiError::new("FORUM_TOPIC_INVALID", "invalid forum topic")); }
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let (plain, entities) = crate::markup::parse(text);
+    let entities = resolve_input_mention_entities(&handles.session, entities).await?;
+    let target = reply_to.unwrap_or(topic_id);
+    let accepted = handles.client.invoke(&tl::functions::messages::SaveDraft {
+        no_webpage: false,
+        invert_media: false,
+        reply_to: Some(topic_reply_header(topic_id, target)),
+        peer: (&peer).into(),
+        message: plain,
+        entities: (!entities.is_empty()).then_some(entities),
+        media: None,
+        effect: None,
+        suggested_post: None,
+        rich_message: None,
+    }).await?;
+    if accepted { Ok(()) } else { Err(UiError::new("DRAFT_SAVE_FAILED", "Telegram did not save the topic draft")) }
+}
+
+fn topic_reply_header(topic_id: i32, reply_to: i32) -> tl::enums::InputReplyTo {
+    tl::types::InputReplyToMessage {
+        reply_to_msg_id: reply_to,
+        top_msg_id: Some(topic_id),
+        reply_to_peer_id: None,
+        quote_text: None,
+        quote_entities: None,
+        quote_offset: None,
+        monoforum_peer_id: None,
+        todo_item_id: None,
+        poll_option: None,
+        quote_rich: None,
+    }.into()
+}
+
 /// Telegram Desktop's cloud draft: `text` uses the composer's typing markers. Empty clears it.
 pub async fn save_draft(
     tg: &Telegram,
@@ -1273,6 +1378,7 @@ pub async fn poll_vote(
         .into_iter()
         .next()
         .flatten()
+        .filter(|m| message_belongs_to_peer(dialog_id(m.peer_id()), peer_id))
         .ok_or_else(|| UiError::new("MESSAGE_INVALID", "the poll is not available"))?;
     let Some(grammers_client::media::Media::Poll(poll)) = message.media() else {
         return Err(UiError::new("POLL_INVALID", "the message has no poll"));
@@ -1608,6 +1714,10 @@ pub(crate) fn sent_message_ids(
         .collect()
 }
 
+fn message_belongs_to_peer(actual_peer_id: i64, expected_peer_id: i64) -> bool {
+    actual_peer_id == expected_peer_id
+}
+
 /// Messages of a chat by ID (for the quotes of replies to messages that
 /// are not loaded), each with its row or `None` when it no longer exists.
 pub async fn messages_by_id(
@@ -1622,10 +1732,13 @@ pub async fn messages_by_id(
     for chunk in ids.chunks(100) {
         let found = handles.client.get_messages_by_id(peer, chunk).await?;
         for (id, message) in chunk.iter().zip(found) {
-            // Deleted messages come back as `MessageEmpty` stubs; callers use
-            // `None` to mean "gone", so never surface them as rows.
-            let message =
-                message.filter(|m| !matches!(m.raw, tl::enums::Message::Empty(_)));
+            // Deleted messages come back as `MessageEmpty` stubs; non-channel
+            // IDs are account-wide in Telegram, so drop any message belonging
+            // to a different chat instead of misattributing it to `peer_id`.
+            let message = message.filter(|m| {
+                !matches!(m.raw, tl::enums::Message::Empty(_))
+                    && message_belongs_to_peer(dialog_id(m.peer_id()), peer_id)
+            });
             out.push((*id, message.map(|m| message_row(&m, peer_id))));
         }
     }
@@ -1817,6 +1930,7 @@ pub async fn message_image(tg: &Telegram, peer_id: i64, message_id: i32) -> Resu
             .into_iter()
             .next()
             .flatten()
+            .filter(|m| message_belongs_to_peer(dialog_id(m.peer_id()), peer_id))
             .ok_or_else(no_picture)?;
         remember_message(tg, peer_id, &message);
         message
@@ -1834,6 +1948,7 @@ pub async fn message_image(tg: &Telegram, peer_id: i64, message_id: i32) -> Resu
         .into_iter()
         .next()
         .flatten()
+        .filter(|m| message_belongs_to_peer(dialog_id(m.peer_id()), peer_id))
         .ok_or_else(no_picture)?;
     remember_message(tg, peer_id, &message);
     let source = media::describe(&message).image.ok_or_else(no_picture)?;
@@ -1858,6 +1973,7 @@ pub async fn message_photo_full(tg: &Telegram, peer_id: i64, message_id: i32) ->
         .into_iter()
         .next()
         .flatten()
+        .filter(|m| message_belongs_to_peer(dialog_id(m.peer_id()), peer_id))
         .ok_or_else(no_picture)?;
     let source = media::full_photo(&message).ok_or_else(no_picture)?;
     media::fetch(&handles.client, &source, &path).await?;
@@ -2047,6 +2163,7 @@ pub async fn message_file(
         .into_iter()
         .next()
         .flatten()
+        .filter(|m| message_belongs_to_peer(dialog_id(m.peer_id()), peer_id))
         .ok_or_else(no_picture)?;
     let ext = media::describe(&message).file_ext.ok_or_else(no_picture)?;
     let media = media::media_of(&message).ok_or_else(no_picture)?;
@@ -2815,7 +2932,7 @@ mod desktop_presence_tests {
 /// Turns a dialog ID from the frontend back into something requests can
 /// address. Works for every peer the session has seen, i.e. every dialog
 /// that was listed.
-pub(crate) async fn resolve_peer(handles: &Handles, peer_id: i64) -> Result<PeerRef, UiError> {
+pub async fn resolve_peer(handles: &Handles, peer_id: i64) -> Result<PeerRef, UiError> {
     let unknown = || UiError::new("PEER_UNKNOWN", "unknown chat");
     let id = PeerId::from_bot_api_dialog_id(peer_id).ok_or_else(unknown)?;
     handles
@@ -3635,7 +3752,14 @@ pub async fn who_reacted(
         tl::enums::messages::Messages::NotModified(_) => (Vec::new(), Vec::new(), Vec::new()),
     };
     let Some(message) = messages.into_iter().find_map(|message| match message {
-        tl::enums::Message::Message(message) => Some(message),
+        tl::enums::Message::Message(message)
+            if message_belongs_to_peer(
+                dialog_id(PeerId::from(message.peer_id.clone())),
+                peer_id,
+            ) =>
+        {
+            Some(message)
+        }
         _ => None,
     }) else {
         return Ok(Vec::new());
@@ -3800,7 +3924,51 @@ pub async fn peer_presence(tg: &Telegram, peer_id: i64) -> Result<Option<Presenc
     }))
 }
 
+fn tl_peer_dialog_id(peer: &tl::enums::Peer) -> i64 {
+    match peer {
+        tl::enums::Peer::User(user) => PeerId::user(user.user_id).map(dialog_id).unwrap_or_default(),
+        tl::enums::Peer::Chat(chat) => PeerId::chat(chat.chat_id).map(dialog_id).unwrap_or_default(),
+        tl::enums::Peer::Channel(channel) => PeerId::channel(channel.channel_id)
+            .map(dialog_id)
+            .unwrap_or_default(),
+    }
+}
+
+/// Saved Messages carries an explicit source peer in `Message.saved_peer_id`;
+/// forwarded headers can also provide `saved_from_peer`. Prefer these over
+/// `from_id`, which may identify an author instead of the original chat.
+fn saved_origin_peer_id(
+    is_saved_chat: bool,
+    saved_peer_id: Option<i64>,
+    saved_from_peer_id: Option<i64>,
+    forward_from_id: Option<i64>,
+) -> i64 {
+    if is_saved_chat {
+        saved_peer_id.or(saved_from_peer_id).or(forward_from_id)
+    } else {
+        forward_from_id
+    }
+    .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod saved_origin_tests {
+    use super::saved_origin_peer_id;
+
+    #[test]
+    fn saved_message_source_peer_takes_precedence_over_forward_author() {
+        assert_eq!(saved_origin_peer_id(true, Some(-100_42), Some(12), Some(99)), -100_42);
+        assert_eq!(saved_origin_peer_id(true, None, Some(-100_43), Some(99)), -100_43);
+        assert_eq!(saved_origin_peer_id(false, Some(-100_44), Some(-100_45), Some(99)), 99);
+        assert_eq!(saved_origin_peer_id(true, None, None, Some(99)), 99);
+        assert_eq!(saved_origin_peer_id(false, None, None, None), 0);
+    }
+}
+
 pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
+    let is_saved_chat = message
+        .peer()
+        .is_some_and(|peer| matches!(peer, Peer::User(user) if user.is_self()));
     let quote_reply = match &message.raw {
         tl::enums::Message::Message(raw) => crate::actions::quote_reply_id_of(raw),
         _ => None,
@@ -3845,8 +4013,11 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         forward_from: match &message.raw {
             tl::enums::Message::Message(raw) => match raw.fwd_from.as_ref() {
                 Some(tl::enums::MessageFwdHeader::Header(fwd)) => fwd
-                    .from_name
-                    .clone()
+                    .saved_from_name
+                    .as_ref()
+                    .filter(|_| is_saved_chat)
+                    .cloned()
+                    .or_else(|| fwd.from_name.clone())
                     .or_else(|| fwd.post_author.clone())
                     .unwrap_or_default(),
                 _ => String::new(),
@@ -3854,19 +4025,24 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
             _ => String::new(),
         },
         forward_id: match &message.raw {
-            tl::enums::Message::Message(raw) => match raw.fwd_from.as_ref() {
-                Some(tl::enums::MessageFwdHeader::Header(fwd)) => fwd
-                    .from_id
-                    .as_ref()
-                    .and_then(|peer| match peer {
-                        tl::enums::Peer::User(user) => PeerId::user(user.user_id),
-                        tl::enums::Peer::Chat(chat) => PeerId::chat(chat.chat_id),
-                        tl::enums::Peer::Channel(channel) => PeerId::channel(channel.channel_id),
-                    })
-                    .map(dialog_id)
-                    .unwrap_or(0),
-                _ => 0,
-            },
+            tl::enums::Message::Message(raw) => {
+                let saved_from_peer_id = raw.fwd_from.as_ref().and_then(|header| match header {
+                    tl::enums::MessageFwdHeader::Header(fwd) => {
+                        fwd.saved_from_peer.as_ref().map(tl_peer_dialog_id)
+                    }
+                });
+                let forward_from_id = raw.fwd_from.as_ref().and_then(|header| match header {
+                    tl::enums::MessageFwdHeader::Header(fwd) => {
+                        fwd.from_id.as_ref().map(tl_peer_dialog_id)
+                    }
+                });
+                saved_origin_peer_id(
+                    is_saved_chat,
+                    raw.saved_peer_id.as_ref().map(tl_peer_dialog_id),
+                    saved_from_peer_id,
+                    forward_from_id,
+                )
+            }
             _ => 0,
         },
         send_state: cache::SendState::Sent,
@@ -4349,5 +4525,48 @@ mod poll_vote_validation_tests {
                 .code,
             "POLL_REVOTING_DISABLED"
         );
+    }
+}
+
+#[cfg(test)]
+mod message_peer_ownership_tests {
+    use super::{dialog_id, message_belongs_to_peer};
+    use grammers_client::tl;
+    use grammers_session::types::PeerId;
+
+    #[test]
+    fn cross_peer_message_ownership_rejects_foreign_dialog_ids() {
+        let user_a = dialog_id(PeerId::from(tl::enums::Peer::User(tl::types::PeerUser {
+            user_id: 101,
+        })));
+        let user_b = dialog_id(PeerId::from(tl::enums::Peer::User(tl::types::PeerUser {
+            user_id: 303,
+        })));
+        let group_c = dialog_id(PeerId::from(tl::enums::Peer::Chat(tl::types::PeerChat {
+            chat_id: 202,
+        })));
+        assert!(message_belongs_to_peer(user_a, user_a));
+        assert!(!message_belongs_to_peer(user_b, user_a));
+        assert!(!message_belongs_to_peer(group_c, user_a));
+    }
+}
+
+#[cfg(test)]
+mod forum_topic_send_tests {
+    use super::topic_reply_header;
+    use grammers_client::tl;
+
+    #[test]
+    fn reply_header_keeps_selected_thread_root_and_reply_target() {
+        let tl::enums::InputReplyTo::Message(reply) = topic_reply_header(71, 94) else { panic!("message reply expected") };
+        assert_eq!(reply.top_msg_id, Some(71));
+        assert_eq!(reply.reply_to_msg_id, 94);
+    }
+
+    #[test]
+    fn first_topic_message_targets_the_topic_root() {
+        let tl::enums::InputReplyTo::Message(reply) = topic_reply_header(71, 71) else { panic!("message reply expected") };
+        assert_eq!(reply.top_msg_id, Some(71));
+        assert_eq!(reply.reply_to_msg_id, 71);
     }
 }

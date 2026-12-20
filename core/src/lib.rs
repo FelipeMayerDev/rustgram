@@ -5,6 +5,7 @@
 
 pub mod actions;
 pub mod chats;
+pub mod chatlists;
 pub mod config;
 pub mod error;
 pub mod forums;
@@ -19,10 +20,12 @@ pub mod proxy;
 mod proxy_http;
 mod proxy_ws;
 pub mod privacy;
+pub mod saved_messages;
 pub mod service;
 pub mod store;
 pub mod tg;
 pub mod timing;
+pub mod themes;
 pub mod update;
 pub mod updates;
 pub mod vault;
