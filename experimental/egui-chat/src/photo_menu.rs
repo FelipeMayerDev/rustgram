@@ -348,38 +348,22 @@ pub fn show(response: &Response, options: Options<'_>, force_open: bool) -> Opti
                 action = item(ui, "Encaminhar…", Icon::Forward, false, style)
                     .then_some(Action::Forward);
             }
-            if v2 {
-                if options.select && action.is_none() {
-                    action = item(ui, "Selecionar", Icon::Select, false, style)
-                        .then_some(Action::Select);
-                }
-                if options.select && action.is_none() {
-                    action = item(ui, "Selecionar até aqui", Icon::Select, false, style)
-                        .then_some(Action::SelectUntil);
-                }
-                if options.report && action.is_none() {
-                    action = item(ui, "Denunciar…", Icon::Report, false, style)
-                        .then_some(Action::Report);
-                }
-                if action.is_none() {
-                    action = delete_items(ui, response.id, &options, style);
-                }
-            } else {
-                if action.is_none() {
-                    action = delete_items(ui, response.id, &options, style);
-                }
-                if options.select && action.is_none() {
-                    action = item(ui, "Selecionar", Icon::Select, false, style)
-                        .then_some(Action::Select);
-                }
-                if options.select && action.is_none() {
-                    action = item(ui, "Selecionar até aqui", Icon::Select, false, style)
-                        .then_some(Action::SelectUntil);
-                }
-                if options.report && action.is_none() {
-                    action = item(ui, "Denunciar…", Icon::Report, false, style)
-                        .then_some(Action::Report);
-                }
+            // tdesktop's AddMessageActions: Report, Select, then Delete last
+            // (attention-coloured), in both layouts.
+            if options.report && action.is_none() {
+                action = item(ui, "Denunciar…", Icon::Report, false, style)
+                    .then_some(Action::Report);
+            }
+            if options.select && action.is_none() {
+                action = item(ui, "Selecionar", Icon::Select, false, style)
+                    .then_some(Action::Select);
+            }
+            if options.select && action.is_none() {
+                action = item(ui, "Selecionar até aqui", Icon::Select, false, style)
+                    .then_some(Action::SelectUntil);
+            }
+            if action.is_none() {
+                action = delete_items(ui, response.id, &options, style);
             }
             if action.is_none()
                 && let Some(seen) = &options.seen
@@ -692,7 +676,7 @@ fn delete_items(
         targets.push((
             "Excluir para mim",
             Icon::Delete,
-            theme::is_visual_v2(ui.ctx()),
+            true,
             Action::Delete,
         ));
     }
@@ -700,7 +684,7 @@ fn delete_items(
         targets.push((
             "Excluir para todos",
             Icon::Delete,
-            theme::is_visual_v2(ui.ctx()),
+            true,
             Action::DeleteEveryone,
         ));
     }
@@ -2039,10 +2023,8 @@ mod tests {
         assert!(label("Excluir…").is_some());
         assert!(label("Excluir para mim").is_none());
         let target = label("Selecionar").expect("selection action is visible");
-        if !v2 {
-            let delete = label("Excluir…").expect("delete is visible before selection");
-            assert!(delete.y < target.y, "V1 places Delete before Select");
-        }
+        let delete = label("Excluir…").expect("delete is visible");
+        assert!(delete.y > target.y, "v2={v2}: Delete comes last, after Select (tdesktop)");
         frame(vec![
             egui::Event::PointerMoved(target),
             click(target, egui::PointerButton::Primary, true),
@@ -2561,6 +2543,48 @@ mod tests {
             menu.open();
             menu.press(&[ArrowDown, ArrowDown, ArrowDown, Enter]);
             assert!(matches!(menu.action, Some(Action::Forward)), "v2={v2}");
+        }
+    }
+
+    #[test]
+    fn report_select_then_danger_delete_close_the_menu_like_tdesktop() {
+        fn label_color(output: &egui::FullOutput, label: &str) -> Option<egui::Color32> {
+            fn walk(shape: &egui::Shape, label: &str) -> Option<egui::Color32> {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.fallback_color)
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, label)),
+                    _ => None,
+                }
+            }
+            output.shapes.iter().find_map(|s| walk(&s.shape, label))
+        }
+        for v2 in [false, true] {
+            let options = || Options {
+                report: true,
+                select: true,
+                delete: true,
+                ..plain_options()
+            };
+            let mut menu = KeyMenu::new(v2, options);
+            menu.open();
+            let output = menu.frame(vec![]);
+            let y = |label| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| find_label(&s.shape, label))
+                    .unwrap_or_else(|| panic!("v2={v2}: {label} is shown"))
+                    .y
+            };
+            let order = ["Encaminhar…", "Denunciar…", "Selecionar", "Selecionar até aqui", "Excluir para mim"];
+            assert!(order.windows(2).all(|w| y(w[0]) < y(w[1])), "v2={v2}: {order:?}");
+            let danger = theme::current(&menu.ctx).photo_menu.danger;
+            assert_eq!(label_color(&output, "Excluir para mim"), Some(danger), "v2={v2}");
+            // Up from nothing wraps to the last row: Delete.
+            menu.press(&[egui::Key::ArrowUp, egui::Key::Enter]);
+            assert!(matches!(menu.action, Some(Action::Delete)), "v2={v2}");
         }
     }
 

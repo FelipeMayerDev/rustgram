@@ -2297,6 +2297,25 @@ fn editable_caption(row: &MessageRow) -> bool {
     ) && row.grouped_id.is_none()
 }
 
+/// Telegram's default `edit_time_limit` (48 h).
+const EDIT_TIME_LIMIT_SECS: i64 = 172_800;
+
+/// tdesktop's `HistoryItem::allowsEdit`: an own, sent, non-forwarded message
+/// within the 48 h window, unless the chat edits indefinitely (Saved
+/// Messages, broadcast channels). Formatted text stays out: the edit path
+/// re-parses markup.
+fn edit_available(row: &MessageRow, indefinite: bool, now: i64) -> bool {
+    // In Saved Messages `forward_id` may hold the account itself.
+    let forwarded =
+        !row.forward_from.is_empty() || (row.forward_id != 0 && row.forward_id != row.peer_id);
+    row.outgoing
+        && !row.send_state.is_transient()
+        && !forwarded
+        && row.entities.is_empty()
+        && (row.kind == "text" || editable_caption(row))
+        && (indefinite || now - row.date < EDIT_TIME_LIMIT_SECS)
+}
+
 /// Whether the entities carry a kind the composer's typing shortcuts
 /// (`markup::parse`) write back, so a formatting-aware copy can be rebuilt.
 fn round_trips_markdown(row: &MessageRow) -> bool {
@@ -42696,11 +42715,16 @@ impl CacheChat {
                         && (self.message_context_menu_fixture || self.reaction_picker_fixture);
                     // Channels and supergroups only ever delete for everyone.
                     let channel = channel_peer(row.peer_id);
-                    let broadcast = self
+                    let dialog_kind = self
                         .dialogs
                         .iter()
                         .find(|dialog| dialog.id == row.peer_id)
-                        .is_some_and(|dialog| dialog.kind == "channel");
+                        .map(|dialog| dialog.kind.as_str());
+                    let broadcast = dialog_kind == Some("channel");
+                    // tdesktop offers only copy actions on a message that is
+                    // still sending or failed (not `isRegular()`): its id is
+                    // local, so server actions would target a wrong message.
+                    let regular = !row.send_state.is_transient();
                     let members = self
                         .peer_info
                         .get(&row.peer_id)
@@ -42711,14 +42735,14 @@ impl CacheChat {
                                 .get(&row.peer_id)
                                 .map(Vec::len)
                         });
-                    let seen_eligible = photo_menu::seen_eligible(
+                    let seen_eligible = regular && photo_menu::seen_eligible(
                         row.outgoing,
                         group,
                         members,
                         Local::now().timestamp() - row.date,
                     );
                     let fixture_select_only = self.selection_mode_fixture && !self.connected;
-                    let reactions: &[String] = if fixture_select_only {
+                    let reactions: &[String] = if fixture_select_only || !regular {
                         &[][..]
                     } else {
                         self.photo_reactions
@@ -42726,18 +42750,21 @@ impl CacheChat {
                             .map_or(&[], Vec::as_slice)
                     };
                     let options = photo_menu::Options {
-                        reply: can_post || fixture_select_only,
+                        reply: (can_post && regular) || fixture_select_only,
                         // Plain text messages and captions of own media; the
                         // edit path re-parses markup, so formatted text is
                         // left out for now.
                         edit: !fixture_select_only
-                            && row.outgoing
-                            && row.entities.is_empty()
-                            && (row.kind == "text" || editable_caption(row)),
+                            && edit_available(
+                                row,
+                                matches!(dialog_kind, Some("saved" | "channel")),
+                                Local::now().timestamp(),
+                            ),
                         // Posting permission applies to broadcast channels.
                         // Supergroup pin rights are independent, so don't
                         // infer them from text-send restrictions.
                         pin: !fixture_select_only
+                            && regular
                             && self
                                 .peer_info
                                 .get(&row.peer_id)
@@ -42763,12 +42790,12 @@ impl CacheChat {
                         // The core generates message links for channels,
                         // including supergroups (which are marked as groups
                         // in PeerInfo but retain channel transport).
-                        link: !fixture_select_only && channel,
+                        link: !fixture_select_only && regular && channel,
                         open_url: !fixture_select_only && preview_url(row).is_some(),
                         copy_url: !fixture_select_only && !row.protected && preview_url(row).is_some(),
-                        forward: !fixture_select_only && !row.protected,
-                        report: !fixture_select_only && !row.outgoing && can_report,
-                        select: true,
+                        forward: !fixture_select_only && regular && !row.protected,
+                        report: !fixture_select_only && regular && !row.outgoing && can_report,
+                        select: regular,
                         copy_text: !fixture_select_only && !row.protected && !row.text.is_empty(),
                         copy_label: "Copiar texto",
                         copy_formatted: !fixture_select_only
@@ -42776,12 +42803,13 @@ impl CacheChat {
                             && !row.text.is_empty()
                             && round_trips_markdown(row),
                         translate: !fixture_select_only && translatable(row),
-                        delete: !fixture_select_only && !channel,
+                        delete: !fixture_select_only && regular && !channel,
                         // `can_post` does not grant permission to remove other
                         // authors' channel posts. Only offer the operation
                         // when ownership is known; Telegram checks admin
                         // delete rights server-side where they are not cached.
                         delete_everyone: !fixture_select_only
+                            && regular
                             && delete_everyone_available(row.outgoing),
                         expand_reactions: !fixture_select_only && self.reaction_picker_fixture,
                         reactions,
@@ -53334,5 +53362,43 @@ mod mcp_granular_revocation_tests {
         // Revocation closes the old endpoint immediately.
         app.revoke_mcp(Some("revogado"), false);
         assert!(wait_port_closed(port));
+    }
+}
+
+#[cfg(test)]
+mod message_edit_rule_tests {
+    use super::{EDIT_TIME_LIMIT_SECS, edit_available, fixture_message};
+    use rustgram_core::store::chats::SendState;
+
+    #[test]
+    fn edit_follows_tdesktop_allows_edit() {
+        let now = 1_000_000;
+        let mut own = fixture_message(77, 3, "oi", now - 60);
+        own.kind = "text".into();
+        own.outgoing = true;
+        assert!(edit_available(&own, false, now));
+
+        let mut other = own.clone();
+        other.outgoing = false;
+        assert!(!edit_available(&other, false, now), "someone else's message");
+
+        let mut old = own.clone();
+        old.date = now - EDIT_TIME_LIMIT_SECS;
+        assert!(!edit_available(&old, false, now), "past the 48 h window");
+        assert!(edit_available(&old, true, now), "Saved Messages/channels edit indefinitely");
+
+        let mut forwarded = own.clone();
+        forwarded.forward_id = 55;
+        assert!(!edit_available(&forwarded, true, now), "forwarded");
+        forwarded.forward_id = 77;
+        assert!(edit_available(&forwarded, true, now), "Saved Messages' self source");
+
+        let mut pending = own.clone();
+        pending.send_state = SendState::Pending;
+        assert!(!edit_available(&pending, false, now), "still sending");
+
+        let mut sticker = own;
+        sticker.kind = "sticker".into();
+        assert!(!edit_available(&sticker, false, now));
     }
 }
