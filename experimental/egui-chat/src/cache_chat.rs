@@ -42328,19 +42328,18 @@ impl CacheChat {
                     let key = (row.peer_id, row.id);
                     let bounds = output.bounds;
                     let bar_width = emojis.len() as f32 * 24.0;
-                    let left = (bounds.right().min(clip.right()) - bar_width).max(clip.left());
-                    let top = if bounds.bottom() + 26.0 <= clip.bottom() {
-                        bounds.bottom() + 2.0
-                    } else {
-                        (bounds.top() - 36.0).max(clip.top())
-                    };
-                    let bar = Rect::from_min_size(pos2(left, top), vec2(bar_width, 24.0));
+                    let since = self.hover_overlay_since.filter(|(k, _)| *k == key);
+                    if since.is_none() && !bounds.contains(pos) { continue; }
                     let chip = hover_reply_rect(bounds, clip, !row.sender_name.is_empty());
+                    let neighbors = interaction_targets.iter()
+                        .filter(|(other, _, _)| *other != *index)
+                        .map(|(_, other, _)| other.bounds)
+                        .chain(std::iter::once(chip));
+                    let bar = quick_reaction_bar_rect(bounds, clip, bar_width, neighbors);
                     let bridge = Rect::from_two_pos(
                         pos2(bar.left(), bar.bottom()),
                         pos2(bar.right(), bounds.top()),
                     );
-                    let since = self.hover_overlay_since.filter(|(k, _)| *k == key);
                     let keep = since.is_some_and(|(_, at)| at.elapsed() >= delay)
                         && (bar.expand(3.0).contains(pos) || chip.expand(2.0).contains(pos)
                             || (bar.bottom() <= bounds.top() && bridge.contains(pos)));
@@ -43539,6 +43538,38 @@ impl CacheChat {
         if let Some(peer) = retry_send {
             self.retry_failed_send(peer);
         }
+    }
+}
+
+fn quick_reaction_bar_rect(
+    bounds: Rect,
+    clip: Rect,
+    width: f32,
+    neighbors: impl IntoIterator<Item = Rect>,
+) -> Rect {
+    let left = (bounds.right().min(clip.right()) - width).max(clip.left());
+    let below = Rect::from_min_size(pos2(left, bounds.bottom() + 2.0), vec2(width, 24.0));
+    let above = Rect::from_min_size(pos2(left, bounds.top() - 26.0), vec2(width, 24.0));
+    let neighbors: Vec<_> = neighbors.into_iter().collect();
+    let clear = |candidate: Rect| {
+        candidate.top() >= clip.top()
+            && candidate.bottom() <= clip.bottom()
+            && neighbors.iter().all(|neighbor| !candidate.intersects(*neighbor))
+    };
+    if clear(below) {
+        below
+    } else if clear(above) {
+        above
+    } else {
+        // Dense history: prefer the side margin, then the hovered row itself.
+        let y = (bounds.bottom().min(clip.bottom()) - 24.0).max(clip.top());
+        for x in [bounds.right() + 2.0, bounds.left() - width - 2.0] {
+            let side = Rect::from_min_size(pos2(x, y), vec2(width, 24.0));
+            if clip.contains_rect(side) && clear(side) {
+                return side;
+            }
+        }
+        Rect::from_min_size(pos2(left, y), vec2(width, 24.0))
     }
 }
 
@@ -51429,6 +51460,22 @@ mod tests {
             }).collect();
             assert_eq!(sent, vec![(key, "👍".to_owned())], "v2={v2}");
         }
+    }
+
+    #[test]
+    fn quick_reaction_bar_moves_above_when_next_message_title_is_below() {
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+        let hovered = Rect::from_min_size(pos2(40.0, 80.0), vec2(240.0, 70.0));
+        let next_message = Rect::from_min_size(pos2(40.0, 175.0), vec2(220.0, 80.0));
+
+        let bar = quick_reaction_bar_rect(hovered, clip, 144.0, [next_message]);
+
+        assert!(bar.bottom() <= hovered.top());
+        assert!(!bar.intersects(next_message));
+
+        let previous = Rect::from_min_size(pos2(40.0, 20.0), vec2(240.0, 58.0));
+        let dense = quick_reaction_bar_rect(hovered, clip, 144.0, [previous, next_message]);
+        assert!(!dense.intersects(previous) && !dense.intersects(next_message));
     }
 
     /// Drives the whole conversation (classic or V2) with simulated input and
