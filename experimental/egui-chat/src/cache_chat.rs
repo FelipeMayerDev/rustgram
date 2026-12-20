@@ -3392,6 +3392,10 @@ pub(crate) enum Request {
         peer: i64,
         mute_until: i32,
     },
+    SetSilent {
+        peer: i64,
+        silent: bool,
+    },
     PeerInfo(i64),
     PeerPresence(i64),
     PeerOnlines(i64, u64),
@@ -3935,6 +3939,7 @@ enum ChatMenuPick {
     NewFolder,
     Mute(i32),
     MuteFor,
+    Silent(bool),
 }
 
 /// The folder with `peer` added to or removed from its always-included chats.
@@ -5353,6 +5358,7 @@ fn pinned_fixture_data() -> (DialogRow, Vec<MessageRow>, Pinned) {
         read_outbox: 18,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -5417,6 +5423,7 @@ fn send_as_fixture_data() -> (DialogRow, Vec<MessageRow>, Vec<online::SendAsIden
         read_outbox: last.id,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -5591,6 +5598,7 @@ fn reply_preview_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: 12,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -5677,6 +5685,7 @@ fn link_preview_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: 5,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -5767,6 +5776,7 @@ fn send_states_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: 13,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: true,
         bot: false,
         presence: None,
@@ -5846,6 +5856,7 @@ fn poll_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: 0,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -5946,6 +5957,7 @@ fn folder_fixture_dialog(
         read_outbox: 0,
         unread_reactions: 0,
         muted,
+        silent: false,
         contact,
         bot: false,
         presence: None,
@@ -6046,6 +6058,7 @@ fn document_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: 0,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -6122,6 +6135,7 @@ fn new_messages_fixture_data() -> (DialogRow, Vec<MessageRow>, VecDeque<(Duratio
         read_outbox: 60,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -6181,6 +6195,7 @@ fn history_date_pill_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: 30,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -6253,6 +6268,7 @@ fn locale_formatting_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: last.id,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -6358,6 +6374,7 @@ fn sender_avatars_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: last.id,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -6393,6 +6410,7 @@ fn sender_avatars_list_fixture_data(now: i64) -> Vec<DialogRow> {
             read_outbox: 6,
             unread_reactions: 0,
             muted: false,
+            silent: false,
             contact: true,
             bot: false,
             presence: Some(Presence {
@@ -6421,6 +6439,7 @@ fn sender_avatars_list_fixture_data(now: i64) -> Vec<DialogRow> {
             read_outbox: 2,
             unread_reactions: 0,
             muted: true,
+            silent: false,
             contact: false,
             bot: false,
             presence: None,
@@ -6446,6 +6465,7 @@ fn sender_avatars_list_fixture_data(now: i64) -> Vec<DialogRow> {
             read_outbox: 2,
             unread_reactions: 0,
             muted: false,
+            silent: false,
             contact: true,
             bot: false,
             presence: None,
@@ -6507,6 +6527,7 @@ fn unread_divider_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: 11,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: true,
         bot: false,
         presence: None,
@@ -6581,6 +6602,7 @@ fn contact_dialog(contact: &actions::Contact) -> DialogRow {
         read_outbox: 0,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: true,
         bot: false,
         presence: contact.presence.clone(),
@@ -6667,6 +6689,7 @@ fn viewer_filmstrip_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: last.id,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -6753,6 +6776,7 @@ fn special_media_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: 0,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -6800,6 +6824,7 @@ fn download_progress_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: 0,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -7056,6 +7081,7 @@ fn discussion_header_fixture_data() -> (DialogRow, DialogRow, Vec<MessageRow>, M
         read_outbox: post.id,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -7124,6 +7150,7 @@ fn sticker_history_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: 0,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -7255,6 +7282,7 @@ fn shared_media_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: 11,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -7316,6 +7344,7 @@ fn audio_playback_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: audio.id,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: false,
         bot: false,
         presence: None,
@@ -7424,6 +7453,7 @@ fn album_voice_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         read_outbox: 0,
         unread_reactions: 0,
         muted: false,
+        silent: false,
         contact: true,
         bot: false,
         presence: None,
@@ -7630,6 +7660,7 @@ fn worker(
                 | Request::ClearHistory(_)
                 | Request::DeleteChat(_)
                 | Request::Mute { .. }
+                | Request::SetSilent { .. }
                 | Request::PeerInfo(_)
                 | Request::PeerPresence(_)
                 | Request::PeerOnlines(_, _)
@@ -9787,6 +9818,13 @@ fn online_worker(
             Request::Mute { peer, mute_until } => {
                 let result = runtime.block_on(async {
                     online::set_mute_until(&telegram, peer, mute_until).await?;
+                    online::cached_dialogs(&telegram).await
+                });
+                sink.publish(Update::Dialogs(result.map_err(live_error)));
+            }
+            Request::SetSilent { peer, silent } => {
+                let result = runtime.block_on(async {
+                    online::set_silent(&telegram, peer, silent).await?;
                     online::cached_dialogs(&telegram).await
                 });
                 sink.publish(Update::Dialogs(result.map_err(live_error)));
@@ -12115,16 +12153,20 @@ fn dialog_notification_menu(
         }
         return None;
     }
-    items.submenu(Icon::Mute, MUTE_MENU_LABEL, |choices| mute_choices(choices, connected)).flatten()
+    items.submenu(Icon::Mute, MUTE_MENU_LABEL, |choices| mute_choices(choices, row.silent, connected)).flatten()
 }
 
 const MUTE_MENU_LABEL: &str = "Silenciar notificações";
 
-/// tdesktop's mute submenu (`MuteMenu::FillMuteMenu`): "Mute for…" opens the
-/// duration box and "Mute forever" is red. "Select tone" and the per-chat
-/// "Disable sound" toggle are left out: the worker only sets `mute_until`.
-fn mute_choices(choices: &mut crate::widgets::Menu, connected: bool) -> Option<ChatMenuPick> {
+/// tdesktop's mute submenu (`MuteMenu::FillMuteMenu`): the "Disable sound" /
+/// "Enable sound" toggle, then "Mute for…" (the duration box) and a red
+/// "Mute forever". "Select tone" is left out: there are no custom sounds.
+fn mute_choices(choices: &mut crate::widgets::Menu, silent: bool, connected: bool) -> Option<ChatMenuPick> {
     let mut pick = None;
+    let (icon, label) = if silent { (Icon::Unmute, "Ativar som") } else { (Icon::Mute, "Desativar som") };
+    if choices.item_enabled(icon, label, connected, OFFLINE_NOTIFICATIONS_HINT) {
+        pick = Some(ChatMenuPick::Silent(!silent));
+    }
     if choices.item_enabled(Icon::Schedule, "Silenciar por…", connected, OFFLINE_NOTIFICATIONS_HINT) {
         pick = Some(ChatMenuPick::MuteFor);
     }
@@ -17596,6 +17638,7 @@ impl CacheChat {
             read_outbox: 0,
             unread_reactions: 0,
             muted: false,
+            silent: false,
             contact: false,
             bot: false,
             presence: None,
@@ -17783,6 +17826,7 @@ impl CacheChat {
                 self.mute_for = Some(peer);
                 self.mute_for_pending = true;
             }
+            ChatMenuPick::Silent(silent) => { let _ = self.request.send(Request::SetSilent { peer, silent }); }
         }
     }
 
@@ -18720,6 +18764,7 @@ impl CacheChat {
                 read_outbox: 0,
                 unread_reactions: 0,
                 muted: false,
+                silent: false,
                 contact: false,
                 bot: false,
                 presence: None,
@@ -37928,7 +37973,7 @@ impl CacheChat {
         } else if dialog.kind != "saved" {
             let mut mute = None;
             drawer_submenu(ui, "cm-mute", Icon::Mute, MUTE_MENU_LABEL, |choices| {
-                mute = mute_choices(choices, connected);
+                mute = mute_choices(choices, dialog.silent, connected);
             });
             if let Some(mute) = mute {
                 self.apply_chat_menu_pick(dialog.id, mute);
@@ -46215,7 +46260,7 @@ mod tests {
         let mut app = make_visual_v2_test_app(&ctx, true, false);
         app.add_contact = Some(super::AddContactDialog { first_name: "Marina".into(), phone: "+5511987654321".into(), ..super::AddContactDialog::new() });
         assert!(app.add_contact.as_ref().unwrap().validation_error().is_none());
-        app.dialogs = vec![chats::DialogRow { id: 501, kind: "user".into(), title: "Marina Oliveira".into(), last_text: String::new(), last_date: 0, last_outgoing: false, last_id: 0, unread: 0, read_inbox: None, details: Default::default(), pinned: false, archived: false, photo_id: None, read_outbox: 0, unread_reactions: 0, muted: false, contact: false, bot: false, presence: None, can_post: true, can_send_text: true, can_send_media: true, can_send_polls: true }];
+        app.dialogs = vec![chats::DialogRow { id: 501, kind: "user".into(), title: "Marina Oliveira".into(), last_text: String::new(), last_date: 0, last_outgoing: false, last_id: 0, unread: 0, read_inbox: None, details: Default::default(), pinned: false, archived: false, photo_id: None, read_outbox: 0, unread_reactions: 0, muted: false, silent: false, contact: false, bot: false, presence: None, can_post: true, can_send_text: true, can_send_media: true, can_send_polls: true }];
         let row = fixture_message(1, 1, "test", 1);
         let theme = crate::theme::current(&ctx);
         let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -49992,6 +50037,29 @@ mod tests {
                 list.escape();
             }
             assert!(list.mutes().is_empty(), "v2={v2}: closing must not mute");
+        }
+    }
+
+    #[test]
+    fn chat_list_mute_submenu_toggles_sound_label_with_the_silent_state() {
+        for v2 in [false, true] {
+            for (silent, label) in [(false, "Desativar som"), (true, "Ativar som")] {
+                let mut list = ChatListMenuDriver::new(v2, true);
+                list.app.dialogs[0].silent = silent;
+                let peer = list.app.dialogs[0].id;
+                let menu = list.open_menu();
+                let submenu = list.hover(painted(&menu, "Silenciar notificações").expect("mute row"));
+                let toggle = painted(&submenu, label).expect("sound toggle listed");
+                let other = if silent { "Desativar som" } else { "Ativar som" };
+                assert!(painted(&submenu, other).is_none(), "v2={v2} silent={silent}");
+                list.hover(toggle);
+                list.click(toggle, egui::PointerButton::Primary);
+                let sent: Vec<_> = list.requests.try_iter().filter_map(|request| match request {
+                    Request::SetSilent { peer, silent } => Some((peer, silent)),
+                    _ => None,
+                }).collect();
+                assert_eq!(sent, vec![(peer, !silent)], "v2={v2} silent={silent}");
+            }
         }
     }
 

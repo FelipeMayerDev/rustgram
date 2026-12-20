@@ -14,7 +14,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -204,6 +204,9 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
              ALTER TABLE messages ADD COLUMN forward_id INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    if (14..19).contains(&version) {
+        tx.execute_batch("ALTER TABLE dialogs ADD COLUMN silent INTEGER NOT NULL DEFAULT 0")?;
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -217,6 +220,7 @@ mod tests {
     fn upgrade_v16_treats_unknown_export_permissions_as_protected() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY);
+                            CREATE TABLE dialogs (peer_id INTEGER PRIMARY KEY);
                             INSERT INTO messages VALUES (42);
                             PRAGMA user_version = 16;").unwrap();
         migrate(&mut conn).unwrap();
@@ -237,7 +241,9 @@ mod tests {
     fn upgrade_v17_adds_empty_saved_origin_columns_without_recreating_rows() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+                            CREATE TABLE dialogs (peer_id INTEGER PRIMARY KEY);
                             INSERT INTO messages VALUES (42, 'cached');
+                            INSERT INTO dialogs VALUES (7);
                             PRAGMA user_version = 17;").unwrap();
         migrate(&mut conn).unwrap();
         let migrated: (i64, String, String, i64) = conn.query_row(
@@ -247,7 +253,9 @@ mod tests {
         ).unwrap();
         assert_eq!(migrated, (42, "cached".into(), String::new(), 0));
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 18);
+        assert_eq!(version, SCHEMA_VERSION);
+        let silent: bool = conn.query_row("SELECT silent FROM dialogs WHERE peer_id = 7", [], |row| row.get(0)).unwrap();
+        assert!(!silent, "chats keep their sound until Telegram says otherwise");
     }
 
     #[test]

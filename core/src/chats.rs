@@ -915,6 +915,32 @@ pub async fn set_mute_until(
     Ok(())
 }
 
+/// tdesktop's "Disable sound" / "Enable sound": notifications keep coming,
+/// silently, without muting the chat.
+pub async fn set_silent(tg: &Telegram, peer_id: i64, silent: bool) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let request = tl::functions::account::UpdateNotifySettings {
+        peer: tl::types::InputNotifyPeer {
+            peer: (&peer).into(),
+        }
+        .into(),
+        settings: tl::types::InputPeerNotifySettings {
+            show_previews: None,
+            silent: Some(silent),
+            mute_until: None,
+            sound: None,
+            stories_muted: None,
+            stories_hide_sender: None,
+            stories_sound: None,
+        }
+        .into(),
+    };
+    handles.client.invoke(&request).await?;
+    with_db(&handles.db, |conn| cache::set_silent(conn, peer_id, silent))?;
+    Ok(())
+}
+
 pub async fn send_message(
     tg: &Telegram,
     peer_id: i64,
@@ -2491,6 +2517,11 @@ fn is_muted(settings: &tl::enums::PeerNotifySettings) -> bool {
         .is_some_and(|until| i64::from(until) > unix_timestamp())
 }
 
+fn is_silent(settings: &tl::enums::PeerNotifySettings) -> bool {
+    let tl::enums::PeerNotifySettings::Settings(settings) = settings;
+    settings.silent.unwrap_or(false)
+}
+
 fn unix_timestamp() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3020,7 +3051,7 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
         tl::enums::Dialog::Dialog(raw) => raw.draft.as_ref().map(cloud_draft),
         _ => None,
     };
-    let (unread, read_inbox, pinned, archived, read_outbox, unread_reactions, unread_mentions, muted) = match &dialog.raw {
+    let (unread, read_inbox, pinned, archived, read_outbox, unread_reactions, unread_mentions, muted, silent) = match &dialog.raw {
         tl::enums::Dialog::Dialog(raw) => (
             // A manual "unread" mark shows as a count of one, like the live update does.
             if raw.unread_mark { raw.unread_count.max(1) } else { raw.unread_count },
@@ -3031,8 +3062,9 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
             raw.unread_reactions_count,
             raw.unread_mentions_count,
             is_muted(&raw.notify_settings),
+            is_silent(&raw.notify_settings),
         ),
-        _ => (0, None, false, false, 0, 0, 0, false),
+        _ => (0, None, false, false, 0, 0, 0, false, false),
     };
     let (contact, bot) = match dialog.peer() {
         Peer::User(user) => match &user.raw {
@@ -3087,6 +3119,7 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
         read_outbox,
         unread_reactions,
         muted,
+        silent,
         contact,
         bot,
         presence,
