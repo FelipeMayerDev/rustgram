@@ -42294,12 +42294,10 @@ impl CacheChat {
                     let bounds = output.bounds;
                     let bar_width = emojis.len() as f32 * 24.0;
                     let left = (bounds.right().min(clip.right()) - bar_width).max(clip.left());
-                    let top = if bounds.bottom() + 26.0 <= clip.bottom() {
-                        bounds.bottom() + 2.0
-                    } else {
-                        (bounds.top() - 36.0).max(clip.top())
-                    };
-                    let bar = Rect::from_min_size(pos2(left, top), vec2(bar_width, 24.0));
+                    let neighbors = interaction_targets.iter()
+                        .filter(|(other, _, _)| *other != *index)
+                        .map(|(_, other, _)| other.bounds);
+                    let bar = quick_reaction_bar_rect(bounds, clip, bar_width, neighbors);
                     let chip = Rect::from_min_size(
                         pos2((bounds.right() - 78.0).max(clip.left()), bounds.top() - 10.0),
                         vec2(78.0, 24.0),
@@ -43507,6 +43505,39 @@ impl CacheChat {
         if let Some(peer) = retry_send {
             self.retry_failed_send(peer);
         }
+    }
+}
+
+fn quick_reaction_bar_rect(
+    bounds: Rect,
+    clip: Rect,
+    width: f32,
+    neighbors: impl IntoIterator<Item = Rect>,
+) -> Rect {
+    let left = (bounds.right().min(clip.right()) - width).max(clip.left());
+    let below = Rect::from_min_size(pos2(left, bounds.bottom() + 2.0), vec2(width, 24.0));
+    let above = Rect::from_min_size(pos2(left, bounds.top() - 26.0), vec2(width, 24.0));
+    let neighbors: Vec<_> = neighbors.into_iter().collect();
+    let clear = |candidate: Rect| {
+        candidate.top() >= clip.top()
+            && candidate.bottom() <= clip.bottom()
+            && neighbors.iter().all(|neighbor| !candidate.intersects(*neighbor))
+    };
+    if clear(below) {
+        below
+    } else if clear(above) {
+        above
+    } else {
+        // Preserve the established edge behavior when adjacent rows leave no
+        // full-height gap on either side.
+        Rect::from_min_size(
+            pos2(left, if bounds.bottom() + 26.0 <= clip.bottom() {
+                bounds.bottom() + 2.0
+            } else {
+                (bounds.top() - 36.0).max(clip.top())
+            }),
+            vec2(width, 24.0),
+        )
     }
 }
 
@@ -51383,6 +51414,18 @@ mod tests {
             }).collect();
             assert_eq!(sent, vec![(key, "👍".to_owned())], "v2={v2}");
         }
+    }
+
+    #[test]
+    fn quick_reaction_bar_moves_above_when_next_message_title_is_below() {
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+        let hovered = Rect::from_min_size(pos2(40.0, 80.0), vec2(240.0, 70.0));
+        let next_message = Rect::from_min_size(pos2(40.0, 175.0), vec2(220.0, 80.0));
+
+        let bar = quick_reaction_bar_rect(hovered, clip, 144.0, [next_message]);
+
+        assert!(bar.bottom() <= hovered.top());
+        assert!(!bar.intersects(next_message));
     }
 
     /// Drives the whole conversation (classic or V2) with simulated input and
