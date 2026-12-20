@@ -42341,7 +42341,7 @@ impl CacheChat {
                         pos2(bar.right(), bounds.top()),
                     );
                     let keep = since.is_some_and(|(_, at)| at.elapsed() >= delay)
-                        && (bar.expand(3.0).contains(pos) || chip.expand(2.0).contains(pos)
+                        && (bar.expand(3.0).contains(pos) || chip.expand(4.0).contains(pos)
                             || (bar.bottom() <= bounds.top() && bridge.contains(pos)));
                     if keep || bounds.contains(pos) {
                         overlay = Some((*index, key, bar, chip, since.map_or_else(Instant::now, |(_, at)| at)));
