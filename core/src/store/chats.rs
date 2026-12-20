@@ -35,6 +35,8 @@ pub struct DialogRow {
     pub unread_reactions: i32,
     /// Notifications are off for this chat.
     pub muted: bool,
+    /// Notifications arrive without sound (tdesktop's "Disable sound").
+    pub silent: bool,
     /// A private chat with someone in the user's contacts.
     pub contact: bool,
     /// A private chat with a bot.
@@ -474,7 +476,8 @@ pub const SCHEMA: &str = "
         last_id INTEGER NOT NULL,
         muted INTEGER NOT NULL,
         contact INTEGER NOT NULL,
-        bot INTEGER NOT NULL);
+        bot INTEGER NOT NULL,
+        silent INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE messages (
         peer_id INTEGER NOT NULL,
         id INTEGER NOT NULL,
@@ -511,8 +514,8 @@ pub fn save_dialogs(conn: &mut Connection, start: usize, rows: &[DialogRow]) -> 
     }
     {
         let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing, unread, read_inbox, pinned, archived, photo_id, read_outbox, unread_reactions, last_id, muted, contact, bot)
-             VALUES (?1, ?2, ?3, enc(?4), enc(?5), ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            "INSERT OR REPLACE INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing, unread, read_inbox, pinned, archived, photo_id, read_outbox, unread_reactions, last_id, muted, contact, bot, silent)
+             VALUES (?1, ?2, ?3, enc(?4), enc(?5), ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         )?;
         for (offset, row) in rows.iter().enumerate() {
             // A dialog that moved between pages must not linger at its old position.
@@ -536,6 +539,7 @@ pub fn save_dialogs(conn: &mut Connection, start: usize, rows: &[DialogRow]) -> 
                 row.muted,
                 row.contact,
                 row.bot,
+                row.silent,
             ])?;
         }
     }
@@ -629,6 +633,17 @@ pub fn set_muted(conn: &Connection, peer_id: i64, muted: bool) -> rusqlite::Resu
     Ok(())
 }
 
+pub fn set_silent(conn: &Connection, peer_id: i64, silent: bool) -> rusqlite::Result<()> {
+    conn.execute("UPDATE dialogs SET silent = ?2 WHERE peer_id = ?1", params![peer_id, silent])?;
+    Ok(())
+}
+
+/// Whether the chat's notifications should play no sound.
+pub fn is_silent(conn: &Connection, peer_id: i64) -> bool {
+    conn.query_row("SELECT silent FROM dialogs WHERE peer_id = ?1", [peer_id], |row| row.get(0))
+        .unwrap_or(false)
+}
+
 /// Records that the other side read own messages up to `max_id`.
 pub fn set_read_outbox(conn: &Connection, peer_id: i64, max_id: i32) -> rusqlite::Result<()> {
     conn.execute(
@@ -660,7 +675,7 @@ pub fn recent_dialog_peers(conn: &Connection, limit: usize) -> rusqlite::Result<
 pub fn load_dialogs(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
     let mut stmt = conn.prepare(
         "SELECT peer_id, kind, dec(title), dec(last_text), last_date, last_outgoing, unread, read_inbox, pinned, archived, photo_id,
-                read_outbox, unread_reactions, last_id, muted, contact, bot
+                read_outbox, unread_reactions, last_id, muted, contact, bot, silent
          FROM dialogs ORDER BY position",
     )?;
     stmt.query_map([], |row| {
@@ -681,6 +696,7 @@ pub fn load_dialogs(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
             unread_reactions: row.get(12)?,
             last_id: row.get(13)?,
             muted: row.get(14)?,
+            silent: row.get(17)?,
             contact: row.get(15)?,
             bot: row.get(16)?,
             presence: None,
@@ -980,6 +996,7 @@ mod tests {
             read_outbox: 0,
             unread_reactions: 0,
             muted: false,
+            silent: false,
             contact: false,
             bot: false,
             presence: None,

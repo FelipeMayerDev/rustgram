@@ -2359,6 +2359,7 @@ mod tests {
             read_outbox: 0,
             unread_reactions: 0,
             muted,
+            silent: false,
             contact,
             bot: false,
             presence: None,

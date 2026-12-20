@@ -293,14 +293,15 @@ impl UiSink {
         if active == message.peer_id && notifier.looking() {
             return;
         }
-        let (muted, listed_kind, listed_title, listed_photo) = match db.lock() {
+        let (muted, silent, listed_kind, listed_title, listed_photo) = match db.lock() {
             Ok(conn) => (
                 cache::is_muted(&conn, message.peer_id),
+                cache::is_silent(&conn, message.peer_id),
                 cache::dialog_kind(&conn, message.peer_id),
                 cache::dialog_title(&conn, message.peer_id),
                 cache::dialog_photo(&conn, message.peer_id),
             ),
-            Err(_) => (None, None, None, None),
+            Err(_) => (None, false, None, None, None),
         };
         let per_event = notification_kind_enabled(
             preferences,
@@ -354,7 +355,8 @@ impl UiSink {
             title,
             body,
             photo.map(|photo| (message.peer_id, photo)),
-            preferences.sound,
+            // A chat set to "Disable sound" still notifies, silently.
+            preferences.sound && !silent,
             Some((message.peer_id, message.id)),
         );
     }

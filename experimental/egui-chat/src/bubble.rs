@@ -5286,7 +5286,7 @@ mod tests {
     }
 
     fn special_media_dialog(contact: bool) -> DialogRow {
-        DialogRow { id: 501, kind: "user".into(), title: "Marina Oliveira".into(), last_text: String::new(), last_date: 0, last_outgoing: false, last_id: 0, unread: 0, read_inbox: None, details: Default::default(), pinned: false, archived: false, photo_id: None, read_outbox: 0, unread_reactions: 0, muted: false, contact, bot: false, presence: None, can_post: true, can_send_text: true, can_send_media: true, can_send_polls: true }
+        DialogRow { id: 501, kind: "user".into(), title: "Marina Oliveira".into(), last_text: String::new(), last_date: 0, last_outgoing: false, last_id: 0, unread: 0, read_inbox: None, details: Default::default(), pinned: false, archived: false, photo_id: None, read_outbox: 0, unread_reactions: 0, muted: false, silent: false, contact, bot: false, presence: None, can_post: true, can_send_text: true, can_send_media: true, can_send_polls: true }
     }
 
     fn paint_special_row(ui: &Ui, rows: &[MessageRow], replies: &ReplyLookup<'_>, theme: Theme) -> (Bubble, PaintOutput) {
