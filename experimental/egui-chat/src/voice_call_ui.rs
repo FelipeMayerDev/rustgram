@@ -18,6 +18,7 @@ pub(crate) enum CallPhase {
 #[derive(Clone, Debug)]
 pub(crate) struct CallCard {
     pub peer_name: String,
+    pub incoming: bool,
     pub phase: CallPhase,
     pub elapsed: Duration,
     pub muted: bool,
@@ -169,6 +170,11 @@ pub(crate) fn show(ui: &mut Ui, card: &CallCard, language: &str) -> Option<CallA
                             action = Some(CallAction::Hangup);
                         }
                     }
+                    CallPhase::Failed if card.incoming => {
+                        if ui.button(text("Decline", language)).clicked() {
+                            action = Some(CallAction::Reject);
+                        }
+                    }
                     CallPhase::Ending | CallPhase::Failed => {}
                 }
             });
@@ -197,6 +203,7 @@ mod tests {
         let ctx = egui::Context::default();
         let card = CallCard {
             peer_name: "Fixture contact".into(),
+            incoming: true,
             phase: CallPhase::Incoming,
             elapsed: Duration::ZERO,
             muted: false,

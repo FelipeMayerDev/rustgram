@@ -20333,6 +20333,7 @@ impl CacheChat {
         {
             return;
         }
+        self.end_voice_call();
         self.last_user_activity = Instant::now();
         self.revoke_mcp(
             Some("Perfil bloqueado: conexões MCP anteriores foram revogadas."),
@@ -23024,6 +23025,7 @@ impl CacheChat {
             .unwrap_or_else(|| self.peer_info.get(&call.peer_id).map(|info| info.title.clone()).filter(|name| !name.is_empty()).unwrap_or_else(|| "Telegram".into()));
         let card = crate::voice_call_ui::CallCard {
             peer_name,
+            incoming: call.direction == VoiceCallDirection::Incoming,
             phase,
             elapsed,
             muted: call.muted,
@@ -23052,7 +23054,7 @@ impl CacheChat {
         }
     }
 
-    fn end_voice_call_on_close(&mut self) {
+    fn end_voice_call(&mut self) {
         use rustgram_core::voice_call::{VoiceCallDirection, VoiceCallState};
         let Some(call) = self.voice_call.as_ref() else { return; };
         let request = if call.state == VoiceCallState::Ringing
@@ -34728,6 +34730,7 @@ impl CacheChat {
                         .clicked()
                     {
                         if self.live {
+                            self.end_voice_call();
                             self.invalidate_page_session();
                             self.revoke_mcp(
                                 Some("Encerramento de sessão iniciado: conexões MCP foram revogadas."),
@@ -45672,7 +45675,7 @@ impl eframe::App for CacheChat {
         if ctx.input(|input| input.viewport().close_requested()) {
             if self.quit_requested {
                 self.quit_requested = false;
-                self.end_voice_call_on_close();
+                self.end_voice_call();
                 self.revoke_mcp(None, false);
             } else if should_hide_to_tray(
                 true,
@@ -45687,7 +45690,7 @@ impl eframe::App for CacheChat {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 return;
             } else {
-                self.end_voice_call_on_close();
+                self.end_voice_call();
                 self.revoke_mcp(None, false);
             }
         }
