@@ -584,7 +584,7 @@ mod tests {
             photo_id: None,
             username: username.map(Into::into),
             members,
-            joinable: true,
+            joinable: true, bot: false,
         };
         assert_eq!(found_line(&chat("channel", Some("news"), Some(12345))), "@news · 12,345 subscribers");
         assert_eq!(found_line(&chat("group", None, Some(3))), "3 members");

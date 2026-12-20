@@ -1952,6 +1952,8 @@ pub struct FoundChat {
     /// A channel or supergroup the user has not joined (it can be read, and
     /// joined with `join_channel`).
     pub joinable: bool,
+    /// A bot account (tdesktop marks these with the bot glyph).
+    pub bot: bool,
 }
 
 /// People, groups and channels by name (contacts.search): own chats and
@@ -1998,6 +2000,7 @@ pub async fn search_peers(tg: &Telegram, query: &str, limit: i32) -> Result<Vec<
             username: u.username.clone(),
             members: None,
             joinable: false,
+            bot: u.bot,
         });
     }
     for chat in &found.chats {
@@ -2041,6 +2044,7 @@ fn found_chat(chat: &tl::enums::Chat) -> Option<FoundChat> {
                 username: c.username.clone(),
                 members: c.participants_count,
                 joinable: c.left,
+                bot: false,
             })
         }
         tl::enums::Chat::Chat(c) => {
@@ -2057,6 +2061,7 @@ fn found_chat(chat: &tl::enums::Chat) -> Option<FoundChat> {
                 username: None,
                 members: Some(c.participants_count),
                 joinable: false,
+                bot: false,
             })
         }
         _ => None,
@@ -2141,6 +2146,7 @@ pub async fn resolve_username(tg: &Telegram, username: &str) -> Result<FoundChat
         username,
         members: None,
         joinable,
+        bot: matches!(&peer, grammers_client::peer::Peer::User(u) if u.is_bot()),
     })
 }
 
