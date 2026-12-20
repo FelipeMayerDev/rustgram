@@ -89,6 +89,21 @@ const MAX_POLL_ANSWERS: usize = 12;
 pub(crate) const APP_ID: &str = "app.rustgram.desktop";
 const DEMO_CACHE_SIZE: u64 = 428_000_000;
 
+fn hover_reply_rect(bounds: Rect, clip: Rect, has_sender: bool) -> Rect {
+    let size = vec2(78.0, 24.0);
+    let top = (bounds.top() - 10.0).max(clip.top());
+    let right = bounds.right() + 4.0;
+    let left = bounds.left() - size.x - 4.0;
+    let x = if has_sender && right + size.x <= clip.right() {
+        right
+    } else if has_sender && left >= clip.left() {
+        left
+    } else {
+        (bounds.right() - size.x).max(clip.left())
+    };
+    Rect::from_min_size(pos2(x, top), size)
+}
+
 fn should_hide_to_tray(
     close_requested: bool,
     quit_requested: bool,
@@ -42300,10 +42315,7 @@ impl CacheChat {
                         (bounds.top() - 36.0).max(clip.top())
                     };
                     let bar = Rect::from_min_size(pos2(left, top), vec2(bar_width, 24.0));
-                    let chip = Rect::from_min_size(
-                        pos2((bounds.right() - 78.0).max(clip.left()), bounds.top() - 10.0),
-                        vec2(78.0, 24.0),
-                    );
+                    let chip = hover_reply_rect(bounds, clip, !row.sender_name.is_empty());
                     let bridge = Rect::from_two_pos(
                         pos2(bar.left(), bar.bottom()),
                         pos2(bar.right(), bounds.top()),
@@ -46391,6 +46403,7 @@ fn viewer_info_rows(
 mod tests {
     use super::{
         CacheChat, Request, Update, VoiceDraft, VoiceState, VoiceGesture, voice_mic_rect_id,
+        hover_reply_rect,
         set_pending_audio, should_hide_to_tray, take_pending_audio,
         AttachmentOptions, attachment_group_default,
         composer_key_modifiers, group_typing_status,
@@ -51351,6 +51364,19 @@ mod tests {
             });
             assert!(sent, "clicking primary circle in Send mode must send draft (night={night_mode})");
         }
+    }
+
+    #[test]
+    fn group_hover_reply_chip_stays_clear_of_sender_header() {
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let bounds = Rect::from_min_size(pos2(180.0, 240.0), vec2(420.0, 92.0));
+        let chip = hover_reply_rect(bounds, clip, true);
+
+        assert!(chip.right() <= clip.right());
+        assert!(
+            !chip.intersects(bounds),
+            "reply chip overlaps sender header area: {chip:?} vs {bounds:?}"
+        );
     }
 
     #[test]
