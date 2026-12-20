@@ -5,7 +5,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, Galley, Pos2, Rect, Shape, Stroke, TextFormat,
     TextureHandle, Ui, pos2, text::CCursor, text::LayoutJob, vec2,
 };
-use rustgram_core::store::chats::{self, InlineButton, MessageRow, SpecialMediaDetails};
+use rustgram_core::store::chats::{self, DialogRow, InlineButton, MessageRow, SpecialMediaDetails};
 
 use crate::appearance;
 use crate::theme::{self, Theme};
@@ -635,6 +635,8 @@ pub struct PaintOutput {
     pub buttons: Vec<(Rect, InlineButton)>,
     pub body_rect: Option<Rect>,
     pub links: Vec<(Rect, String)>,
+    /// Screen rect of the contact card's "Adicionar contato" action.
+    pub add_contact_rect: Option<Rect>,
     pub media_cells: Vec<(Rect, i32)>,
     pub audio_play_rect: Option<Rect>,
     pub audio_seek_rect: Option<Rect>,
@@ -1027,46 +1029,65 @@ struct SpecialMediaCard {
     width: f32,
     icon: Icon,
     icon_color: Color32,
+    /// ponytail: drawn map placeholder; real tiles = upload.getWebFile(inputWebFileGeoPointLocation) on the webfile DC
+    map: Option<(f32, Option<String>)>,
+    contact: Option<ContactExtras>,
+}
+
+#[derive(Clone)]
+struct ContactExtras {
+    avatar_id: i64,
+    avatar_name: String,
+    message_url: Option<String>,
+    message_label: Option<Arc<Galley>>,
+    add_label: Option<Arc<Galley>>,
 }
 
 impl SpecialMediaCard {
     const HEIGHT: f32 = 52.0;
 
-    fn measure(ui: &Ui, row: &MessageRow, width: f32, theme: Theme) -> Option<Self> {
+    fn measure(ui: &Ui, row: &MessageRow, width: f32, theme: Theme, dialogs: Option<&[DialogRow]>) -> Option<Self> {
+        let is_v2 = theme::is_visual_v2(ui.ctx());
+        let icon_color = if is_v2 && row.outgoing { theme.colors.msg_out_reply_bar_color } else { theme.colors.window_active_text_fg };
+        if row.kind == "location" {
+            let (title, detail, coordinates) = match &row.special_media {
+                Some(SpecialMediaDetails::Venue { title, address, latitude, longitude }) => {
+                    let title = title.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("Localização");
+                    let detail = address.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_owned);
+                    (title.to_owned(), detail, (*latitude).zip(*longitude))
+                }
+                Some(SpecialMediaDetails::Location { latitude, longitude, live }) => (
+                    if *live { "Localização em tempo real".to_owned() } else { "Localização".to_owned() },
+                    Some(format!("{latitude:.5}, {longitude:.5}")), Some((*latitude, *longitude)),
+                ),
+                _ => ("Localização".to_owned(), None, None),
+            };
+            let url = coordinates.map(|(lat, lon)| format!("https://www.openstreetmap.org/?mlat={lat:.6}&mlon={lon:.6}#map=16/{lat:.6}/{lon:.6}"));
+            let card_w = width.min(320.0).max(80.0);
+            let max_text_width = card_w - 20.0;
+            let title = card_line(ui, &title, appearance::themed_font(ui.ctx(), appearance::STYLE_BODY_STRONG), if is_v2 && row.outgoing { theme.colors.history_text_out_fg } else { theme.colors.window_fg }, max_text_width);
+            let detail = detail.map(|text| card_line(ui, &text, appearance::themed_font(ui.ctx(), appearance::STYLE_CAPTION), if is_v2 && row.outgoing { theme.colors.msg_out_date_fg } else { theme.colors.dialogs_text_fg }, max_text_width));
+            return Some(Self { title, detail, width: card_w, icon: Icon::Location, icon_color, map: Some(((card_w * 200.0 / 320.0).round(), url)), contact: None });
+        }
+        if row.kind == "contact" {
+            let (name, first_name, last_name, phone, uid) = match &row.special_media {
+                Some(SpecialMediaDetails::Contact { name, first_name, last_name, phone, user_id }) => (name.clone(), first_name.clone(), last_name.clone(), phone.clone(), *user_id),
+                _ => (None, String::new(), String::new(), String::new(), None),
+            };
+            let dialog = uid.and_then(|id| dialogs?.iter().find(|d| d.id == id));
+            let message_url = dialog.map(|d| format!("{}{}", rich_text::MENTION_NAME_SCHEME, d.id));
+            let message_label = dialog.map(|_| card_line(ui, "Enviar mensagem", appearance::themed_font(ui.ctx(), appearance::STYLE_BODY_STRONG), icon_color, width.max(80.0)));
+            let add_label = (!phone.is_empty() && !dialog.is_some_and(|d| d.contact)).then(|| card_line(ui, "Adicionar contato", appearance::themed_font(ui.ctx(), appearance::STYLE_BODY_STRONG), icon_color, width.max(80.0)));
+            let title_text = name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Contato".to_owned());
+            let detail_text = (!phone.is_empty()).then(|| if phone.starts_with('+') { phone.clone() } else { format!("+{phone}") });
+            let title = card_line(ui, &title_text, appearance::themed_font(ui.ctx(), appearance::STYLE_BODY_STRONG), if is_v2 && row.outgoing { theme.colors.history_text_out_fg } else { theme.colors.window_fg }, (width - 76.0).max(24.0));
+            let detail = detail_text.map(|s| card_line(ui, &s, appearance::themed_font(ui.ctx(), appearance::STYLE_CAPTION), if is_v2 && row.outgoing { theme.colors.msg_out_date_fg } else { theme.colors.dialogs_text_fg }, (width - 76.0).max(24.0)));
+            let text_width = title.size().x.max(detail.as_ref().map_or(0.0, |g| g.size().x)).max(message_label.as_ref().map_or(0.0, |g| g.size().x)).max(add_label.as_ref().map_or(0.0, |g| g.size().x));
+            let avatar_name = if first_name.is_empty() && last_name.is_empty() { title_text.clone() } else { format!("{first_name} {last_name}").trim().to_owned() };
+            let avatar_id = uid.unwrap_or_else(|| phone.bytes().fold(0i64, |hash, byte| hash.wrapping_mul(31).wrapping_add(i64::from(byte))));
+            return Some(Self { title, detail, width: (text_width + 70.0).clamp(240.0, width.min(320.0).max(240.0)), icon: Icon::Contacts, icon_color, map: None, contact: Some(ContactExtras { avatar_id, avatar_name, message_url, message_label, add_label }) });
+        }
         let (title, detail, icon) = match row.kind.as_str() {
-            "contact" => {
-                let name = match &row.special_media {
-                    Some(SpecialMediaDetails::Contact { name }) => {
-                        name.as_deref().filter(|name| !name.trim().is_empty())
-                    }
-                    _ => None,
-                };
-                (
-                    name.unwrap_or("Contato"),
-                    name.map(|_| "Contato compartilhado".to_owned()),
-                    Icon::Contacts,
-                )
-            }
-            "location" => {
-                let (title, detail) = match &row.special_media {
-                    Some(SpecialMediaDetails::Venue { title, address }) => {
-                        let title = title.as_deref().filter(|title| !title.trim().is_empty());
-                        let address = address
-                            .as_deref()
-                            .filter(|address| !address.trim().is_empty());
-                        (title.unwrap_or("Localização"), address.map(str::to_owned))
-                    }
-                    Some(SpecialMediaDetails::Location {
-                        latitude,
-                        longitude,
-                    }) => (
-                        "Localização",
-                        Some(format!("{latitude:.5}, {longitude:.5}")),
-                    ),
-                    _ => ("Localização", None),
-                };
-                (title, detail, Icon::Location)
-            }
             "dice" => {
                 let detail = match &row.special_media {
                     Some(SpecialMediaDetails::Dice { emoji, value: Some(value) }) => {
@@ -1119,15 +1140,15 @@ impl SpecialMediaCard {
             detail,
             width: (text_width + 54.0).clamp(180.0, available_width),
             icon,
-            icon_color: if is_v2 && row.outgoing {
-                theme.colors.msg_out_reply_bar_color
-            } else {
-                theme.colors.window_active_text_fg
-            },
+            icon_color,
+            map: None,
+            contact: None,
         })
     }
 
     fn height(&self) -> f32 {
+        if let Some((map_h, _)) = self.map { return map_h + 8.0 + self.title.size().y + self.detail.as_ref().map_or(0.0, |d| 2.0 + d.size().y) + 8.0; }
+        if let Some(c) = &self.contact { return 64.0 + if c.message_label.is_some() || c.add_label.is_some() { 36.0 } else { 0.0 }; }
         if self.detail.is_some() { 60.0 } else { Self::HEIGHT }
     }
 }
@@ -1874,6 +1895,8 @@ fn single_emoji_recognizes_joined_sequences() {
 pub struct ReplyLookup<'a> {
     pub deleted: Option<&'a std::collections::HashSet<i32>>,
     pub previews: Option<&'a std::collections::HashMap<i32, MessageRow>>,
+    /// Contact cards: is the shared user a known chat / a contact.
+    pub dialogs: Option<&'a [DialogRow]>,
 }
 
 impl Bubble {
@@ -2203,7 +2226,7 @@ impl Bubble {
         let classic_media_at_top = classic_aspect_media
             && sender.is_none()
             && reply_name.is_none();
-        let special_media_card = SpecialMediaCard::measure(ui, row, inner, theme);
+        let special_media_card = SpecialMediaCard::measure(ui, row, inner, theme, replies.dialogs);
 
         let mut links = Vec::new();
         let mut emoji_spans = Vec::new();
@@ -3249,6 +3272,7 @@ impl Bubble {
                 buttons: Vec::new(),
                 body_rect: None,
                 links: Vec::new(),
+                add_contact_rect: None,
                 media_cells: Vec::new(),
                 audio_play_rect: None,
                 audio_seek_rect: None,
@@ -3312,6 +3336,8 @@ impl Bubble {
         }
 
         let mut reply_rect = None;
+        let mut card_links: Vec<(Rect, String)> = Vec::new();
+        let mut add_contact_rect = None;
         let mut comments_chip = None;
         let mut body_rect = None;
         let mut media_rect = None;
@@ -3674,22 +3700,54 @@ impl Bubble {
                     colors.reply_in_bg
                 };
                 p.rect_filled(card_rect, 8, card_fill);
-                let tile = Rect::from_center_size(
-                    pos2(card_rect.left() + 25.0, card_rect.center().y),
-                    vec2(40.0, 40.0),
-                );
-                p.rect_filled(tile, 8, card.icon_color.gamma_multiply(0.16));
-                icons::draw(p, tile.center(), card.icon, 24.0, card.icon_color);
-                let text_x = tile.right() + 9.0;
-                if let Some(detail) = &card.detail {
-                    p.galley(pos2(text_x, card_rect.top() + 10.0), card.title.clone(), colors.window_fg);
-                    p.galley(pos2(text_x, card_rect.top() + 32.0), detail.clone(), colors.dialogs_text_fg);
+                if let Some((map_h, url)) = &card.map {
+                    let map_rect = Rect::from_min_size(card_rect.min, vec2(card_rect.width(), *map_h));
+                    p.rect_filled(map_rect, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, card.icon_color.gamma_multiply(0.10));
+                    let grid = Stroke::new(1.0, card.icon_color.gamma_multiply(0.12));
+                    let mut x = map_rect.left() + 28.0;
+                    while x < map_rect.right() { p.line_segment([pos2(x, map_rect.top()), pos2(x, map_rect.bottom())], grid); x += 28.0; }
+                    let mut y_grid = map_rect.top() + 28.0;
+                    while y_grid < map_rect.bottom() { p.line_segment([pos2(map_rect.left(), y_grid), pos2(map_rect.right(), y_grid)], grid); y_grid += 28.0; }
+                    let road = Stroke::new(4.0, card.icon_color.gamma_multiply(0.22));
+                    p.line_segment([pos2(map_rect.left(), map_rect.center().y), pos2(map_rect.right(), map_rect.top())], road);
+                    p.line_segment([pos2(map_rect.left() + map_rect.width() * 0.25, map_rect.top()), pos2(map_rect.left() + map_rect.width() * 0.70, map_rect.bottom())], road);
+                    let c = map_rect.center();
+                    p.circle_filled(c + vec2(0.0, 2.0), 4.0, card.icon_color.gamma_multiply(0.35));
+                    icons::draw(p, c - vec2(0.0, 14.0), Icon::Location, 32.0, card.icon_color);
+                    p.galley(pos2(card_rect.left() + 10.0, map_rect.bottom() + 8.0), card.title.clone(), colors.window_fg);
+                    if let Some(detail) = &card.detail { p.galley(pos2(card_rect.left() + 10.0, map_rect.bottom() + 8.0 + card.title.size().y + 2.0), detail.clone(), colors.dialogs_text_fg); }
+                    if let Some(url) = url { card_links.push((card_rect, url.clone())); }
+                } else if let Some(c) = &card.contact {
+                    appearance::draw_initials_avatar(p, pos2(card_rect.left() + 32.0, card_rect.top() + 32.0), 22.0, c.avatar_id, &c.avatar_name);
+                    p.galley(pos2(card_rect.left() + 64.0, card_rect.top() + 12.0), card.title.clone(), colors.window_fg);
+                    if let Some(detail) = &card.detail { p.galley(pos2(card_rect.left() + 64.0, card_rect.top() + 34.0), detail.clone(), colors.dialogs_text_fg); }
+                    let has_buttons = c.message_label.is_some() || c.add_label.is_some();
+                    if has_buttons {
+                        p.hline(card_rect.left()..=card_rect.right(), card_rect.top() + 64.0, Stroke::new(1.0, card.icon_color.gamma_multiply(0.2)));
+                        let row_rect = Rect::from_min_max(pos2(card_rect.left(), card_rect.top() + 64.0), card_rect.max);
+                        let both = c.message_label.is_some() && c.add_label.is_some();
+                        let (message_slot, add_slot) = if both {
+                            let mid = row_rect.center().x;
+                            (Some(Rect::from_min_max(row_rect.min, pos2(mid, row_rect.bottom()))), Some(Rect::from_min_max(pos2(mid, row_rect.top()), row_rect.max)))
+                        } else if c.message_label.is_some() { (Some(row_rect), None) } else { (None, Some(row_rect)) };
+                        if let (Some(slot), Some(label), Some(url)) = (message_slot, &c.message_label, &c.message_url) {
+                            p.galley(slot.center() - label.size() * 0.5, label.clone(), card.icon_color);
+                            card_links.push((slot, url.clone()));
+                        }
+                        if let (Some(slot), Some(label)) = (add_slot, &c.add_label) {
+                            p.galley(slot.center() - label.size() * 0.5, label.clone(), card.icon_color);
+                            add_contact_rect = Some(slot);
+                        }
+                    }
                 } else {
-                    p.galley(
-                        pos2(text_x, card_rect.center().y - card.title.size().y * 0.5),
-                        card.title.clone(),
-                        colors.window_fg,
-                    );
+                    let tile = Rect::from_center_size(pos2(card_rect.left() + 25.0, card_rect.center().y), vec2(40.0, 40.0));
+                    p.rect_filled(tile, 8, card.icon_color.gamma_multiply(0.16));
+                    icons::draw(p, tile.center(), card.icon, 24.0, card.icon_color);
+                    let text_x = tile.right() + 9.0;
+                    if let Some(detail) = &card.detail {
+                        p.galley(pos2(text_x, card_rect.top() + 10.0), card.title.clone(), colors.window_fg);
+                        p.galley(pos2(text_x, card_rect.top() + 32.0), detail.clone(), colors.dialogs_text_fg);
+                    } else { p.galley(pos2(text_x, card_rect.center().y - card.title.size().y * 0.5), card.title.clone(), colors.window_fg); }
                 }
                 y += card_height + if self.body.is_some() { 6.0 } else { 4.0 };
             }
@@ -4287,7 +4345,7 @@ impl Bubble {
             p.rect_filled(rect, corners, highlight_color);
         }
 
-        let links = match (&self.body, body_rect) {
+        let mut links: Vec<(Rect, String)> = match (&self.body, body_rect) {
             (Some(body), Some(body_rect)) => self
                 .links
                 .iter()
@@ -4306,6 +4364,7 @@ impl Bubble {
                 .collect(),
             _ => Vec::new(),
         };
+        links.extend(card_links);
 
         // Classic v1 selection controls ease in and out without changing the
         // bubble or hit-target geometry. Keep the output rect alive for the
@@ -4342,6 +4401,7 @@ impl Bubble {
             buttons: button_rects,
             body_rect,
             links,
+            add_contact_rect,
             media_cells,
             audio_play_rect,
             audio_seek_rect,
@@ -5172,6 +5232,82 @@ mod tests {
             assert!(bubble.height > plain.height);
         });
         result.textures_delta.clear();
+    }
+
+    fn special_media_dialog(contact: bool) -> DialogRow {
+        DialogRow { id: 501, kind: "user".into(), title: "Marina Oliveira".into(), last_text: String::new(), last_date: 0, last_outgoing: false, last_id: 0, unread: 0, read_inbox: None, details: Default::default(), pinned: false, archived: false, photo_id: None, read_outbox: 0, unread_reactions: 0, muted: false, contact, bot: false, presence: None, can_post: true, can_send_text: true, can_send_media: true, can_send_polls: true }
+    }
+
+    fn paint_special_row(ui: &Ui, rows: &[MessageRow], replies: &ReplyLookup<'_>, theme: Theme) -> (Bubble, PaintOutput) {
+        let bubble = Bubble::measure(ui, rows, 0, 520.0, false, false, false, theme, 1.0, false, None, None, replies);
+        let output = bubble.paint(ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)), 0.0, &rows[0], None, None, 0, 0.0, theme, AudioDisplay::default(), None, None, false, false);
+        (bubble, output)
+    }
+
+    #[test]
+    fn location_card_is_map_sized_and_links_to_openstreetmap() {
+        for visual_v2 in [false, true] {
+            let ctx = egui::Context::default();
+            theme::set_visual_v2(&ctx, visual_v2);
+            let theme = theme::current(&ctx);
+            let mut row = test_message(71, false, 10, "Ana", "");
+            row.kind = "location".into();
+            row.special_media = Some(SpecialMediaDetails::Location { latitude: -23.5, longitude: -46.6, live: false });
+            let rows = [row];
+            let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let (bubble, output) = paint_special_row(ui, &rows, &ReplyLookup::default(), theme);
+                let card = bubble.special_media_card.as_ref().unwrap();
+                assert_eq!(card.width, 320.0);
+                assert_eq!(card.map.as_ref().unwrap().0, 200.0);
+                assert!(card.height() > 200.0);
+                assert!(output.links.iter().any(|(rect, url)| url.starts_with("https://www.openstreetmap.org/?mlat=-23.500000") && rect.height() >= 200.0));
+            });
+            result.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn venue_without_geo_has_no_map_link() {
+        let ctx = egui::Context::default();
+        theme::set_visual_v2(&ctx, false);
+        let theme = theme::current(&ctx);
+        let mut row = test_message(72, false, 10, "Ana", "");
+        row.kind = "location".into();
+        row.special_media = Some(SpecialMediaDetails::Venue { title: Some("Parque".into()), address: Some("São Paulo".into()), latitude: None, longitude: None });
+        let rows = [row];
+        let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let (bubble, output) = paint_special_row(ui, &rows, &ReplyLookup::default(), theme);
+            assert!(bubble.special_media_card.as_ref().unwrap().map.is_some());
+            assert!(output.links.is_empty());
+        });
+        result.textures_delta.clear();
+    }
+
+    #[test]
+    fn contact_card_buttons_follow_dialog_state() {
+        let mut row = test_message(73, false, 10, "Ana", "");
+        row.kind = "contact".into();
+        row.special_media = Some(SpecialMediaDetails::Contact { name: Some("Marina Oliveira".into()), first_name: "Marina".into(), last_name: "Oliveira".into(), phone: "5511987654321".into(), user_id: Some(501) });
+        let rows = [row];
+        for visual_v2 in [false, true] {
+            let ctx = egui::Context::default();
+            theme::set_visual_v2(&ctx, visual_v2);
+            let theme = theme::current(&ctx);
+            let dialogs = [special_media_dialog(false)];
+            let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let (_, output) = paint_special_row(ui, &rows, &ReplyLookup { dialogs: Some(&dialogs), ..Default::default() }, theme);
+                assert!(output.add_contact_rect.is_some());
+                assert!(output.links.iter().any(|(_, url)| url == "tg://user?id=501"));
+                let known_contact = [special_media_dialog(true)];
+                let (_, output) = paint_special_row(ui, &rows, &ReplyLookup { dialogs: Some(&known_contact), ..Default::default() }, theme);
+                assert!(output.add_contact_rect.is_none());
+                assert!(output.links.iter().any(|(_, url)| url == "tg://user?id=501"));
+                let (_, output) = paint_special_row(ui, &rows, &ReplyLookup::default(), theme);
+                assert!(output.add_contact_rect.is_some());
+                assert!(!output.links.iter().any(|(_, url)| url == "tg://user?id=501"));
+            });
+            result.textures_delta.clear();
+        }
     }
 
     #[test]

@@ -6409,6 +6409,7 @@ fn special_media_fixture_data() -> (DialogRow, Vec<MessageRow>) {
         (1, "Contato compartilhado.", "contact"),
         (2, "Ponto de encontro.", "location"),
         (3, "Mais uma rodada.", "dice"),
+        (4, "", "location"),
     ]
     .into_iter()
     .map(|(id, caption, kind)| {
@@ -6423,6 +6424,9 @@ fn special_media_fixture_data() -> (DialogRow, Vec<MessageRow>) {
     for row in &mut history {
         row.outgoing = false;
     }
+    history[0].special_media = Some(chats::SpecialMediaDetails::Contact { name: Some("Marina Oliveira".into()), first_name: "Marina".into(), last_name: "Oliveira".into(), phone: "5511987654321".into(), user_id: Some(501) });
+    history[1].special_media = Some(chats::SpecialMediaDetails::Location { latitude: -23.55052, longitude: -46.63331, live: false });
+    history[3].special_media = Some(chats::SpecialMediaDetails::Venue { title: Some("Parque Ibirapuera".into()), address: Some("Av. Pedro Álvares Cabral, São Paulo".into()), latitude: Some(-23.5874), longitude: Some(-46.6576) });
     let last = history.last().expect("special media fixture has messages");
     let dialog = DialogRow {
         id: peer,
@@ -15726,7 +15730,7 @@ impl CacheChat {
         if special_media_fixture {
             let (dialog, history) = special_media_fixture_data();
             app.peer = Some(dialog.id);
-            app.dialogs = vec![dialog];
+            app.dialogs = vec![dialog.clone(), DialogRow { id: 501, kind: "user".into(), title: "Marina Oliveira".into(), contact: false, ..dialog }];
             app.history = history;
             app.pinned = Pinned::default();
             app.history_established = true;
@@ -19060,6 +19064,8 @@ impl CacheChat {
                 Update::ContactImported(result) => match result {
                     Ok(contact) => {
                         let name = contact.title.clone();
+                        if let Some(dialog) = self.dialogs.iter_mut().find(|dialog| dialog.id == contact.id) { dialog.contact = true; }
+                        self.layout.clear();
                         if let Some(existing) =
                             self.contacts.iter_mut().find(|row| row.id == contact.id)
                         {
@@ -38606,6 +38612,7 @@ impl CacheChat {
             let replies = crate::bubble::ReplyLookup {
                 deleted: self.deleted_ids.get(&self.peer.unwrap_or_default()),
                 previews: Some(&self.reply_previews),
+                dialogs: Some(&self.dialogs),
             };
             let full_rebuild = resize || self.layout.is_empty() || unread_index.is_some();
             let mut rebuild_end = if full_rebuild {
@@ -39096,6 +39103,7 @@ impl CacheChat {
             let mut transcript_hit = false;
             let mut cancel_document_download = None;
             let mut clicked_link = None;
+            let mut open_add_contact = None;
             let selection_mode = self.selection_active();
             'targets: for (index, output, has_spoiler) in interaction_targets {
                 let row = &self.history[index];
@@ -39438,6 +39446,12 @@ impl CacheChat {
                     {
                         clicked_link = Some((url.clone(), masked_text_url(url, &row.text, &row.entities)));
                     }
+                }
+                if let Some(rect) = output.add_contact_rect
+                    && ui.interact(rect, ui.scope_id().with((key, "contact-add")), egui::Sense::click()).clicked()
+                    && let Some(chats::SpecialMediaDetails::Contact { first_name, last_name, phone, .. }) = &row.special_media
+                {
+                    open_add_contact = Some(AddContactDialog { first_name: first_name.clone(), last_name: last_name.clone(), phone: phone.clone(), ..AddContactDialog::new() });
                 }
                 for (reaction_index, (reaction_rect, emoji)) in output.reactions.iter().enumerate()
                 {
@@ -40094,6 +40108,8 @@ impl CacheChat {
             if let Some((url, masked)) = clicked_link {
                 self.follow_message_link(ui.ctx(), url, masked);
             }
+            if let Some(form) = open_add_contact { self.add_contact = Some(form); }
+            if !self.contacts_open { self.add_contact_window(ui.ctx()); }
             if let Some(url) = self.masked_link_confirmation.clone() {
                 let opening = self.masked_link_confirmation_fresh;
                 self.masked_link_confirmation_fresh = false;
@@ -42947,6 +42963,29 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn contact_add_prefills_dialog_and_imports() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, true, false);
+        app.add_contact = Some(super::AddContactDialog { first_name: "Marina".into(), phone: "+5511987654321".into(), ..super::AddContactDialog::new() });
+        assert!(app.add_contact.as_ref().unwrap().validation_error().is_none());
+        app.dialogs = vec![chats::DialogRow { id: 501, kind: "user".into(), title: "Marina Oliveira".into(), last_text: String::new(), last_date: 0, last_outgoing: false, last_id: 0, unread: 0, read_inbox: None, details: Default::default(), pinned: false, archived: false, photo_id: None, read_outbox: 0, unread_reactions: 0, muted: false, contact: false, bot: false, presence: None, can_post: true, can_send_text: true, can_send_media: true, can_send_polls: true }];
+        let row = fixture_message(1, 1, "test", 1);
+        let theme = crate::theme::current(&ctx);
+        let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.layout.push(crate::bubble::Bubble::measure(ui, &[row.clone()], 0, 300.0, false, false, false, theme, 1.0, false, None, None, &Default::default()));
+        });
+        full.textures_delta.clear();
+        let (sender, updates) = std::sync::mpsc::channel();
+        app.updates = updates;
+        let (requests, _receiver) = std::sync::mpsc::channel();
+        app.request = requests;
+        sender.send(super::Update::ContactImported(Ok(super::actions::Contact { id: 501, title: "Marina Oliveira".into(), username: None, phone: Some("5511987654321".into()), photo_id: None, presence: None }))).unwrap();
+        app.receive(&ctx);
+        assert!(app.dialogs.iter().find(|dialog| dialog.id == 501).unwrap().contact);
+        assert!(app.layout.is_empty());
+    }
     #[test]
     fn row_at_content_y_maps_scroll_position_to_row() {
         // Row spans: 0-40, 40-90, 90-90 (zero-span, e.g. hidden), 90-120, 120-160.
