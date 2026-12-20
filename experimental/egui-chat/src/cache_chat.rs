@@ -14602,6 +14602,20 @@ fn viewer_fit_scale(natural: egui::Vec2, area: egui::Vec2) -> f32 {
     (area.x / natural.x).min(area.y / natural.y).min(1.0)
 }
 
+/// Video posters are often only a few hundred pixels wide, while the lightbox
+/// is expected to use the available window. Keep the full frame visible and
+/// allow upscaling; still photos retain their natural-size behavior above.
+fn viewer_video_fit_scale(natural: egui::Vec2, area: egui::Vec2) -> f32 {
+    if natural.x <= 0.0 || natural.y <= 0.0 || area.x <= 0.0 || area.y <= 0.0 {
+        return 1.0;
+    }
+    (area.x / natural.x).min(area.y / natural.y)
+}
+
+fn viewer_video_controls_visible(video_viewer: bool, closing: bool) -> bool {
+    video_viewer && !closing
+}
+
 /// The lightbox's bottom-left counter, tdesktop's "Photo X of Y".
 fn viewer_position_label(kind: &str, index: usize, total: usize) -> String {
     let noun = match kind {
@@ -29729,7 +29743,13 @@ impl CacheChat {
                         natural
                     }
                 });
-                let fit_scale = natural.map_or(1.0, |natural| viewer_fit_scale(natural, area.size()));
+                let fit_scale = natural.map_or(1.0, |natural| {
+                    if video_viewer {
+                        viewer_video_fit_scale(natural, area.size())
+                    } else {
+                        viewer_fit_scale(natural, area.size())
+                    }
+                });
                 // Only the media itself pans; clicks around it reach the
                 // surface and close.
                 let hit = natural.map_or(Rect::NOTHING, |natural| {
@@ -29880,7 +29900,7 @@ impl CacheChat {
                 }
 
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                if video_viewer && chrome_visible {
+                if viewer_video_controls_visible(video_viewer, closing) {
                     let width = area.width().min(720.0);
                     let media = Rect::from_min_max(
                         pos2(area.center().x - width * 0.5, area.top()),
@@ -51800,6 +51820,21 @@ mod tests {
         assert_eq!(viewer_fit_scale(vec2(960.0, 2400.0), screen), 0.5);
         assert_eq!(viewer_position_label("photo", 45004, 45004), "Foto 45004 de 45004");
         assert_eq!(viewer_position_label("video", 2, 9), "Vídeo 2 de 9");
+    }
+
+    #[test]
+    fn media_viewer_video_fits_small_posters_and_large_frames_to_window() {
+        let area = vec2(1200.0, 800.0);
+        assert_eq!(viewer_video_fit_scale(vec2(320.0, 180.0), area), 3.75);
+        assert_eq!(viewer_video_fit_scale(vec2(3840.0, 2160.0), area), 0.3125);
+        assert_eq!(viewer_video_fit_scale(vec2(0.0, 180.0), area), 1.0);
+    }
+
+    #[test]
+    fn media_viewer_video_controls_remain_available_until_close() {
+        assert!(viewer_video_controls_visible(true, false));
+        assert!(!viewer_video_controls_visible(true, true));
+        assert!(!viewer_video_controls_visible(false, false));
     }
 
     #[test]
