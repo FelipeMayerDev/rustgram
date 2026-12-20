@@ -1433,6 +1433,7 @@ struct GlobalChatResult {
     username: Option<String>,
     members: Option<i32>,
     preview: Option<String>,
+    bot: bool,
 }
 
 #[derive(Clone)]
@@ -1555,6 +1556,7 @@ fn global_chat_result(chat: actions::FoundChat) -> GlobalChatResult {
         username: chat.username,
         members: chat.members,
         preview: None,
+        bot: chat.bot,
     }
 }
 
@@ -1568,6 +1570,7 @@ fn global_search_fixture_data() -> (Vec<GlobalChatResult>, Vec<GlobalMessageResu
             username: Some("projetoaurora".into()),
             members: Some(8),
             preview: Some("Reunião de produto · pauta e horários atualizados".into()),
+            bot: false,
         },
         GlobalChatResult {
             id: 8_102,
@@ -1577,6 +1580,7 @@ fn global_search_fixture_data() -> (Vec<GlobalChatResult>, Vec<GlobalMessageResu
             username: Some("marinacosta".into()),
             members: None,
             preview: Some("Reunião confirmada · documento de pesquisa".into()),
+            bot: false,
         },
         GlobalChatResult {
             id: -8_103,
@@ -1586,6 +1590,7 @@ fn global_search_fixture_data() -> (Vec<GlobalChatResult>, Vec<GlobalMessageResu
             username: Some("designproduto".into()),
             members: Some(12),
             preview: Some("Reunião de design · amanhã às 10h".into()),
+            bot: false,
         },
     ];
     let samples = [
@@ -2666,17 +2671,6 @@ enum SharedMediaTab {
 }
 
 impl SharedMediaTab {
-    const ALL: [Self; 8] = [
-        Self::Photos,
-        Self::Videos,
-        Self::Files,
-        Self::Links,
-        Self::Music,
-        Self::Voice,
-        Self::Gifs,
-        Self::Pinned,
-    ];
-
     fn label(self) -> &'static str {
         match self {
             Self::Photos => "Fotos",
@@ -11977,11 +11971,15 @@ fn settings_text(source: &str, language: &str) -> String {
 /// tdesktop's chat-type glyph before a dialog name (`Ui::PaintChatTypeIcon`):
 /// bots, groups and broadcast channels; private chats and Saved Messages get none.
 fn dialog_type_icon(row: &DialogRow, peer_info: Option<&online::PeerInfo>) -> Option<Icon> {
-    if row.bot {
+    chat_type_icon(&row.kind, row.bot, dialog_has_group_members(row, peer_info))
+}
+
+fn chat_type_icon(kind: &str, bot: bool, group: bool) -> Option<Icon> {
+    if bot {
         Some(Icon::Bot)
-    } else if dialog_has_group_members(row, peer_info) {
+    } else if group || matches!(kind, "group" | "supergroup") {
         Some(Icon::Group)
-    } else if row.kind == "channel" {
+    } else if kind == "channel" {
         Some(Icon::Channel)
     } else {
         None
@@ -17485,6 +17483,7 @@ impl CacheChat {
                         username: None,
                         members: None,
                         preview: Some(row.last_text.clone()),
+                        bot: row.bot,
                     })
                     .collect();
             } else {
@@ -35479,10 +35478,25 @@ impl CacheChat {
             );
             let left = rect.left() + theme.metrics.dialog_name_left;
             let text_width = rect.right() - left - 12.0;
+            // Same glyph as the chat list; a local chat answers for itself.
+            let icon = match self.dialogs.iter().find(|row| row.id == chat.id) {
+                Some(row) => dialog_type_icon(row, self.peer_info.get(&row.id)),
+                None => chat_type_icon(&chat.kind, chat.bot, false),
+            };
+            let icon_space = if icon.is_some() { 18.0 } else { 0.0 };
+            if let Some(icon) = icon {
+                crate::icons::draw(
+                    ui.painter(),
+                    pos2(left + 6.0, rect.top() + theme.metrics.dialog_name_top + 8.0),
+                    icon,
+                    13.0,
+                    colors.window_fg,
+                );
+            }
             list_line(
                 ui,
-                pos2(left, rect.top() + theme.metrics.dialog_name_top),
-                text_width,
+                pos2(left + icon_space, rect.top() + theme.metrics.dialog_name_top),
+                text_width - icon_space,
                 &chat.title,
                 appearance::themed_font(ui.ctx(), appearance::STYLE_DIALOG_NAME),
                 colors.window_fg,
@@ -35519,6 +35533,7 @@ impl CacheChat {
             let username = chat.username.clone();
             let members = chat.members;
             let preview = chat.preview.clone();
+            let bot = chat.bot;
             self.open_global_chat(
                 &GlobalChatResult {
                     id,
@@ -35528,6 +35543,7 @@ impl CacheChat {
                     username,
                     members,
                     preview,
+                    bot,
                 },
                 ui.ctx(),
             );
@@ -39523,24 +39539,7 @@ impl CacheChat {
         ui: &mut Ui,
         peer: i64,
         colors: crate::theme::Palette,
-        tabs: bool,
     ) {
-        if tabs {
-            ui.separator();
-            ui.label("Mídia compartilhada");
-            for tabs in SharedMediaTab::ALL.chunks(3) {
-                ui.horizontal(|ui| {
-                    for tab in tabs {
-                        let label = match self.media_count_for(peer, *tab) {
-                            Some(0) | None => tab.label().to_owned(),
-                            Some(count) => format!("{} {}", tab.label(), count),
-                        };
-                        ui.selectable_value(&mut self.info_media_tab, *tab, label);
-                    }
-                });
-            }
-        }
-
         let tab = self.info_media_tab;
         self.load_shared_media(peer, tab, false);
         let key = (peer, tab);
@@ -40000,10 +39999,10 @@ impl CacheChat {
                 if v2 {
                     crate::visual_v2::section_card_frame(&colors, 24).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        self.shared_media_section(ui, peer, colors, false);
+                        self.shared_media_section(ui, peer, colors);
                     });
                 } else { egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
-                    self.shared_media_section(ui, peer, colors, false);
+                    self.shared_media_section(ui, peer, colors);
                 }); }
             });
     }
@@ -40603,12 +40602,8 @@ impl CacheChat {
                     prepare_member_list(ui.ctx(), members);
                 }
 
-                // Each peer and tab (and media sub-tab) keeps its own offset.
-                let tab_state_id = egui::Id::new(("info-panel-v2-tab", dialog.id));
-                let scroll_tab = ui.ctx().data(|d| d.get_temp::<u8>(tab_state_id)).unwrap_or(0);
-                let scroll_media = (scroll_tab == 1).then_some(self.info_media_tab);
                 egui::ScrollArea::vertical()
-                    .id_salt(("info-panel-v2-scroll", dialog.id, scroll_tab, scroll_media))
+                    .id_salt(("info-panel-v2-scroll", dialog.id))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // Large centered avatar + name + status
@@ -40803,119 +40798,48 @@ impl CacheChat {
                             }
                         });
 
-                        // Pill tab bar (height: 48px, border-radius: 24px)
-                        ui.add_space(12.0);
-                        let mut active_tab = ui
-                            .ctx()
-                            .data(|d| d.get_temp::<u8>(tab_state_id))
-                            .unwrap_or(0);
-                        let has_members = dialog_has_group_members(
-                            &dialog,
-                            self.peer_info.get(&dialog.id),
-                        ) && group_members.is_some();
-                        let tabs: &[(&str, u8)] = if has_members {
-                            &[("Membros", 0), ("Mídia", 1)]
-                        } else {
-                            &[("Mídia", 1)]
-                        };
-                        if !has_members && active_tab == 0 {
-                            active_tab = 1;
-                        }
-                        egui::Frame::new()
-                            .fill(colors.window_bg)
-                            .corner_radius(24)
-                            .inner_margin(egui::Margin::same(4))
-                            .show(ui, |ui| {
-                                ui.set_min_height(40.0);
-                                let tab_w = (ui.available_width() / tabs.len() as f32).max(60.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    for &(label, idx) in tabs {
-                                        let selected = active_tab == idx;
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            vec2(tab_w, 40.0),
-                                            egui::Sense::click(),
+                        // Members card right after the media list, as in V1/tdesktop
+                        // (each media row opens its gallery; no Members/Media tabs).
+                        if dialog_has_group_members(&dialog, self.peer_info.get(&dialog.id))
+                            && let Some(members) = &group_members
+                        {
+                            ui.add_space(12.0);
+                            crate::visual_v2::section_card_frame(&colors, 24).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for online::GroupMember { name, rank, creator, administrator: admin, .. } in members {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(name)
+                                                .color(colors.window_fg),
                                         );
-                                        if selected {
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                20,
-                                                colors.window_bg_active,
-                                            );
-                                        } else if resp.hovered() {
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                20,
-                                                colors.menu_item_bg_over,
-                                            );
-                                        }
-                                        ui.painter().text(
-                                            rect.center(),
-                                            Align2::CENTER_CENTER,
-                                            label,
-                                            appearance::themed_font(
-                                                ui.ctx(),
-                                                appearance::STYLE_MENU,
-                                            ),
-                                            if selected {
-                                                colors.active_button_fg
+                                        if *creator || *admin || !rank.is_empty() {
+                                            let badge = if !rank.is_empty() {
+                                                rank.as_str()
+                                            } else if *creator {
+                                                "dono"
                                             } else {
-                                                colors.window_sub_text_fg
-                                            },
-                                        );
-                                        if resp.clicked() {
-                                            active_tab = idx;
-                                            ui.ctx()
-                                                .data_mut(|d| d.insert_temp(tab_state_id, idx));
-                                        }
-                                    }
-                                });
-                            });
-
-                        ui.add_space(12.0);
-
-                        // Members / Media card (border-radius: 24px)
-                        crate::visual_v2::section_card_frame(&colors, 24).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            if active_tab == 0 {
-                                if let Some(members) = &group_members {
-                                    for online::GroupMember { name, rank, creator, administrator: admin, .. } in members {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(name)
-                                                    .color(colors.window_fg),
+                                                "admin"
+                                            };
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(
+                                                    egui::Align::Center,
+                                                ),
+                                                |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(badge)
+                                                            .size(12.0)
+                                                            .color(
+                                                                colors.window_active_text_fg,
+                                                            ),
+                                                    );
+                                                },
                                             );
-                                            if *creator || *admin || !rank.is_empty() {
-                                                let badge = if !rank.is_empty() {
-                                                    rank.as_str()
-                                                } else if *creator {
-                                                    "dono"
-                                                } else {
-                                                    "admin"
-                                                };
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(badge)
-                                                                .size(12.0)
-                                                                .color(
-                                                                    colors.window_active_text_fg,
-                                                                ),
-                                                        );
-                                                    },
-                                                );
-                                            }
-                                        });
-                                        ui.add_space(4.0);
-                                    }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
                                 }
-                            } else {
-                                self.shared_media_section(ui, dialog.id, colors, true);
-                            }
-                        });
+                            });
+                        }
                     });
                 if let Some(members) = group_members {
                     self.group_members.insert(dialog.id, members);
@@ -50049,6 +49973,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn global_search_chat_results_paint_the_chat_list_type_icon() {
+        for v2 in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = crate::cache_chat::tests::make_visual_v2_test_app(&ctx, v2, true);
+            // A local group answers through its dialog row; the rest are global results.
+            app.dialogs = vec![super::folder_fixture_dialog(-1, "group", "Grupo Local", 0, false, false, false, 5)];
+            let found = |id, kind: &str, title: &str, bot| GlobalChatResult {
+                id,
+                kind: kind.into(),
+                title: title.into(),
+                photo_id: None,
+                username: None,
+                members: None,
+                preview: Some("prévia".into()),
+                bot,
+            };
+            app.global_chats = vec![
+                found(-1, "group", "Grupo Local", false),
+                found(-2, "channel", "Canal Global", false),
+                found(3, "user", "Robo Global", true),
+                found(4, "user", "Pessoa Global", false),
+            ];
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 720.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| app.global_chat_rows(ui));
+            });
+            let mut texts = Vec::new();
+            let mut glyphs = Vec::new();
+            for shape in &output.shapes {
+                match &shape.shape {
+                    egui::Shape::Text(text) => texts.push((text.galley.text().to_owned(), text.pos)),
+                    egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                        glyphs.push((mesh.texture_id, mesh.calc_bounds()));
+                    }
+                    _ => {}
+                }
+            }
+            let icon_before = |title: &str| {
+                let (_, pos) = texts.iter().find(|(text, _)| text == title).expect(title);
+                glyphs
+                    .iter()
+                    .find(|(_, r)| {
+                        r.width() <= 16.0
+                            && r.right() <= pos.x
+                            && pos.x - r.right() < 10.0
+                            && (r.center().y - pos.y).abs() < 20.0
+                    })
+                    .map(|(id, _)| *id)
+            };
+            let group = icon_before("Grupo Local").unwrap_or_else(|| panic!("v2={v2}: group icon"));
+            let channel = icon_before("Canal Global").unwrap_or_else(|| panic!("v2={v2}: channel icon"));
+            let bot = icon_before("Robo Global").unwrap_or_else(|| panic!("v2={v2}: bot icon"));
+            assert!(group != channel && channel != bot && group != bot, "v2={v2}: distinct glyphs");
+            assert!(icon_before("Pessoa Global").is_none(), "v2={v2}: plain user has no icon");
+        }
+    }
+
     /// Picks "Silenciar por…" from the open mute submenu, then "8 horas" in the box.
     fn mute_for_eight_hours(list: &mut ChatListMenuDriver, menu: &[(String, Pos2)], peer: i64, v2: bool) {
         let submenu = list.hover(painted(menu, "Silenciar notificações").expect("mute row"));
@@ -51782,6 +51767,7 @@ mod attachment_caption_tests {
                 username: Some("canalpublico".into()),
                 members: Some(10),
                 joinable: true,
+                bot: false,
             }) }).unwrap();
             d.app.receive(&d.ctx);
             d.frames(3);
@@ -51808,7 +51794,7 @@ mod attachment_caption_tests {
             photo_id: None,
             username: Some("pessoa".into()),
             members: None,
-            joinable: false,
+            joinable: false, bot: false,
         }) }).unwrap();
         d.app.receive(&d.ctx);
         assert!(d.app.dialogs.iter().find(|dialog| dialog.id == 991_234).unwrap().can_send_text);
@@ -51845,7 +51831,7 @@ mod attachment_caption_tests {
             photo_id: None,
             username: None,
             members: Some(12),
-            joinable: false,
+            joinable: false, bot: false,
         }))).unwrap();
         d.app.receive(&d.ctx);
         assert!(d.app.invite_prompt.is_none());
@@ -51862,7 +51848,7 @@ mod attachment_caption_tests {
             photo_id: None,
             username: None,
             members: Some(3),
-            joinable: false,
+            joinable: false, bot: false,
         })) }).unwrap();
         d.app.receive(&d.ctx);
         assert_eq!(d.app.peer, Some(-1_008_887));
@@ -52196,6 +52182,50 @@ mod info_media_page_tests {
                 assert!(find(&texts, "12 fotos").is_some(), "{label}: profile not back");
                 frame(&mut app, key());
                 assert!(!app.info_modal, "{label}: second Esc must close the profile");
+            }
+        }
+    }
+
+    #[test]
+    fn group_profile_lists_media_counts_then_members_without_media_tabs() {
+        for visual_v2 in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
+            app.connected = false;
+            app.dialogs = vec![folder_fixture_dialog(7, "group", "Grupo", 0, false, false, true, 0)];
+            app.peer = Some(7);
+            app.info_modal = true;
+            app.media_counts.insert(7, vec![("video".to_owned(), 4)]);
+            app.group_members.insert(7, vec![online::GroupMember {
+                id: -9101,
+                name: "Membro Um".into(),
+                username: String::new(),
+                rank: String::new(),
+                administrator: false,
+                creator: false,
+                is_self: false,
+                photo_id: None,
+                presence: rustgram_core::store::chats::Presence { kind: "recently", at: 0 },
+            }]);
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 900.0))),
+                    ..Default::default()
+                }, |ui| app.info_modal_layer(ui.ctx()));
+                out.textures_delta.clear();
+                texts = out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+            }
+            let at = |label: &str| texts.iter().find(|(text, _)| text == label).map(|(_, pos)| *pos);
+            let videos = at("4 vídeos").unwrap_or_else(|| panic!("v2={visual_v2}: media row {texts:?}"));
+            let member = at("Membro Um").unwrap_or_else(|| panic!("v2={visual_v2}: member {texts:?}"));
+            assert!(member.y > videos.y, "v2={visual_v2}: members follow the media list");
+            for tab in ["Mídia", "Membros", "Mídia compartilhada", "Vídeos 4", "Fixadas"] {
+                assert!(at(tab).is_none(), "v2={visual_v2}: duplicate media tab {tab:?}");
             }
         }
     }
