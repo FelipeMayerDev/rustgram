@@ -2257,6 +2257,8 @@ pub struct PeerInfo {
     #[serde(default)]
     pub can_pin_messages: Option<bool>,
     pub verified: bool,
+    #[serde(default)]
+    pub blocked: bool,
     /// Shared media, files and links in the chat, non-zero counts only.
     pub media: Vec<MediaCount>,
 }
@@ -2391,6 +2393,7 @@ async fn peer_info_impl(
             let tl::enums::users::UserFull::Full(full) = handles.client.invoke(&request).await?;
             let tl::enums::UserFull::Full(user) = full.full_user;
             extra.muted = is_muted(&user.notify_settings);
+            extra.blocked = user.blocked;
             extra.common_chats = (user.common_chats_count > 0).then_some(user.common_chats_count);
             extra.birthday = user.birthday.map(|tl::enums::Birthday::Birthday(day)| match day.year {
                 Some(year) => format!("{:02}.{:02}.{year}", day.day, day.month),
@@ -2497,6 +2500,7 @@ async fn peer_info_impl(
         },
         can_pin_messages: peer_pin_messages_permission(&peer, unix_now()),
         verified: summary.verified,
+        blocked: extra.blocked,
         media,
     })
 }
@@ -2677,6 +2681,7 @@ struct Extra {
     common_chats: Option<i32>,
     invite_link: Option<String>,
     muted: bool,
+    blocked: bool,
 }
 
 /// Basic groups that were upgraded to a supergroup, deleted, or left stay in
@@ -3123,6 +3128,40 @@ pub async fn unblock_user(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
         Err(UiError::new(
             "UNBLOCK_FAILED",
             "Telegram did not unblock this user",
+        ))
+    }
+}
+
+/// Blocks or unblocks one user (tdesktop's profile/chat-menu action).
+pub async fn set_user_blocked(tg: &Telegram, peer_id: i64, blocked: bool) -> Result<(), UiError> {
+    if peer_id <= 0 {
+        return Err(UiError::new("PEER_NOT_USER", "blocked peer is not a user"));
+    }
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let done = if blocked {
+        handles
+            .client
+            .invoke(&tl::functions::contacts::Block {
+                my_stories_from: false,
+                id: (&peer).into(),
+            })
+            .await?
+    } else {
+        handles
+            .client
+            .invoke(&tl::functions::contacts::Unblock {
+                my_stories_from: false,
+                id: (&peer).into(),
+            })
+            .await?
+    };
+    if done {
+        Ok(())
+    } else {
+        Err(UiError::new(
+            "BLOCK_FAILED",
+            "Telegram did not change the block state",
         ))
     }
 }
