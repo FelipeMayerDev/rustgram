@@ -14,14 +14,22 @@ pub struct BackendStatus {
 }
 
 pub fn backend_status() -> BackendStatus {
-    #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+    #[cfg(all(
+        feature = "native-tgcalls",
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
     {
         BackendStatus {
             available: true,
             reason: None,
         }
     }
-    #[cfg(not(all(feature = "native-tgcalls", target_os = "linux")))]
+    #[cfg(not(all(
+        feature = "native-tgcalls",
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )))]
     {
         BackendStatus {
             available: false,
@@ -106,7 +114,11 @@ impl std::error::Error for EngineError {}
 pub struct VoiceEngine {
     events: Option<Receiver<EngineEvent>>,
     event_tx: Sender<EngineEvent>,
-    #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+    #[cfg(all(
+        feature = "native-tgcalls",
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
     native: NativeEngine,
     started: bool,
 }
@@ -122,12 +134,20 @@ impl VoiceEngine {
             ));
         }
         let (event_tx, events) = mpsc::channel();
-        #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+        #[cfg(all(
+            feature = "native-tgcalls",
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        ))]
         let native = NativeEngine::new(event_tx.clone())?;
         Ok(Self {
             events: Some(events),
             event_tx,
-            #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+            #[cfg(all(
+                feature = "native-tgcalls",
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "windows")
+            ))]
             native,
             started: false,
         })
@@ -146,7 +166,11 @@ impl VoiceEngine {
         if config.version.is_empty() {
             return Err(EngineError::InvalidConfig("version must not be empty"));
         }
-        #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+        #[cfg(all(
+            feature = "native-tgcalls",
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        ))]
         self.native.start(&config)?;
         self.started = true;
         let _ = self
@@ -159,9 +183,17 @@ impl VoiceEngine {
         if !self.started {
             return Err(EngineError::NotStarted);
         }
-        #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+        #[cfg(all(
+            feature = "native-tgcalls",
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        ))]
         self.native.send_signaling(data)?;
-        #[cfg(not(all(feature = "native-tgcalls", target_os = "linux")))]
+        #[cfg(not(all(
+            feature = "native-tgcalls",
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )))]
         let _ = data;
         Ok(())
     }
@@ -170,16 +202,28 @@ impl VoiceEngine {
         if !self.started {
             return Err(EngineError::NotStarted);
         }
-        #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+        #[cfg(all(
+            feature = "native-tgcalls",
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        ))]
         self.native.set_muted(muted)?;
-        #[cfg(not(all(feature = "native-tgcalls", target_os = "linux")))]
+        #[cfg(not(all(
+            feature = "native-tgcalls",
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        )))]
         let _ = muted;
         Ok(())
     }
 
     pub fn shutdown(&mut self) -> Result<(), EngineError> {
         if self.started {
-            #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+            #[cfg(all(
+                feature = "native-tgcalls",
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "windows")
+            ))]
             self.native.shutdown()?;
             self.started = false;
             let _ = self.event_tx.send(EngineEvent::State(EngineState::Stopped));
@@ -194,7 +238,11 @@ impl Drop for VoiceEngine {
     }
 }
 
-#[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+#[cfg(all(
+    feature = "native-tgcalls",
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 mod ffi {
     use std::ffi::c_void;
     unsafe extern "C" {
@@ -240,14 +288,22 @@ mod ffi {
     }
 }
 
-#[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+#[cfg(all(
+    feature = "native-tgcalls",
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 struct NativeEngine {
     handle: *mut std::ffi::c_void,
     context: *mut std::ffi::c_void,
     _event_tx: Sender<EngineEvent>,
 }
 
-#[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+#[cfg(all(
+    feature = "native-tgcalls",
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 impl NativeEngine {
     fn new(event_tx: Sender<EngineEvent>) -> Result<Self, EngineError> {
         use std::ffi::c_void;
@@ -331,7 +387,11 @@ impl NativeEngine {
         Ok(())
     }
 }
-#[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+#[cfg(all(
+    feature = "native-tgcalls",
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 impl Drop for NativeEngine {
     fn drop(&mut self) {
         unsafe {
@@ -340,7 +400,11 @@ impl Drop for NativeEngine {
         }
     }
 }
-#[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+#[cfg(all(
+    feature = "native-tgcalls",
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 fn native_result(code: i32) -> Result<(), EngineError> {
     if code == 0 {
         Ok(())
@@ -350,7 +414,11 @@ fn native_result(code: i32) -> Result<(), EngineError> {
         )))
     }
 }
-#[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+#[cfg(all(
+    feature = "native-tgcalls",
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
 extern "C" fn native_event(
     ctx: *mut std::ffi::c_void,
     kind: i32,
@@ -383,12 +451,29 @@ extern "C" fn native_event(
 mod tests {
     use super::*;
     #[test]
+    #[cfg(not(all(
+        feature = "native-tgcalls",
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )))]
     fn unbuilt_native_backend_is_reported_unavailable() {
         assert!(!backend_status().available);
         assert!(matches!(
             VoiceEngine::new(),
             Err(EngineError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    #[cfg(all(
+        feature = "native-tgcalls",
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    fn native_bridge_can_be_created_and_dropped_without_starting_audio() {
+        assert!(backend_status().available);
+        let engine = VoiceEngine::new().expect("native bridge is linked");
+        drop(engine);
     }
     #[test]
     fn endpoint_kind_codes_stay_stable() {
