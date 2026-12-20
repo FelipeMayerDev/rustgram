@@ -2310,7 +2310,8 @@ const EDIT_TIME_LIMIT_SECS: i64 = 172_800;
 /// tdesktop's `HistoryItem::allowsEdit`: an own, sent, non-forwarded message
 /// within the 48 h window, unless the chat edits indefinitely (Saved
 /// Messages, broadcast channels). Formatted text stays out: the edit path
-/// re-parses markup.
+/// re-parses markup. Links, mentions and the like are fine: the server
+/// detects those again from the plain text.
 fn edit_available(row: &MessageRow, indefinite: bool, now: i64) -> bool {
     // In Saved Messages `forward_id` may hold the account itself.
     let forwarded =
@@ -2318,7 +2319,9 @@ fn edit_available(row: &MessageRow, indefinite: bool, now: i64) -> bool {
     row.outgoing
         && !row.send_state.is_transient()
         && !forwarded
-        && row.entities.is_empty()
+        && row.entities.iter().all(|e| {
+            matches!(e.kind.as_str(), "url" | "mention" | "hashtag" | "email" | "phone" | "command")
+        })
         && (row.kind == "text" || editable_caption(row))
         && (indefinite || now - row.date < EDIT_TIME_LIMIT_SECS)
 }
@@ -53850,6 +53853,13 @@ mod message_edit_rule_tests {
         let mut pending = own.clone();
         pending.send_state = SendState::Pending;
         assert!(!edit_available(&pending, false, now), "still sending");
+
+        let entity = |kind: &str| rustgram_core::store::chats::Entity { kind: kind.into(), offset: 0, length: 2, target: None };
+        let mut link = own.clone();
+        link.entities = vec![entity("url")];
+        assert!(edit_available(&link, false, now), "a bare link the server re-detects");
+        link.entities.push(entity("bold"));
+        assert!(!edit_available(&link, false, now), "formatting the edit would lose");
 
         let mut sticker = own;
         sticker.kind = "sticker".into();
