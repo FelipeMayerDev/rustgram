@@ -16103,6 +16103,7 @@ impl CacheChat {
                     can_manage: false,
                     can_pin_messages: Some(false),
                     can_delete_messages: None,
+                    can_change_info: None,
                     slowmode_seconds: None,
                     slowmode_next_send_date: None,
                     verified: false,
@@ -16521,6 +16522,7 @@ impl CacheChat {
                     can_manage: false,
                     can_pin_messages: None,
                     can_delete_messages: None,
+                    can_change_info: None,
                     slowmode_seconds: None,
                     slowmode_next_send_date: None,
                     verified: true,
@@ -38082,6 +38084,16 @@ impl CacheChat {
                 self.show_peer_info(can_open_info, false);
                 ui.close();
             }
+        }
+        // tdesktop's addManageChat, right after the info item (also in the profile's ⋮).
+        if self.peer_info.get(&dialog.id).and_then(|info| info.can_change_info) == Some(true) {
+            let label = if dialog.kind == "channel" { "Gerenciar canal" } else { "Gerenciar grupo" };
+            if drawer_row(ui, "cm-manage", Icon::Settings, label, true, None, false, 1.0, None).clicked() {
+                self.open_manage_chat(dialog.id);
+                ui.close();
+            }
+        }
+        if header_info.is_some() {
             if can_create_poll(dialog) {
                 let enabled = self.connected && self.sending.is_none() && !matches!(self.composing, Some((_, true)));
                 if drawer_row(ui, "cm-poll", Icon::Poll, "Criar enquete", enabled, None, false, 1.0, None).clicked() {
@@ -46809,6 +46821,7 @@ mod tests {
                     can_manage: false,
                     can_pin_messages: None,
                     can_delete_messages: None,
+                    can_change_info: None,
                     slowmode_seconds: None,
                     slowmode_next_send_date: None,
                     verified: false,
@@ -46975,6 +46988,7 @@ mod tests {
             can_manage: false,
             can_pin_messages: None,
             can_delete_messages: None,
+            can_change_info: None,
             slowmode_seconds: None,
             slowmode_next_send_date: None,
             verified: false,
@@ -52951,6 +52965,72 @@ mod info_media_page_tests {
         app.manage_save(); assert!(requests.try_recv().is_err());
         app.manage_chat.as_mut().unwrap().title = "Outro".into(); app.manage_save();
         assert!(matches!(requests.try_recv(), Ok(Request::ManageSaveInfo { peer: p, title: Some(ref t), about: None }) if p == peer && t == "Outro"));
+    }
+
+    #[test]
+    fn manage_menu_item_needs_change_info_and_opens_the_box() {
+        for v2 in [false, true] {
+            for (kind, label) in [("supergroup", "Gerenciar grupo"), ("channel", "Gerenciar canal")] {
+                for header_info in [Some(true), None] {
+                    let ctx = egui::Context::default();
+                    ctx.global_style_mut(|style| style.animation_time = 0.0);
+                    let mut app = make_visual_v2_test_app(&ctx, v2, true);
+                    let peer = app.peer.unwrap();
+                    let dialog = super::folder_fixture_dialog(peer, kind, "Equipe", 0, false, false, false, 0);
+                    app.connected = true;
+                    let mut info = peer_info_with_online(peer, None);
+                    info.can_manage = true;
+                    info.kind = kind.into();
+                    info.is_group = kind != "channel";
+                    app.peer_info.insert(peer, info);
+                    let mut time = 0.0;
+                    let mut frame = |app: &mut CacheChat, events: Vec<Event>| {
+                        time += 0.05;
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 700.0))),
+                            events, time: Some(time), ..Default::default()
+                        }, |ui| { app.chat_menu_contents(ui, &dialog, header_info); });
+                        out.textures_delta.clear();
+                        out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                            egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                            _ => None,
+                        }).collect::<Vec<_>>()
+                    };
+                    let find = |texts: &[(String, Pos2)], label: &str| texts.iter().find(|(t, _)| t == label).map(|(_, p)| *p);
+                    // Admin without change_info (or rights unknown): no item.
+                    for right in [None, Some(false)] {
+                        app.peer_info.get_mut(&peer).unwrap().can_change_info = right;
+                        assert!(find(&frame(&mut app, vec![]), label).is_none(), "v2={v2} {kind} {header_info:?} {right:?}");
+                    }
+                    app.peer_info.get_mut(&peer).unwrap().can_change_info = Some(true);
+                    let texts = frame(&mut app, vec![]);
+                    let item = find(&texts, label).unwrap_or_else(|| panic!("v2={v2} {kind} {header_info:?}: {label}"));
+                    if header_info.is_some() {
+                        let info_row = find(&texts, "Ver informações do grupo").or_else(|| find(&texts, "Ver informações do canal")).unwrap();
+                        assert!(info_row.y < item.y, "v2={v2}: manage goes right after the info item");
+                    }
+                    let pos = item + vec2(4.0, 6.0);
+                    frame(&mut app, vec![Event::PointerMoved(pos)]);
+                    frame(&mut app, vec![
+                        Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+                        Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+                    ]);
+                    let form = app.manage_chat.as_ref().unwrap_or_else(|| panic!("v2={v2} {kind} {header_info:?}: box not opened"));
+                    assert_eq!(form.channel, kind == "channel");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn manage_empty_name_disables_save() {
+        let (_ctx, mut app, peer, requests) = manage_setup();
+        app.peer_info.get_mut(&peer).unwrap().can_manage = true;
+        app.open_manage_chat(peer);
+        app.manage_chat.as_mut().unwrap().title = "   ".into();
+        assert_eq!(app.manage_chat.as_ref().unwrap().validation_error(), Some("Escreva um nome."));
+        app.manage_save();
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]
