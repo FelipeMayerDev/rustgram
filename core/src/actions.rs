@@ -1626,7 +1626,7 @@ pub async fn send_picker_media_as(
 }
 
 /// Uploads `bytes` to Telegram, reporting progress under `token`.
-async fn upload(
+pub(crate) async fn upload(
     tg: &Telegram,
     handles: &crate::tg::Handles,
     name: &str,

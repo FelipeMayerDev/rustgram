@@ -3329,6 +3329,13 @@ pub(crate) enum Request {
     },
     /// messages.translateText for one message into `to_lang` ("pt"/"en").
     Translate { peer: i64, id: i32, to_lang: String },
+    // Manage box (tdesktop EditPeerInfoBox, "Gerenciar"): requests kept together.
+    ManageSaveInfo { peer: i64, title: Option<String>, about: Option<String> },
+    ManageSetPhoto { peer: i64, remove: bool },
+    ManageRevokeLink(i64),
+    ManageAdmins(i64),
+    ManageDemoteAdmin { peer: i64, user: i64 },
+    ManageRemoveMember { peer: i64, user: i64 },
 }
 
 /// tdesktop's `PeerData::canCreatePolls`: among private chats only Saved
@@ -3507,6 +3514,32 @@ impl ChannelCreator {
             }
         }
         None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ManagePage { Info, Admins, Members }
+
+/// tdesktop's EditPeerInfoBox ("Gerenciar") for a group or channel the account administers.
+struct ManageChat {
+    peer: i64, channel: bool, title: String, about: String, original_title: String, original_about: String,
+    page: ManagePage, admins_requested: bool, waiting: bool, error: Option<String>, confirm_revoke: bool,
+    confirm_remove: Option<(i64, String, bool)>,
+}
+impl ManageChat {
+    fn new(info: &online::PeerInfo) -> Self {
+        Self { peer: info.id, channel: info.kind == "channel" && !info.is_group, title: info.title.clone(), about: info.about.clone(), original_title: info.title.clone(), original_about: info.about.clone(), page: ManagePage::Info, admins_requested: false, waiting: false, error: None, confirm_revoke: false, confirm_remove: None }
+    }
+    fn validation_error(&self) -> Option<&'static str> {
+        if self.title.trim().is_empty() { Some("Escreva um nome.") }
+        else if self.title.trim().chars().count() > 128 { Some("O nome pode ter até 128 caracteres.") }
+        else if self.about.chars().count() > 255 { Some("A descrição pode ter até 255 caracteres.") }
+        else { None }
+    }
+    fn save_request(&self) -> Option<Request> {
+        let title = (self.title.trim() != self.original_title.trim()).then(|| self.title.trim().to_owned());
+        let about = (self.about.trim() != self.original_about.trim()).then(|| self.about.trim().to_owned());
+        (title.is_some() || about.is_some()).then(|| Request::ManageSaveInfo { peer: self.peer, title, about })
     }
 }
 
@@ -4089,6 +4122,10 @@ pub(crate) enum Update {
     Translated { peer: i64, id: i32, result: Result<String, String> },
     /// SLOWMODE_WAIT from a send: seconds until the next send is allowed.
     SlowmodeWait { peer: i64, seconds: u32 },
+    // Manage box results, kept together.
+    ManageSaved { peer: i64, title: Option<String>, about: Option<String>, result: Result<(), String> },
+    ManageDone { peer: i64, result: Result<Option<String>, String> },
+    ManageAdmins(i64, Result<Vec<online::GroupMember>, String>),
 }
 
 #[derive(Clone)]
@@ -7421,6 +7458,12 @@ fn worker(
                 | Request::SetEmojiStatus { .. }
                 | Request::FullImage(_)
                 | Request::ImportContact { .. }
+                | Request::ManageSaveInfo { .. }
+                | Request::ManageSetPhoto { .. }
+                | Request::ManageRevokeLink(_)
+                | Request::ManageAdmins(_)
+                | Request::ManageDemoteAdmin { .. }
+                | Request::ManageRemoveMember { .. }
                 | Request::Translate { .. } => continue,
                 Request::Image { key, original } => Update::Image(
                     key,
@@ -8234,6 +8277,64 @@ fn online_worker(
                         .await
                         .map_err(live_error);
                     sink.publish(Update::Translated { peer, id, result });
+                });
+            }
+            // Manage box arms, kept together.
+            Request::ManageSaveInfo { peer, title, about } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = groups::edit_chat_info(&telegram, peer, title.as_deref(), about.as_deref()).await.map_err(live_error);
+                    sink.publish(Update::ManageSaved { peer, title, about, result });
+                });
+            }
+            Request::ManageSetPhoto { peer, remove } => {
+                let path = if remove { None } else {
+                    let dialog = rfd::AsyncFileDialog::new().set_title("Selecionar foto").add_filter("Imagens", &["jpg", "jpeg", "png"]);
+                    match runtime.block_on(dialog.pick_file()) {
+                        Some(file) => Some(file.path().to_owned()),
+                        None => { sink.publish(Update::ManageDone { peer, result: Ok(None) }); continue; }
+                    }
+                };
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let file = match path {
+                        Some(path) => match std::fs::read(&path) {
+                            Ok(bytes) => Some((path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "photo.jpg".into()), bytes)),
+                            Err(error) => { sink.publish(Update::ManageDone { peer, result: Err(error.to_string()) }); return; }
+                        },
+                        None => None,
+                    };
+                    let result = groups::set_chat_photo(&telegram, peer, file).await.map(|()| None).map_err(live_error);
+                    sink.publish(Update::ManageDone { peer, result });
+                });
+            }
+            Request::ManageRevokeLink(peer) => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = groups::revoke_invite_link(&telegram, peer).await.map(Some).map_err(live_error);
+                    sink.publish(Update::ManageDone { peer, result });
+                });
+            }
+            Request::ManageAdmins(peer) => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = online::group_admins(&telegram, peer).await.map_err(live_error);
+                    sink.publish(Update::ManageAdmins(peer, result));
+                });
+            }
+            Request::ManageDemoteAdmin { peer, user } => {
+                let demote = true;
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = if demote { groups::demote_admin(&telegram, peer, user).await } else { groups::remove_member(&telegram, peer, user).await }.map(|()| None).map_err(live_error);
+                    sink.publish(Update::ManageDone { peer, result });
+                });
+            }
+            Request::ManageRemoveMember { peer, user } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = groups::remove_member(&telegram, peer, user).await.map(|()| None).map_err(live_error);
+                    sink.publish(Update::ManageDone { peer, result });
                 });
             }
             Request::CreateGroup { title, members } => {
@@ -13645,6 +13746,8 @@ pub struct CacheChat {
     group_creator: Option<GroupCreator>,
     /// The drawer's "Novo canal" wizard, when open.
     channel_creator: Option<ChannelCreator>,
+    manage_chat: Option<ManageChat>,
+    manage_admins: HashMap<i64, Vec<online::GroupMember>>,
     group_creator_fixture: bool,
     channel_creator_fixture: bool,
     sending_closed_edit_draft: Option<i64>,
@@ -14522,6 +14625,8 @@ impl CacheChat {
             scheduled_message_fixture,
             group_creator: None,
             channel_creator: None,
+            manage_chat: None,
+            manage_admins: HashMap::new(),
             group_creator_fixture,
             channel_creator_fixture,
             schedule_dialog: None,
@@ -15296,6 +15401,17 @@ impl CacheChat {
                     })
                     .collect(),
             );
+            // `--fixture-manage-chat`: the Manage box over the profile, as an admin.
+            if std::env::args().any(|arg| arg == "--fixture-manage-chat") {
+                if let Some(info) = app.peer_info.get_mut(&peer) {
+                    info.can_manage = true;
+                    info.username = None;
+                    info.about = "Grupo de demonstração do Rustgram.".into();
+                    info.invite_link = Some("https://t.me/+RustgramDemo".into());
+                }
+                app.info_open = true;
+                app.open_manage_chat(peer);
+            }
             app.photo_reactions.insert(
                 peer,
                 ["❤", "🔥", "🗿", "😎", "👻", "👍", "👎", "😢", "😱"]
@@ -17576,6 +17692,35 @@ impl CacheChat {
         self.channel_creator = Some(ChannelCreator::new());
     }
 
+    /// Opens the Manage box; only for peers whose PeerInfo says the account administers them.
+    fn open_manage_chat(&mut self, peer: i64) {
+        if let Some(info) = self.peer_info.get(&peer).filter(|info| info.can_manage) {
+            self.manage_chat = Some(ManageChat::new(info));
+        }
+    }
+    fn manage_send(&mut self, request: Request) {
+        let sent = self.request.send(request).is_ok();
+        if let Some(form) = self.manage_chat.as_mut() {
+            form.waiting = sent;
+            form.error = (!sent).then(|| "Não foi possível enviar.".to_owned());
+        }
+    }
+    fn manage_save(&mut self) {
+        if let Some(request) = self.manage_chat.as_ref().filter(|f| f.validation_error().is_none()).and_then(ManageChat::save_request) {
+            self.manage_send(request);
+        }
+    }
+    fn manage_confirmed(&mut self) {
+        let Some(form) = self.manage_chat.as_mut() else { return };
+        let peer = form.peer;
+        let request = if std::mem::take(&mut form.confirm_revoke) {
+            Request::ManageRevokeLink(peer)
+        } else if let Some((user, _, demote)) = form.confirm_remove.take() {
+            if demote { Request::ManageDemoteAdmin { peer, user } } else { Request::ManageRemoveMember { peer, user } }
+        } else { return };
+        self.manage_send(request);
+    }
+
     /// Shows the chat Telegram just created, tdesktop-style: the row joins
     /// the list on top and the chat opens right away. The real row (photo,
     /// preview, unread) arrives with the next dialog refresh.
@@ -18703,6 +18848,8 @@ impl CacheChat {
         self.shared_media_pending.clear();
         self.shared_media.clear();
         self.group_members.clear();
+        self.manage_chat = None;
+        self.manage_admins.clear();
         self.group_members_requested.clear();
         self.group_members_errors.clear();
         self.forum_topics.clear();
@@ -19280,6 +19427,52 @@ impl CacheChat {
                         peer,
                         crate::stories_viewer::now_secs() + i64::from(seconds),
                     );
+                }
+                // Manage box results, kept together.
+                Update::ManageSaved { peer, title, about, result } => {
+                    if let Some(form) = self.manage_chat.as_mut().filter(|form| form.peer == peer) {
+                        form.waiting = false;
+                        match result {
+                            Err(error) => form.error = Some(error),
+                            Ok(()) => {
+                                form.error = None;
+                                if let Some(title) = title {
+                                    form.original_title = title.clone();
+                                    if let Some(row) = self.dialogs.iter_mut().find(|row| row.id == peer) { row.title = title.clone(); }
+                                    if let Some(info) = self.peer_info.get_mut(&peer) { info.title = title; }
+                                }
+                                if let Some(about) = about {
+                                    form.original_about = about.clone();
+                                    if let Some(info) = self.peer_info.get_mut(&peer) { info.about = about; }
+                                }
+                            }
+                        }
+                    }
+                }
+                Update::ManageDone { peer, result } => {
+                    if let Some(form) = self.manage_chat.as_mut().filter(|form| form.peer == peer) {
+                        form.waiting = false;
+                        match result {
+                            Err(error) => form.error = Some(error),
+                            Ok(link) => {
+                                form.error = None;
+                                if let Some(link) = link && let Some(info) = self.peer_info.get_mut(&peer) { info.invite_link = Some(link); }
+                                self.peer_info_requested.remove(&peer);
+                                self.group_members_requested.remove(&peer);
+                                self.manage_admins.remove(&peer);
+                                form.admins_requested = false;
+                            }
+                        }
+                    }
+                }
+                Update::ManageAdmins(peer, result) => {
+                    match result {
+                        Ok(list) => { self.manage_admins.insert(peer, list); }
+                        Err(error) => {
+                            self.manage_admins.insert(peer, Vec::new());
+                            if let Some(form) = self.manage_chat.as_mut().filter(|form| form.peer == peer) { form.error = Some(error); }
+                        }
+                    }
                 }
                 Update::BlockedUsers(result) => {
                     self.blocked_users_request_sent = false;
@@ -26367,6 +26560,104 @@ impl CacheChat {
         }
     }
 
+    fn manage_chat_window(&mut self, ctx: &egui::Context) {
+        let Some(mut form) = self.manage_chat.take() else { return };
+        let info = self.peer_info.get(&form.peer).cloned();
+        let enabled = self.connected && !self.cache_only && !form.waiting;
+        let mut close = false;
+        let mut send = None::<Request>;
+        if form.page == ManagePage::Admins && !form.admins_requested && !self.manage_admins.contains_key(&form.peer) && self.connected {
+            form.admins_requested = true;
+            let _ = self.request.send(Request::ManageAdmins(form.peer));
+        }
+        if form.page == ManagePage::Members && self.connected && self.group_members_requested.insert(form.peer) {
+            let _ = self.request.send(Request::GroupMembers(form.peer));
+        }
+        let peer = form.peer;
+        let modal = egui::Modal::new(egui::Id::new(("manage-chat", peer))).show(ctx, |ui| {
+            ui.set_width(420.0);
+            match form.page {
+                ManagePage::Info => {
+                    ui.heading(if form.channel { "Gerenciar canal" } else { "Gerenciar grupo" });
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(enabled, egui::Button::new("Alterar foto")).clicked() { send = Some(Request::ManageSetPhoto { peer, remove: false }); }
+                        if ui.add_enabled(enabled && info.as_ref().is_some_and(|i| i.photo_id.is_some()), egui::Button::new("Remover foto")).clicked() { send = Some(Request::ManageSetPhoto { peer, remove: true }); }
+                    });
+                    ui.label("Nome");
+                    ui.add(egui::TextEdit::singleline(&mut form.title).char_limit(128).desired_width(f32::INFINITY));
+                    ui.label("Descrição");
+                    ui.add(egui::TextEdit::multiline(&mut form.about).char_limit(255).desired_rows(3));
+                    ui.add_space(8.0);
+                    if let Some(username) = info.as_ref().and_then(|i| i.username.as_deref()) {
+                        ui.label(format!("t.me/{username}")); ui.weak("Link público");
+                        if ui.button("Copiar").clicked() { ctx.copy_text(format!("https://t.me/{username}")); }
+                    } else if let Some(link) = info.as_ref().and_then(|i| i.invite_link.as_deref()) {
+                        ui.label(link); ui.weak("Link de convite");
+                        ui.horizontal(|ui| {
+                            if ui.button("Copiar").clicked() { ctx.copy_text(link.to_owned()); }
+                            if ui.add_enabled(enabled, egui::Button::new("Revogar")).clicked() { form.confirm_revoke = true; }
+                        });
+                    } else if ui.add_enabled(enabled, egui::Button::new("Criar link de convite")).clicked() { send = Some(Request::ManageRevokeLink(peer)); }
+                    ui.separator();
+                    if ui.button("Administradores").clicked() { form.page = ManagePage::Admins; }
+                    if ui.button(if form.channel { "Inscritos" } else { "Membros" }).clicked() { form.page = ManagePage::Members; }
+                }
+                ManagePage::Admins | ManagePage::Members => {
+                    if ui.button("← Voltar").clicked() { form.page = ManagePage::Info; }
+                    let admins = form.page == ManagePage::Admins;
+                    let heading = if admins { "Administradores" } else if form.channel { "Inscritos" } else { "Membros" };
+                    ui.heading(heading);
+                    let rows = if admins { self.manage_admins.get(&peer) } else { self.group_members.get(&peer) };
+                    if rows.is_none() { ui.spinner(); }
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        if let Some(rows) = rows {
+                            for member in rows {
+                                ui.horizontal(|ui| {
+                                    ui.label(&member.name);
+                                    ui.weak(if !member.rank.is_empty() { member.rank.as_str() } else if member.creator { "Criador" } else { "Administrador" });
+                                    if ui.add_enabled(enabled && !member.creator && !member.is_self, egui::Button::new(if admins { "Remover" } else if form.channel { "Remover do canal" } else { "Remover do grupo" })).clicked() {
+                                        form.confirm_remove = Some((member.id, member.name.clone(), admins));
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    if !admins { ui.weak("A lista mostra os primeiros 100 membros."); }
+                }
+            }
+            if let Some(error) = form.validation_error() { ui.colored_label(crate::theme::current(ui.ctx()).colors.attention_button_fg, error); }
+            if let Some(error) = &form.error { ui.colored_label(crate::theme::current(ui.ctx()).colors.attention_button_fg, error); }
+            if !self.connected { ui.weak("Conecte-se para gerenciar."); }
+            ui.horizontal(|ui| {
+                if ui.button("Fechar").clicked() { close = true; }
+                if form.page == ManagePage::Info {
+                    let request = form.save_request();
+                    if ui.add_enabled(enabled && form.validation_error().is_none() && request.is_some(), egui::Button::new(if form.waiting { "Salvando…" } else { "Salvar" })).clicked() { send = request; }
+                }
+            });
+        });
+        if modal.should_close() && !form.waiting { close = true; }
+        if !close { self.manage_chat = Some(form); }
+        if let Some(request) = send { self.manage_send(request); }
+        let pending = self.manage_chat.as_ref().map(|f| (f.confirm_revoke, f.confirm_remove.clone(), f.channel));
+        if let Some((revoke, removal, channel)) = pending {
+            if revoke || removal.is_some() {
+                let (title, description, confirm_label) = if revoke { ("Revogar link", "O link atual deixará de funcionar e um novo será criado.".to_owned(), "Revogar") }
+                else if let Some((_, name, true)) = &removal { ("Remover administrador", format!("Remover {name} dos administradores?"), "Remover") }
+                else if let Some((_, name, false)) = &removal { ("Remover membro", format!("Remover {name} {}?", if channel { "do canal" } else { "do grupo" }), "Remover") }
+                else { return };
+                let response = crate::confirmation_dialog::show(ctx, "manage-chat-confirm", crate::confirmation_dialog::ConfirmationDialog {
+                    title, description: &description, destructive: true, confirm_enabled: true, warning: None, note: None, checkbox: None, cancel_label: "Cancelar", confirm_label,
+                });
+                match response {
+                    crate::confirmation_dialog::Response::Confirmed => self.manage_confirmed(),
+                    crate::confirmation_dialog::Response::Cancelled | crate::confirmation_dialog::Response::Dismissed => if let Some(form) = self.manage_chat.as_mut() { form.confirm_revoke = false; form.confirm_remove = None; },
+                    crate::confirmation_dialog::Response::Open => {}
+                }
+            }
+        }
+    }
+
     fn schedule_message_window(&mut self, ctx: &egui::Context) {
         let Some(mut schedule) = self.schedule_dialog.take() else {
             return;
@@ -26976,6 +27267,7 @@ impl CacheChat {
         self.pinned_list_panel(ctx);
         self.group_creator_window(ctx);
         self.channel_creator_window(ctx);
+        self.manage_chat_window(ctx);
         if let Some(confirm) = self.confirm_delete.clone() {
             let ConfirmDelete {
                 peer,
@@ -37828,9 +38120,9 @@ impl CacheChat {
         let group_like = has_members || channel || dialog.kind == "group";
         let mut info_menu_open = self.info_menu_open && !close_clicked;
         if let Some(response) = middle_clicked.as_ref() {
-            if (group_like && !can_manage)
-                || (!group_like && response.rect.left() < ui.max_rect().center().x)
-            {
+            if group_like && can_manage {
+                self.open_manage_chat(dialog.id);
+            } else if group_like || response.rect.left() < ui.max_rect().center().x {
                 self.info_open = false;
                 self.info_modal = false;
                 info_menu_open = false;
@@ -38087,6 +38379,7 @@ impl CacheChat {
                             resp.clicked()
                         };
 
+                        let can_manage = self.peer_info.get(&dialog.id).is_some_and(|info| info.can_manage);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = card_gap;
                             let mute_label = if dialog.muted { "Ativar" } else { "Silenciar" };
@@ -38097,7 +38390,9 @@ impl CacheChat {
                                     mute_until: if dialog.muted { 0 } else { i32::MAX },
                                 });
                             }
-                            if action_card(ui, Icon::Search, "Buscar") {
+                            if can_manage {
+                                if action_card(ui, Icon::Settings, "Gerenciar") { self.open_manage_chat(dialog.id); }
+                            } else if action_card(ui, Icon::Search, "Buscar") {
                                 self.info_modal = false;
                                 self.info_open = false;
                                 self.open_message_search();
@@ -48763,6 +49058,90 @@ mod info_media_page_tests {
                 assert!(texts.iter().any(|text| text == "1:15"), "{texts:?}");
             }
         }
+    }
+
+
+    fn manage_setup() -> (egui::Context, CacheChat, i64, mpsc::Receiver<Request>) {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let peer = app.peer.unwrap();
+        let (tx, requests) = mpsc::channel(); app.request = tx;
+        let (_updates, rx) = mpsc::channel(); app.updates = rx;
+        app.connected = true;
+        let mut info = peer_info_with_online(peer, None);
+        info.title = "Grupo".into(); info.about = "Sobre".into();
+        app.peer_info.insert(peer, info);
+        (ctx, app, peer, requests)
+    }
+
+    #[test]
+    fn manage_opens_only_when_can_manage() {
+        let (ctx, mut app, peer, _) = manage_setup();
+        app.open_manage_chat(peer);
+        assert!(app.manage_chat.is_none());
+        app.peer_info.get_mut(&peer).unwrap().can_manage = true;
+        app.open_manage_chat(peer);
+        assert_eq!(app.manage_chat.as_ref().unwrap().title, "Grupo");
+    }
+
+    #[test]
+    fn manage_save_sends_only_changed_fields() {
+        let (_ctx, mut app, peer, requests) = manage_setup();
+        app.peer_info.get_mut(&peer).unwrap().can_manage = true;
+        app.open_manage_chat(peer); app.manage_save();
+        assert!(requests.try_recv().is_err());
+        app.manage_chat.as_mut().unwrap().about = "Nova".into();
+        app.manage_save();
+        assert!(matches!(requests.try_recv(), Ok(Request::ManageSaveInfo { peer: p, title: None, about: Some(ref a) }) if p == peer && a == "Nova"));
+        assert!(app.manage_chat.as_ref().unwrap().waiting);
+        let (tx, rx) = mpsc::channel(); app.updates = rx;
+        tx.send(Update::ManageSaved { peer, title: None, about: Some("Nova".into()), result: Ok(()) }).unwrap();
+        let ctx = egui::Context::default(); app.receive(&ctx);
+        assert_eq!(app.manage_chat.as_ref().unwrap().original_about, "Nova");
+        assert!(!app.manage_chat.as_ref().unwrap().waiting);
+        assert_eq!(app.peer_info[&peer].about, "Nova");
+        app.manage_save(); assert!(requests.try_recv().is_err());
+        app.manage_chat.as_mut().unwrap().title = "Outro".into(); app.manage_save();
+        assert!(matches!(requests.try_recv(), Ok(Request::ManageSaveInfo { peer: p, title: Some(ref t), about: None }) if p == peer && t == "Outro"));
+    }
+
+    #[test]
+    fn manage_revoke_link_confirms_then_updates_link() {
+        let (ctx, mut app, peer, requests) = manage_setup();
+        app.peer_info.get_mut(&peer).unwrap().can_manage = true; app.open_manage_chat(peer);
+        app.manage_chat.as_mut().unwrap().confirm_revoke = true;
+        assert!(requests.try_recv().is_err()); app.manage_confirmed();
+        assert!(matches!(requests.try_recv(), Ok(Request::ManageRevokeLink(p)) if p == peer));
+        let (tx, rx) = mpsc::channel(); app.updates = rx;
+        tx.send(Update::ManageDone { peer, result: Ok(Some("https://t.me/+new".into())) }).unwrap();
+        app.receive(&ctx);
+        assert_eq!(app.peer_info[&peer].invite_link.as_deref(), Some("https://t.me/+new"));
+        assert!(!app.manage_chat.as_ref().unwrap().waiting);
+    }
+
+
+    #[test]
+    fn manage_remove_member_asks_confirmation_first() {
+        let (ctx, mut app, peer, requests) = manage_setup();
+        app.peer_info.get_mut(&peer).unwrap().can_manage = true;
+        app.open_manage_chat(peer);
+        {
+            let form = app.manage_chat.as_mut().unwrap();
+            form.page = ManagePage::Members;
+            form.confirm_remove = Some((-8101, "Participante 2".into(), false));
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.manage_chat_window(ui.ctx()));
+        out.textures_delta.clear();
+        let queued: Vec<_> = requests.try_iter().collect();
+        assert!(queued.iter().any(|r| matches!(r, Request::GroupMembers(_))));
+        assert!(!queued.iter().any(|r| matches!(r, Request::ManageRemoveMember { .. })));
+        app.manage_confirmed();
+        assert!(matches!(requests.try_recv(), Ok(Request::ManageRemoveMember { peer: p, user: -8101 }) if p == peer));
+        let form = app.manage_chat.as_mut().unwrap();
+        form.waiting = false;
+        form.confirm_remove = Some((-8102, "Admin".into(), true));
+        app.manage_confirmed();
+        assert!(matches!(requests.try_recv(), Ok(Request::ManageDemoteAdmin { peer: p, user: -8102 }) if p == peer));
     }
 }
 

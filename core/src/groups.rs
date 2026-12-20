@@ -1,10 +1,10 @@
 //! Creating the peer-to-many chats from the drawer: basic groups
 //! (`messages.createChat`) and channels (`channels.createChannel`). Member
-//! management afterwards (invites, permissions, edits) is not here yet.
+//! Member management: editing info, photo, invite link, admins and members (the Manage box).
 
 use grammers_client::tl;
-use grammers_session::types::{PeerId, PeerInfo};
 use grammers_session::Session;
+use grammers_session::types::{PeerId, PeerInfo, PeerKind};
 
 use crate::chats::{dialog_id, resolve_peer};
 use crate::error::UiError;
@@ -120,4 +120,126 @@ pub async fn create_channel(
         handles.client.invoke(&request).await?;
     }
     Ok(peer.into())
+}
+
+/// Saves the Manage box's changed fields only: title and description.
+pub async fn edit_chat_info(
+    tg: &Telegram,
+    peer_id: i64,
+    title: Option<&str>,
+    about: Option<&str>,
+) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    if let Some(title) = title {
+        if peer.id.kind() == PeerKind::Channel {
+            handles
+                .client
+                .invoke(&tl::functions::channels::EditTitle {
+                    channel: (&peer).into(),
+                    title: title.to_owned(),
+                })
+                .await?;
+        } else {
+            handles
+                .client
+                .invoke(&tl::functions::messages::EditChatTitle {
+                    chat_id: peer.id.bare_id().unwrap_or_default(),
+                    title: title.to_owned(),
+                })
+                .await?;
+        }
+    }
+    if let Some(about) = about {
+        handles
+            .client
+            .invoke(&tl::functions::messages::EditChatAbout {
+                peer: (&peer).into(),
+                about: about.to_owned(),
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Sets or removes the chat photo.
+pub async fn set_chat_photo(
+    tg: &Telegram,
+    peer_id: i64,
+    file: Option<(String, Vec<u8>)>,
+) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let photo: tl::enums::InputChatPhoto = match file {
+        Some((name, bytes)) => tl::types::InputChatUploadedPhoto {
+            file: Some(
+                crate::actions::upload(tg, &handles, &name, "manage-chat-photo", bytes)
+                    .await?
+                    .raw,
+            ),
+            video: None,
+            video_start_ts: None,
+            video_emoji_markup: None,
+        }
+        .into(),
+        None => tl::enums::InputChatPhoto::Empty,
+    };
+    if peer.id.kind() == PeerKind::Channel {
+        handles
+            .client
+            .invoke(&tl::functions::channels::EditPhoto {
+                channel: (&peer).into(),
+                photo,
+            })
+            .await?;
+    } else {
+        handles
+            .client
+            .invoke(&tl::functions::messages::EditChatPhoto {
+                chat_id: peer.id.bare_id().unwrap_or_default(),
+                photo,
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Revokes the primary link (or creates one) and returns the new link.
+pub async fn revoke_invite_link(tg: &Telegram, peer_id: i64) -> Result<String, UiError> {
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let request = tl::functions::messages::ExportChatInvite {
+        legacy_revoke_permanent: true,
+        request_needed: false,
+        peer: (&peer).into(),
+        expire_date: None,
+        usage_limit: None,
+        title: None,
+        subscription_pricing: None,
+    };
+    match handles.client.invoke(&request).await? {
+        tl::enums::ExportedChatInvite::ChatInviteExported(invite) => Ok(invite.link),
+        _ => Err(UiError::new(
+            "INTERNAL",
+            "Telegram did not return an invite link",
+        )),
+    }
+}
+
+/// Takes admin rights away.
+pub async fn demote_admin(tg: &Telegram, peer_id: i64, user_id: i64) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let user = resolve_peer(&handles, user_id).await?;
+    handles.client.set_admin_rights(peer, user).await?;
+    Ok(())
+}
+
+/// Removes a member.
+pub async fn remove_member(tg: &Telegram, peer_id: i64, user_id: i64) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let user = resolve_peer(&handles, user_id).await?;
+    handles.client.kick_participant(peer, user).await?;
+    Ok(())
 }
