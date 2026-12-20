@@ -3271,6 +3271,8 @@ pub(crate) enum Request {
         first_name: String,
         last_name: String,
     },
+    /// messages.translateText for one message into `to_lang` ("pt"/"en").
+    Translate { peer: i64, id: i32, to_lang: String },
 }
 
 /// tdesktop's `PeerData::canCreatePolls`: among private chats only Saved
@@ -4021,6 +4023,11 @@ pub(crate) enum Update {
     EmojiStatusSet { previous: Option<i64>, result: Result<(), String> },
     /// Result of importing a contact by phone and name.
     ContactImported(Result<actions::Contact, String>),
+    // Translation and slow-mode feedback are handled together for merge clarity.
+    /// Answer to `Request::Translate`.
+    Translated { peer: i64, id: i32, result: Result<String, String> },
+    /// SLOWMODE_WAIT from a send: seconds until the next send is allowed.
+    SlowmodeWait { peer: i64, seconds: u32 },
 }
 
 #[derive(Clone)]
@@ -4503,6 +4510,23 @@ struct ConfirmDelete {
     operation_id: u64,
     waiting: bool,
     chat_epoch: u64,
+}
+
+/// "Tradução" modal: `text` is None while the request is in flight.
+struct Translation {
+    peer: i64,
+    id: i32,
+    text: Option<String>,
+}
+
+/// Only messages with text (or a caption) can be translated.
+fn translatable(row: &MessageRow) -> bool {
+    row.kind != "service" && !row.text.trim().is_empty()
+}
+
+/// tdesktop's slow-mode label on the send button: "m:ss".
+fn slowmode_label(left: i64) -> String {
+    format!("{}:{:02}", left / 60, left % 60)
 }
 
 struct DialogTyping {
@@ -7312,7 +7336,8 @@ fn worker(
                 | Request::EmojiStatuses
                 | Request::SetEmojiStatus { .. }
                 | Request::FullImage(_)
-                | Request::ImportContact { .. } => continue,
+                | Request::ImportContact { .. }
+                | Request::Translate { .. } => continue,
                 Request::Image { key, original } => Update::Image(
                     key,
                     profile
@@ -7387,6 +7412,10 @@ fn live_error(error: rustgram_core::error::UiError) -> String {
             "O outro cliente está usando esta sessão. Feche-o e clique em Conectar.".into()
         }
         "LOCKED" => "Este perfil está protegido. Abra-o no cliente Rustgram.".into(),
+        "SLOWMODE_WAIT" => format!(
+            "Modo lento ativo. Aguarde {} s.",
+            error.wait_seconds.unwrap_or(1)
+        ),
         _ => error.message,
     }
 }
@@ -8112,6 +8141,17 @@ fn online_worker(
                     sink.publish(Update::ContactImported(result));
                 });
             }
+            // Translation RPC result is grouped with its request variant above.
+            Request::Translate { peer, id, to_lang } => {
+                let sink = sink.clone();
+                let telegram = telegram.clone();
+                runtime.spawn(async move {
+                    let result = actions::translate_message(&telegram, peer, id, &to_lang)
+                        .await
+                        .map_err(live_error);
+                    sink.publish(Update::Translated { peer, id, result });
+                });
+            }
             Request::CreateGroup { title, members } => {
                 let result = runtime
                     .block_on(groups::create_group(&telegram, &title, &members))
@@ -8358,15 +8398,18 @@ fn online_worker(
                 schedule_date,
                 send_as_id,
                 silent,
-            } => sink.publish(Update::Sent {
-                peer,
-                result: runtime
-                    .block_on(online::send_message(
-                        &telegram, peer, &text, reply, schedule_date, send_as_id, silent,
-                    ))
-                    .map(Some)
-                    .map_err(live_error),
-            }),
+            } => {
+                let result = runtime.block_on(online::send_message(
+                    &telegram, peer, &text, reply, schedule_date, send_as_id, silent,
+                ));
+                if let Err(error) = &result
+                    && error.code == "SLOWMODE_WAIT"
+                    && let Some(seconds) = error.wait_seconds
+                {
+                    sink.publish(Update::SlowmodeWait { peer, seconds });
+                }
+                sink.publish(Update::Sent { peer, result: result.map(Some).map_err(live_error) });
+            }
             Request::SendPoll {
                 peer,
                 question,
@@ -13177,6 +13220,9 @@ pub struct CacheChat {
     /// tdesktop only offers the "Aa" transcribe chip to Premium accounts.
     self_premium: bool,
     peer_info_errors: HashMap<i64, String>,
+    translation: Option<Translation>,
+    /// Unix time when slow mode lets each peer send again.
+    slowmode_until: HashMap<i64, i64>,
     info_media_tab: SharedMediaTab,
     /// The shared-media section opened from a row of the info panel.
     info_media_page: Option<SharedMediaTab>,
@@ -14307,6 +14353,8 @@ impl CacheChat {
             transcript_open: None,
             self_premium: false,
             peer_info_errors: HashMap::new(),
+            translation: None,
+            slowmode_until: HashMap::new(),
             info_media_tab: SharedMediaTab::default(),
             info_media_page: None,
             info_menu_anchor: None,
@@ -15085,6 +15133,8 @@ impl CacheChat {
                     muted: false,
                     can_manage: false,
                     can_pin_messages: Some(false),
+                    slowmode_seconds: None,
+                    slowmode_next_send_date: None,
                     verified: false,
                     blocked: false,
                     media: Vec::new(),
@@ -15488,6 +15538,8 @@ impl CacheChat {
                     muted: false,
                     can_manage: false,
                     can_pin_messages: None,
+                    slowmode_seconds: None,
+                    slowmode_next_send_date: None,
                     verified: true,
                     blocked: false,
                     media: Vec::new(),
@@ -19035,6 +19087,28 @@ impl CacheChat {
                         self.notify(error);
                     }
                 },
+                // Translation results and slow-mode waits form one feature block.
+                Update::Translated { peer, id, result } => {
+                    if self.translation.as_ref().is_some_and(|t| t.peer == peer && t.id == id) {
+                        match result {
+                            Ok(text) => {
+                                if let Some(t) = self.translation.as_mut() {
+                                    t.text = Some(text);
+                                }
+                            }
+                            Err(error) => {
+                                self.translation = None;
+                                self.error = Some(format!("Falha ao traduzir: {error}"));
+                            }
+                        }
+                    }
+                }
+                Update::SlowmodeWait { peer, seconds } => {
+                    self.slowmode_until.insert(
+                        peer,
+                        crate::stories_viewer::now_secs() + i64::from(seconds),
+                    );
+                }
                 Update::BlockedUsers(result) => {
                     self.blocked_users_request_sent = false;
                     self.blocked_users_loading = false;
@@ -19161,6 +19235,9 @@ impl CacheChat {
                         // PeerInfo.online may contain Telegram's aggregated getOnlines value.
                         // Desktop group counts come through desktop_group_onlines separately.
                         info.online = None;
+                        if let Some(next) = info.slowmode_next_send_date {
+                            self.slowmode_until.insert(peer, i64::from(next));
+                        }
                         self.peer_info.insert(peer, info);
                         self.peer_info_errors.remove(&peer);
                     }
@@ -19805,6 +19882,16 @@ impl CacheChat {
                             // the message; the acknowledged row replaces it.
                             self.clear_transient_sends(peer);
                             if row.is_some() {
+                                if let Some(seconds) = self
+                                    .peer_info
+                                    .get(&peer)
+                                    .and_then(|info| info.slowmode_seconds)
+                                {
+                                    self.slowmode_until.insert(
+                                        peer,
+                                        crate::stories_viewer::now_secs() + i64::from(seconds),
+                                    );
+                                }
                                 if closed_edit_draft {
                                     self.closed_edit_drafts.remove(&peer);
                                 } else {
@@ -21286,6 +21373,11 @@ impl CacheChat {
         });
     }
 
+    fn slowmode_left(&self, peer: i64) -> Option<i64> {
+        let left = self.slowmode_until.get(&peer)? - crate::stories_viewer::now_secs();
+        (left > 0).then_some(left)
+    }
+
     fn photo_action(&mut self, row: &MessageRow, action: photo_menu::Action, ctx: &egui::Context) {
         use photo_menu::Action;
         let key = (row.peer_id, row.id);
@@ -21365,6 +21457,21 @@ impl CacheChat {
                 ctx.copy_text(chats::mask_spoilers(&row.text, &row.entities).into_owned())
             }
             Action::CopyFormatted => ctx.copy_text(message_with_formatting(row)),
+            Action::Translate => {
+                let language = self.language.to_ascii_lowercase();
+                let to_lang = if language == "en" || language.starts_with("en-") {
+                    "en"
+                } else {
+                    "pt"
+                };
+                if self.request.send(Request::Translate {
+                    peer: key.0,
+                    id: key.1,
+                    to_lang: to_lang.into(),
+                }).is_ok() {
+                    self.translation = Some(Translation { peer: key.0, id: key.1, text: None });
+                }
+            }
             Action::Delete => {
                 self.set_delete_confirmation(key.0, vec![key.1], false, false)
             }
@@ -22293,6 +22400,7 @@ impl CacheChat {
             };
         }
         let editing = editing || shortcut_edit_started;
+        let slowmode_left = (!editing).then(|| self.slowmode_left(peer)).flatten();
         let using_closed_edit_draft = !editing && self.closed_edit_drafts.contains_key(&peer);
         if matches!(autocomplete_key, Some(3)) {
             self.autocomplete_index = (self.autocomplete_index + 1) % suggestions_before.len();
@@ -22976,6 +23084,7 @@ impl CacheChat {
                 && enabled
                 && self.sending.is_none()
                 && send_as_ready
+                && slowmode_left.is_none()
                 && ((!draft.text.trim().is_empty() && can_send_text) || has_attachment);
             let can_schedule = ready
                 && can_send_text
@@ -23165,7 +23274,17 @@ impl CacheChat {
                 && self.sending.is_none()
                 && !voice_active
                 && empty_composer;
-            let clicked = if empty_composer {
+            let clicked = if let Some(left) = slowmode_left {
+                ui.painter().text(
+                    button.center(),
+                    Align2::CENTER_CENTER,
+                    slowmode_label(left),
+                    appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL),
+                    theme.colors.menu_icon_fg,
+                );
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                false
+            } else if empty_composer {
                 let mic = appearance::on_hover_text(
                     icon_button(
                         ui,
@@ -23710,6 +23829,7 @@ impl CacheChat {
             };
         }
         let editing = editing || shortcut_edit_started;
+        let slowmode_left = (!editing).then(|| self.slowmode_left(peer)).flatten();
         let using_closed_edit_draft = !editing && self.closed_edit_drafts.contains_key(&peer);
         if matches!(autocomplete_key, Some(3)) {
             self.autocomplete_index = (self.autocomplete_index + 1) % suggestions_before.len();
@@ -24131,6 +24251,7 @@ impl CacheChat {
             && enabled
             && self.sending.is_none()
             && send_as_ready
+            && slowmode_left.is_none()
             && ((!draft.text.trim().is_empty() && can_send_text) || has_attachment);
         let can_schedule = ready
             && can_send_text
@@ -24516,7 +24637,17 @@ impl CacheChat {
             && !voice_active
             && empty_composer;
         let busy_dimmed = self.sending == Some(peer) || voice_active;
-        let clicked = if empty_composer {
+        let clicked = if let Some(left) = slowmode_left {
+            ui.painter().text(
+                primary_rect.center(),
+                Align2::CENTER_CENTER,
+                slowmode_label(left),
+                appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL),
+                theme.colors.menu_icon_fg,
+            );
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            false
+        } else if empty_composer {
             let mic = appearance::on_hover_text(
                 v2_primary_circle_button(
                     ui,
@@ -26537,7 +26668,47 @@ impl CacheChat {
             });
     }
 
+    fn translation_window(&mut self, ctx: &egui::Context) {
+        let Some(text) = self.translation.as_ref().map(|t| t.text.clone()) else {
+            return;
+        };
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::new("translation")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Tradução");
+            ui.add_space(8.0);
+            match &text {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Traduzindo…");
+                    });
+                }
+                Some(text) => {
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .show(ui, |ui| ui.add(egui::Label::new(text.as_str()).selectable(true)));
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if let Some(text) = &text
+                    && ui.button("Copiar").clicked()
+                {
+                    ui.ctx().copy_text(text.clone());
+                }
+                if ui.button("Fechar").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close || modal.should_close() {
+            self.translation = None;
+        }
+    }
+
     fn action_windows(&mut self, ctx: &egui::Context) {
+        self.translation_window(ctx);
         self.forum_topics_window(ctx);
         self.schedule_message_window(ctx);
         self.scheduled_messages_window(ctx);
@@ -39797,6 +39968,7 @@ impl CacheChat {
                             && !row.protected
                             && !row.text.is_empty()
                             && round_trips_markdown(row),
+                        translate: !fixture_select_only && translatable(row),
                         delete: !fixture_select_only && !channel,
                         // `can_post` does not grant permission to remove other
                         // authors' channel posts. Only offer the operation
@@ -43249,6 +43421,8 @@ mod tests {
                     muted: false,
                     can_manage: false,
                     can_pin_messages: None,
+                    slowmode_seconds: None,
+                    slowmode_next_send_date: None,
                     verified: false,
                     blocked: false,
                     media: Vec::new(),
@@ -43410,6 +43584,8 @@ mod tests {
             muted: false,
             can_manage: false,
             can_pin_messages: None,
+            slowmode_seconds: None,
+            slowmode_next_send_date: None,
             verified: false,
             blocked: false,
             media: Vec::new(),
@@ -46774,6 +46950,29 @@ mod tests {
             output.textures_delta.clear();
         }
 
+        fn texts(&mut self) -> Vec<String> {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                time: Some(self.time),
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                app.conversation(ui, false, true);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect()
+        }
+
         fn frames(&mut self, count: usize) {
             for _ in 0..count {
                 self.frame(vec![]);
@@ -46848,6 +47047,127 @@ mod tests {
             d.type_text("dois");
             assert_eq!(d.draft(), "dois", "v2={visual_v2}");
         }
+    }
+
+    #[test]
+    fn slowmode_countdown_blocks_send_and_shows_label() {
+        for visual_v2 in [false, true] {
+            let mut d = ComposerDriver::new(visual_v2);
+            d.app.send_on_enter = true;
+            d.app.slowmode_until.insert(
+                d.peer,
+                crate::stories_viewer::now_secs() + 90,
+            );
+            d.focus_editor();
+            d.type_text("olá");
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            assert!(d.sends().is_empty(), "v2={visual_v2}");
+            let texts = d.texts();
+            assert!(
+                texts.contains(&slowmode_label(90)) || texts.contains(&slowmode_label(89)),
+                "v2={visual_v2}: {texts:?}"
+            );
+
+            d.app.slowmode_until.clear();
+            d.focus_editor();
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            assert_eq!(d.sends().len(), 1, "v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn slowmode_wait_error_and_successful_send_start_countdown() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let peer = app.peer.expect("fixture opens chat");
+        let (updates_tx, updates_rx) = mpsc::channel();
+        app.updates = updates_rx;
+        updates_tx.send(Update::SlowmodeWait { peer, seconds: 30 }).unwrap();
+        app.receive(&ctx);
+        assert!(matches!(app.slowmode_left(peer), Some(29..=30)));
+
+        app.slowmode_until.clear();
+        let mut info = peer_info_with_online(peer, None);
+        info.slowmode_seconds = Some(60);
+        app.peer_info.insert(peer, info);
+        updates_tx
+            .send(Update::Sent {
+                peer,
+                result: Ok(Some(super::fixture_message(peer, 9, "x", 1))),
+            })
+            .unwrap();
+        app.receive(&ctx);
+        assert!(matches!(app.slowmode_left(peer), Some(59..=60)));
+
+        app.slowmode_until.clear();
+        updates_tx.send(Update::Sent { peer, result: Ok(None) }).unwrap();
+        app.receive(&ctx);
+        assert!(app.slowmode_left(peer).is_none());
+    }
+
+    #[test]
+    fn slowmode_label_formats_minutes_and_seconds() {
+        assert_eq!(slowmode_label(90), "1:30");
+        assert_eq!(slowmode_label(5), "0:05");
+    }
+
+    #[test]
+    fn translate_action_requests_translation_and_shows_result() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let peer = app.peer.expect("fixture opens chat");
+        let (requests_tx, requests_rx) = mpsc::channel();
+        let (updates_tx, updates_rx) = mpsc::channel();
+        app.request = requests_tx;
+        app.updates = updates_rx;
+        app.connected = true;
+        // Follow-system is empty, but the UI language is Portuguese.
+        app.language.clear();
+        let row = super::fixture_message(peer, 7, "Hello", 1);
+        assert!(translatable(&row));
+        let mut empty = row.clone();
+        empty.text.clear();
+        assert!(!translatable(&empty));
+
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.photo_action(&row, photo_menu::Action::Translate, ui.ctx());
+        });
+        output.textures_delta.clear();
+        assert!(matches!(requests_rx.try_recv(), Ok(Request::Translate { peer: p, id: 7, ref to_lang }) if p == peer && to_lang == "pt"));
+        assert!(app.translation.as_ref().is_some_and(|t| t.text.is_none()));
+
+        app.language = "EN-us".into();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.photo_action(&row, photo_menu::Action::Translate, ui.ctx());
+        });
+        output.textures_delta.clear();
+        assert!(matches!(requests_rx.try_recv(), Ok(Request::Translate { peer: p, id: 7, ref to_lang }) if p == peer && to_lang == "en"));
+
+        updates_tx.send(Update::Translated { peer, id: 7, result: Ok("Olá".into()) }).unwrap();
+        app.receive(&ctx);
+        let mut texts = Vec::new();
+        for step in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                time: Some(f64::from(step) / 60.0),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.translation_window(ui.ctx()));
+            output.textures_delta.clear();
+            texts = output.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect();
+        }
+        for expected in ["Tradução", "Olá", "Copiar", "Fechar"] {
+            assert!(texts.iter().any(|text| text.contains(expected)), "missing {expected:?}: {texts:?}");
+        }
+
+        app.translation = Some(Translation { peer, id: 7, text: None });
+        updates_tx.send(Update::Translated { peer, id: 7, result: Err("x".into()) }).unwrap();
+        app.receive(&ctx);
+        assert!(app.translation.is_none());
+        assert!(app.error.as_deref().is_some_and(|error| error.contains("Falha ao traduzir")));
     }
 
     #[test]

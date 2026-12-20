@@ -109,6 +109,32 @@ pub async fn set_typing(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
     Ok(())
 }
 
+/// Translates one message (`messages.translateText`) into `to_lang`.
+pub async fn translate_message(
+    tg: &Telegram,
+    peer_id: i64,
+    message_id: i32,
+    to_lang: &str,
+) -> Result<String, UiError> {
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let request = tl::functions::messages::TranslateText {
+        peer: Some((&peer).into()),
+        id: Some(vec![message_id]),
+        text: None,
+        to_lang: to_lang.to_owned(),
+        tone: None,
+    };
+    let tl::enums::messages::TranslatedText::TranslateResult(result) =
+        handles.client.invoke(&request).await?;
+    Ok(result
+        .result
+        .into_iter()
+        .map(|tl::enums::TextWithEntities::Entities(t)| t.text)
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 /// Sets a single reaction, or clears the selection when `emoji` is empty.
 pub async fn react(tg: &Telegram, peer_id: i64, message_id: i32, emoji: &str) -> Result<(), UiError> {
     let emojis = if emoji.is_empty() {
