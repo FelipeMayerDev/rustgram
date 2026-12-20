@@ -105,10 +105,25 @@ fn main() {
         .include(&tgcalls)
         .include(webrtc)
         .define("WEBRTC_APP_TDESKTOP", None);
+    if env::var_os("CARGO_FEATURE_TEST_AUDIO").is_some() {
+        assert_eq!(
+            target_os, "linux",
+            "synthetic audio integration feature is Linux-only"
+        );
+        bridge
+            .define("VOIP_TEST_AUDIO", None)
+            .file(tgcalls.join("tgcalls/FakeAudioDeviceModule.cpp"));
+        println!(
+            "cargo:rerun-if-changed={}",
+            tgcalls.join("tgcalls/FakeAudioDeviceModule.cpp").display()
+        );
+    }
     if target_os == "windows" {
         bridge.define("WEBRTC_WIN", None);
     } else {
-        bridge.define("WEBRTC_LINUX", None).define("WEBRTC_POSIX", None);
+        bridge
+            .define("WEBRTC_LINUX", None)
+            .define("WEBRTC_POSIX", None);
     }
     bridge.compile("voip_engine_bridge");
 

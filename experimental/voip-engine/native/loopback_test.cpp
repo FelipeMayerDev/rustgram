@@ -1,6 +1,8 @@
 #include "FakeAudioDeviceModule.h"
 
 #include <tgcalls/v2/InstanceV2ReferenceImpl.h>
+#include <tgcalls/StaticThreads.h>
+#include <rtc_base/thread.h>
 
 #include <array>
 #include <atomic>
@@ -167,18 +169,21 @@ int main() {
     relay.reset();
     a.reset();
     b.reset();
+    // ThreadLocalObject destruction is asynchronous. Drain each tgcalls thread
+    // repeatedly so per-instance cleanup posted by the media thread can finish.
+    auto threads = tgcalls::StaticThreads::getThreads();
+    for (int pass = 0; pass < 4; ++pass) {
+        threads->getMediaThread()->BlockingCall([] {});
+        threads->getNetworkThread()->BlockingCall([] {});
+        threads->getWorkerThread()->BlockingCall([] {});
+    }
     if (!shutdown_ok) {
         std::fprintf(stderr, "loopback shutdown callbacks timed out: %d/2\n", stopped);
-        std::fflush(nullptr);
-        _exit(2);
+        return 2;
     }
     if (a_in < 5 || b_in < 5 || a_out < 5 || b_out < 5) {
         std::fprintf(stderr, "bidirectional non-silent media threshold was not reached\n");
-        std::fflush(nullptr);
-        _exit(1);
+        return 1;
     }
-    std::fflush(nullptr);
-    // The pinned upstream CLI also uses _exit after stop callbacks: static
-    // ThreadLocalObject teardown races the tgcalls static media thread pool.
-    _exit(0);
+    return 0;
 }

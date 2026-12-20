@@ -56,6 +56,14 @@ TG_OWT_LIB_DIR=/tmp/tg-owt-build \
 TGCALLS_LIB=voip_tgcalls TG_OWT_LIB=tg_owt \
 TGCALLS_EXTRA_LIBS_FILE=experimental/voip-engine/native/linux-extra-libs.txt \
 cargo test -p voip-engine --features native-tgcalls
+
+TGCALLS_ROOT=/path/to/tgcalls-at-f0bffbb \
+WEBRTC_ROOT=/path/to/tg_owt/include-root \
+TGCALLS_LIB_DIR=/tmp/voip-tgcalls-build \
+TG_OWT_LIB_DIR=/tmp/tg-owt-build \
+TGCALLS_LIB=voip_tgcalls TG_OWT_LIB=tg_owt \
+TGCALLS_EXTRA_LIBS_FILE=experimental/voip-engine/native/linux-extra-libs.txt \
+cargo test -p voip-engine --features test-audio
 ```
 
 `TGCALLS_ROOT` must be checked out at the locked commit. `WEBRTC_ROOT` is the
@@ -72,16 +80,17 @@ The supported `phoneCallProtocol.library_versions` are exported as
 core should use only this engine list for the call negotiation; `2.4.4` is not
 returned by the pinned `InstanceV2ReferenceImpl`.
 
-Native C++ syntax and the tgcalls source library were built locally against the
-extracted Linux package. This does not start ADM capture/playout; live audio
-requires a real device. The Windows source path is present but still needs a
-Windows x64/MSVC build. No microphone, Telegram account, or external call is
-used by tests.
+The default native bridge smoke test creates and drops a handle without
+initializing the operating-system ADM. The `test-audio` feature injects the
+pinned test ADM and synthetic tone source instead of ALSA. The Windows source
+path is present but still needs a Windows x64/MSVC build. No microphone,
+Telegram account, or external call is used by tests.
 
-`VOIP_BUILD_LOOPBACK_TESTS=ON` adds an offline two-instance P2P test. It uses
-the pinned tgcalls implementation, cross-delivers its opaque signaling frames
-in-process, and supplies each peer with a synthetic tone recorder and discard
-renderer. The test counts captured and non-silent rendered frames at both ends,
-then waits for both stop callbacks. The pinned tgcalls static thread pool has a
-shutdown-order bug during process static destruction (also worked around in
-its upstream CLI), so the test exits immediately after stop callbacks.
+`VOIP_BUILD_LOOPBACK_TESTS=ON` adds an offline C++ two-instance P2P test.
+`cargo test --features test-audio` exercises the Rust/C++ bridge with the same
+synthetic tone ADM. Both tests cross-deliver opaque signaling frames in-process,
+count captured and non-silent rendered frames at each peer, and wait for both
+stop callbacks. The bridge then drains tgcalls' asynchronous media, network,
+and worker cleanup tasks before freeing the callback context. Three complete
+call cycles through the Rust bridge pass and the test process exits normally;
+no `_exit` workaround is used.
