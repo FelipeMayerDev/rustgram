@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
@@ -13,11 +13,11 @@ pub const MAX_SECONDS: u32 = 300;
 pub const FRAME: usize = 960;
 
 pub struct Capture {
-    stream: cpal::Stream,
+    stream: Option<cpal::Stream>,
     samples: Arc<Mutex<Vec<f32>>>,
     failed: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     rate: u32,
-    started: Instant,
 }
 
 impl Capture {
@@ -31,27 +31,28 @@ impl Capture {
         let config: cpal::StreamConfig = supported.clone().into();
         let samples = Arc::new(Mutex::new(Vec::new()));
         let failed = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => capture::<f32>(&device, &config, &samples, &failed),
-            cpal::SampleFormat::I16 => capture::<i16>(&device, &config, &samples, &failed),
-            cpal::SampleFormat::U16 => capture::<u16>(&device, &config, &samples, &failed),
-            cpal::SampleFormat::I32 => capture::<i32>(&device, &config, &samples, &failed),
+            cpal::SampleFormat::F32 => capture::<f32>(&device, &config, &samples, &failed, &paused),
+            cpal::SampleFormat::I16 => capture::<i16>(&device, &config, &samples, &failed, &paused),
+            cpal::SampleFormat::U16 => capture::<u16>(&device, &config, &samples, &failed, &paused),
+            cpal::SampleFormat::I32 => capture::<i32>(&device, &config, &samples, &failed, &paused),
             _ => return Err(tr!("Unsupported microphone format")),
         }
         .map_err(|err| err.to_string())?;
         stream.play().map_err(|err| err.to_string())?;
         Ok(Self {
-            stream,
+            stream: Some(stream),
             samples,
             failed,
+            paused,
             rate: config.sample_rate.0,
-            started: Instant::now(),
         })
     }
 
     pub fn elapsed(&self) -> Duration {
-        self.started
-            .elapsed()
+        let len = self.samples.lock().map(|buffer| buffer.len()).unwrap_or(0);
+        Duration::from_secs_f64(len as f64 / f64::from(self.rate))
             .min(Duration::from_secs(u64::from(MAX_SECONDS)))
     }
 
@@ -60,7 +61,64 @@ impl Capture {
     }
 
     pub fn pause(&self) {
-        let _ = self.stream.pause();
+        self.paused.store(true, Ordering::Relaxed);
+        if let Some(stream) = &self.stream {
+            let _ = stream.pause();
+        }
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::Relaxed);
+        if let Some(stream) = &self.stream {
+            let _ = stream.play();
+        }
+    }
+
+    /// Peaks of the last `count` 100 ms windows, newest last, left-padded with 0.
+    pub fn recent_peaks(&self, count: usize) -> Vec<f32> {
+        let window = (self.rate / 10).max(1) as usize;
+        let Ok(buffer) = self.samples.lock() else {
+            return vec![0.0; count];
+        };
+        let tail = &buffer[buffer.len().saturating_sub(window * count)..];
+        let mut bars: Vec<f32> = tail
+            .chunks(window)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .fold(0f32, |max, sample| max.max(sample.abs()))
+                    .min(1.0)
+            })
+            .collect();
+        let mut out = vec![0.0; count.saturating_sub(bars.len())];
+        out.append(&mut bars);
+        out
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn fake() -> Self {
+        Self {
+            stream: None,
+            samples: Default::default(),
+            failed: Default::default(),
+            paused: Default::default(),
+            rate: RATE,
+        }
+    }
+
+    /// Simulates `seconds` of 0.5-amplitude input; ignored while paused.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn feed(&self, seconds: f32) {
+        if self.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        let n = (seconds * self.rate as f32) as usize;
+        self.samples
+            .lock()
+            .unwrap()
+            .extend(std::iter::repeat_n(0.5f32, n));
     }
 
     pub fn stop(self) -> (Vec<f32>, u32) {
@@ -79,6 +137,7 @@ fn capture<T>(
     config: &cpal::StreamConfig,
     samples: &Arc<Mutex<Vec<f32>>>,
     failed: &Arc<AtomicBool>,
+    paused: &Arc<AtomicBool>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: cpal::SizedSample,
@@ -87,11 +146,15 @@ where
     use cpal::Sample;
     let samples = samples.clone();
     let failed = failed.clone();
+    let paused = paused.clone();
     let channels = usize::from(config.channels);
     let limit = (config.sample_rate.0 * MAX_SECONDS) as usize;
     device.build_input_stream(
         config,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
+            if paused.load(Ordering::Relaxed) {
+                return;
+            }
             if let Ok(mut buffer) = samples.lock() {
                 let free = limit.saturating_sub(buffer.len());
                 buffer.extend(data.chunks_exact(channels).take(free).map(|frame| {
@@ -236,4 +299,22 @@ pub fn waveform_bars(data: &[u8], count: usize) -> Vec<f32> {
             (average / 31.0).clamp(0.0, 1.0)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::Capture;
+
+    #[test]
+    fn fake_meter_and_pause_timer() {
+        let capture = Capture::fake();
+        capture.feed(0.25);
+        let peaks = capture.recent_peaks(4);
+        assert_eq!(peaks.len(), 4);
+        assert_eq!(peaks[3], 0.5);
+        let elapsed = capture.elapsed();
+        capture.pause();
+        capture.feed(1.0);
+        assert_eq!(capture.elapsed(), elapsed);
+    }
 }

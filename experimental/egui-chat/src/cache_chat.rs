@@ -822,6 +822,20 @@ fn format_voice_duration(duration: Duration) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// tdesktop mic: pointer press starts a hold; keyboard activation starts hands-free.
+fn voice_mic_press(ui: &Ui, mic: &egui::Response, can_record: bool, peer: i64) -> Option<VoiceGesture> {
+    ui.ctx().data_mut(|data| data.insert_temp(voice_mic_rect_id(peer), mic.rect));
+    if !can_record { return None; }
+    let (pressed, released, time, origin) = ui.input(|input| (
+        input.pointer.primary_pressed(), input.pointer.any_released(), input.time,
+        input.pointer.press_origin(),
+    ));
+    if pressed && mic.is_pointer_button_down_on() {
+        return Some(VoiceGesture::Holding { start: time, origin: origin.unwrap_or(mic.rect.center()) });
+    }
+    (mic.clicked() && !released).then_some(VoiceGesture::Locked)
+}
+
 fn paint_voice_waveform(ui: &mut Ui, bars: &[f32], width: f32) {
     let theme = crate::theme::current(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), egui::Sense::hover());
@@ -4133,11 +4147,24 @@ struct VoiceDraft {
 }
 
 enum VoiceState {
-    Recording(crate::voice_recording::Capture),
-    Preparing { duration: Duration },
+    Recording { capture: crate::voice_recording::Capture, gesture: VoiceGesture },
+    Preparing { duration: Duration, auto_send: Option<Option<i64>> },
     Preview(VoicePreview),
     Sending(VoicePreview),
     Fixture(VoicePreview),
+}
+
+// Voice hold/lock gesture state is kept beside the recording capture.
+const VOICE_TAP_MAX: f64 = 0.25;
+const VOICE_CANCEL_DRAG: f32 = 120.0;
+const VOICE_LOCK_DRAG: f32 = 60.0;
+const VOICE_LIVE_GAIN: f32 = 2.5;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VoiceGesture {
+    Holding { start: f64, origin: Pos2 },
+    Locked,
+    Paused,
 }
 
 struct VoicePreview {
@@ -4747,6 +4774,8 @@ const V2_COMPOSER_VOICE_HEIGHT: f32 = 44.0;
 const V2_COMPOSER_SEND_AS_HEIGHT: f32 = 30.0;
 const V2_COMPOSER_FORMAT_BAR_HEIGHT: f32 = 34.0;
 const V2_COMPOSER_LINK_BAR_HEIGHT: f32 = 34.0;
+
+fn voice_mic_rect_id(peer: i64) -> egui::Id { egui::Id::new(("voice-mic-rect", peer)) }
 
 fn v2_composer_rect_id(peer: i64) -> egui::Id {
     egui::Id::unique(("v2-composer-pill-rect", peer))
@@ -19768,7 +19797,7 @@ impl CacheChat {
                     };
                     self.error = result.err();
                     if !self.connected && self.voice.as_ref().is_some_and(|voice| {
-                        matches!(&voice.state, VoiceState::Recording(_))
+                        matches!(&voice.state, VoiceState::Recording { .. })
                     }) {
                         self.cancel_voice();
                     }
@@ -20159,6 +20188,10 @@ impl CacheChat {
                             && matches!(&voice.state, VoiceState::Preparing { .. })
                     }) => match result {
                         Ok(encoded) => {
+                            let auto_send = match &self.voice {
+                                Some(VoiceDraft { state: VoiceState::Preparing { auto_send, .. }, .. }) => *auto_send,
+                                _ => None,
+                            };
                             if let Some(voice) = &mut self.voice {
                                 voice.state = VoiceState::Preview(VoicePreview {
                                     duration: encoded.duration,
@@ -20166,6 +20199,7 @@ impl CacheChat {
                                     encoded: Some(encoded),
                                 });
                             }
+                            if let Some(send_as_id) = auto_send { self.send_recorded_voice(peer, send_as_id); }
                         }
                         Err(error) => {
                             self.voice = None;
@@ -22040,11 +22074,15 @@ impl CacheChat {
         self.voice = None;
     }
 
-    fn start_voice(&mut self, peer: i64) {
+    fn start_voice(&mut self, peer: i64, gesture: VoiceGesture) {
         if !self.live || !self.connected || self.voice.is_some() || self.sending == Some(peer) {
             return;
         }
-        let capture = match crate::voice_recording::Capture::start() {
+        #[cfg(not(test))]
+        let started = crate::voice_recording::Capture::start();
+        #[cfg(test)]
+        let started: Result<_, String> = Ok(crate::voice_recording::Capture::fake());
+        let capture = match started {
             Ok(capture) => capture,
             Err(error) => {
                 self.error = Some(format!("Não foi possível abrir o microfone. {error}"));
@@ -22056,16 +22094,16 @@ impl CacheChat {
             peer,
             sequence: self.voice_sequence,
             reply: self.composing.and_then(|(id, editing)| (!editing).then_some(id)),
-            state: VoiceState::Recording(capture),
+            state: VoiceState::Recording { capture, gesture },
         });
     }
 
-    fn stop_voice(&mut self) {
+    fn stop_voice(&mut self, auto_send: Option<Option<i64>>) {
         let Some(VoiceDraft {
             peer,
             sequence,
             reply,
-            state: VoiceState::Recording(capture),
+            state: VoiceState::Recording { capture, .. },
         }) = self.voice.take()
         else {
             return;
@@ -22086,7 +22124,7 @@ impl CacheChat {
                 peer,
                 sequence,
                 reply,
-                state: VoiceState::Preparing { duration },
+                state: VoiceState::Preparing { duration, auto_send },
             });
         } else {
             self.error = Some("Não foi possível preparar a mensagem de voz.".into());
@@ -22142,16 +22180,27 @@ impl CacheChat {
         send_as_id: Option<i64>,
         send_as_ready: bool,
     ) {
+        self.voice_hold_track(ui, peer, send_as_id);
         let Some(voice) = self.voice.as_ref().filter(|voice| voice.peer == peer) else { return };
         let theme = crate::theme::current(ui.ctx());
         let mut action = None;
         ui.horizontal_centered(|ui| match &voice.state {
-            VoiceState::Recording(capture) => {
+            VoiceState::Recording { capture, gesture } => {
                 ui.colored_label(theme.colors.attention_button_fg, format!("● Gravando {}", format_voice_duration(capture.elapsed())));
-                if ui.button("Parar").clicked() { action = Some(1); }
-                if ui.button("Cancelar").clicked() { action = Some(2); }
+                let bars: Vec<f32> = capture.recent_peaks(24).into_iter().map(|value| (value * VOICE_LIVE_GAIN).min(1.0)).collect();
+                paint_voice_waveform(ui, &bars, 96.0);
+                match gesture {
+                    VoiceGesture::Holding { .. } => { ui.label("‹ Deslize para cancelar"); }
+                    VoiceGesture::Locked | VoiceGesture::Paused => {
+                        if ui.button("Cancelar").clicked() { action = Some(2); }
+                        let paused = matches!(gesture, VoiceGesture::Paused);
+                        if ui.button(if paused { "Retomar" } else { "Pausar" }).clicked() { action = Some(if paused { 5 } else { 4 }); }
+                        if ui.button("Parar").clicked() { action = Some(1); }
+                        if ui.add_enabled(send_as_ready, egui::Button::new("Enviar")).clicked() { action = Some(6); }
+                    }
+                }
             }
-            VoiceState::Preparing { duration } => {
+            VoiceState::Preparing { duration, .. } => {
                 ui.spinner();
                 ui.label(format!("Preparando prévia · {}", format_voice_duration(*duration)));
                 if ui.button("Cancelar").clicked() { action = Some(2); }
@@ -22178,13 +22227,43 @@ impl CacheChat {
                 ui.add_enabled(false, egui::Button::new("Cancelar"));
             }
         });
-        if action == Some(1) { self.stop_voice(); }
+        if action == Some(1) { self.stop_voice(None); }
         else if action == Some(2) { self.cancel_voice(); }
+        else if action == Some(4) || action == Some(5) {
+            if let Some(VoiceDraft { state: VoiceState::Recording { capture, gesture }, .. }) = self.voice.as_mut() {
+                if action == Some(4) { capture.pause(); *gesture = VoiceGesture::Paused; }
+                else { capture.resume(); *gesture = VoiceGesture::Locked; }
+            }
+        }
+        else if action == Some(6) && send_as_ready { self.stop_voice(Some(send_as_id)); }
         else if action == Some(3) && send_as_ready {
             self.send_recorded_voice(peer, send_as_id);
         }
-        if self.voice.as_ref().is_some_and(|voice| voice.peer == peer && matches!(voice.state, VoiceState::Recording(_))) {
-            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        if self.voice.as_ref().is_some_and(|voice| voice.peer == peer && matches!(voice.state, VoiceState::Recording { .. })) {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn voice_hold_track(&mut self, ui: &Ui, peer: i64, send_as_id: Option<i64>) {
+        let Some(VoiceDraft { peer: draft_peer, state: VoiceState::Recording { gesture: VoiceGesture::Holding { start, origin }, .. }, .. }) = self.voice.as_ref() else { return };
+        if *draft_peer != peer { return; }
+        let (start, origin) = (*start, *origin);
+        let (down, pos, now) = ui.input(|input| (input.pointer.primary_down(), input.pointer.latest_pos().unwrap_or(origin), input.time));
+        let delta = pos - origin;
+        if !down {
+            if now - start < VOICE_TAP_MAX { self.cancel_voice(); self.notify("Segure para gravar, solte para enviar"); }
+            else { self.stop_voice(Some(send_as_id)); }
+        } else if delta.x <= -VOICE_CANCEL_DRAG {
+            self.cancel_voice();
+        } else if delta.y <= -VOICE_LOCK_DRAG {
+            if let Some(VoiceDraft { state: VoiceState::Recording { gesture, .. }, .. }) = self.voice.as_mut() { *gesture = VoiceGesture::Locked; }
+        } else if let Some(mic) = ui.ctx().data(|data| data.get_temp::<Rect>(voice_mic_rect_id(peer))) {
+            let progress = (-delta.y / VOICE_LOCK_DRAG).clamp(0.0, 1.0);
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("voice-lock")));
+            let center = mic.center() - vec2(0.0, 56.0 + 16.0 * progress);
+            let colors = crate::theme::current(ui.ctx()).colors;
+            painter.circle_filled(center, 18.0, colors.dialogs_bg_over.gamma_multiply(0.6 + 0.4 * progress));
+            crate::icons::draw(&painter, center, Icon::Lock, 18.0, colors.menu_icon_fg);
         }
     }
 
@@ -22430,21 +22509,21 @@ impl CacheChat {
             self.cancel_voice();
         }
         let microphone_failed = self.voice.as_ref().is_some_and(|voice| {
-            matches!(&voice.state, VoiceState::Recording(capture) if capture.failed())
+            matches!(&voice.state, VoiceState::Recording { capture, .. } if capture.failed())
         });
         if microphone_failed {
             self.cancel_voice();
             self.error = Some("O microfone foi desconectado.".into());
         }
         let recording_reached_limit = self.voice.as_ref().is_some_and(|voice| {
-            matches!(&voice.state, VoiceState::Recording(capture)
+            matches!(&voice.state, VoiceState::Recording { capture, .. }
                 if capture.elapsed().as_secs() >= u64::from(crate::voice_recording::MAX_SECONDS))
         });
         if recording_reached_limit {
-            if let Some(VoiceDraft { state: VoiceState::Recording(capture), .. }) = self.voice.as_ref() {
+            if let Some(VoiceDraft { state: VoiceState::Recording { capture, .. }, .. }) = self.voice.as_ref() {
                 capture.pause();
             }
-            self.stop_voice();
+            self.stop_voice(None);
         }
         let voice_active = self.voice.as_ref().is_some_and(|voice| voice.peer == peer);
         if let Some((id, edit)) = self.composing {
@@ -22822,7 +22901,7 @@ impl CacheChat {
             .get(&peer)
             .copied()
             .unwrap_or_default();
-        let mut begin_voice = false;
+        let mut begin_voice: Option<VoiceGesture> = None;
         // Set when the send button dispatched an immediate text send; the
         // pending bubble is entered after the closure, which holds the draft
         // borrow.
@@ -23477,14 +23556,14 @@ impl CacheChat {
                         can_record,
                     ),
                     if can_record {
-                        "Gravar mensagem de voz"
+                        "Segure para gravar, solte para enviar"
                     } else if !send_as_ready {
                         "Carregando ou sem remetentes permitidos"
                     } else {
                         "Conecte-se para gravar uma mensagem de voz"
                     },
                 );
-                begin_voice = can_record && mic.clicked();
+                begin_voice = voice_mic_press(ui, &mic, can_record, peer);
                 false
             } else {
                 let send = crate::widgets::send_button(ui, button, Icon::Send, ready);
@@ -23621,8 +23700,8 @@ impl CacheChat {
         if let Some((text, reply)) = pending_send {
             self.begin_pending_send(peer, text, reply);
         }
-        if begin_voice {
-            self.start_voice(peer);
+        if let Some(gesture) = begin_voice {
+            self.start_voice(peer, gesture);
         }
         let reply_to = self
             .composing
@@ -23797,25 +23876,25 @@ impl CacheChat {
             self.cancel_voice();
         }
         let microphone_failed = self.voice.as_ref().is_some_and(|voice| {
-            matches!(&voice.state, VoiceState::Recording(capture) if capture.failed())
+            matches!(&voice.state, VoiceState::Recording { capture, .. } if capture.failed())
         });
         if microphone_failed {
             self.cancel_voice();
             self.error = Some("O microfone foi desconectado.".into());
         }
         let recording_reached_limit = self.voice.as_ref().is_some_and(|voice| {
-            matches!(&voice.state, VoiceState::Recording(capture)
+            matches!(&voice.state, VoiceState::Recording { capture, .. }
                 if capture.elapsed().as_secs() >= u64::from(crate::voice_recording::MAX_SECONDS))
         });
         if recording_reached_limit {
             if let Some(VoiceDraft {
-                state: VoiceState::Recording(capture),
+                state: VoiceState::Recording { capture, .. },
                 ..
             }) = self.voice.as_ref()
             {
                 capture.pause();
             }
-            self.stop_voice();
+            self.stop_voice(None);
         }
         let voice_active = self
             .voice
@@ -24232,7 +24311,7 @@ impl CacheChat {
             .get(&peer)
             .copied()
             .unwrap_or_default();
-        let mut begin_voice = false;
+        let mut begin_voice: Option<VoiceGesture> = None;
         let mut pending_send = None;
         let mut sent_attachments = false;
         let mut pending_attachments = None;
@@ -24840,14 +24919,14 @@ impl CacheChat {
                     busy_dimmed,
                 ),
                 if can_record {
-                    "Gravar mensagem de voz"
+                    "Segure para gravar, solte para enviar"
                 } else if !send_as_ready {
                     "Carregando ou sem remetentes permitidos"
                 } else {
                     "Conecte-se para gravar uma mensagem de voz"
                 },
             );
-            begin_voice = can_record && mic.clicked();
+            begin_voice = voice_mic_press(ui, &mic, can_record, peer);
             false
         } else {
             let send = appearance::on_hover_text(
@@ -24992,8 +25071,8 @@ impl CacheChat {
         if let Some((text, reply)) = pending_send {
             self.begin_pending_send(peer, text, reply);
         }
-        if begin_voice {
-            self.start_voice(peer);
+        if let Some(gesture) = begin_voice {
+            self.start_voice(peer, gesture);
         }
         let reply_to = self
             .composing
@@ -43191,6 +43270,7 @@ fn viewer_info_rows(
 #[cfg(test)]
 mod tests {
     use super::{
+        CacheChat, Request, Update, VoiceDraft, VoiceState, VoiceGesture, voice_mic_rect_id,
         set_pending_audio, should_hide_to_tray, take_pending_audio,
         AttachmentOptions, attachment_group_default,
         composer_key_modifiers, group_typing_status,
@@ -43214,7 +43294,9 @@ mod tests {
     };
     use std::collections::{BTreeSet, HashMap};
     use std::path::PathBuf;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
+    use egui::{Pos2, Rect, vec2};
 
     #[test]
     fn contact_add_prefills_dialog_and_imports() {
@@ -46339,6 +46421,118 @@ mod tests {
             false, false, false, false, false, false, false, false, false, false, false, false,
             false, false, false, false, false, false, false,
         )
+    }
+
+    // Voice gesture coverage runs through the real chat composer in both visual modes.
+    struct VoiceDriver {
+        ctx: egui::Context,
+        app: CacheChat,
+        requests: mpsc::Receiver<Request>,
+        updates: mpsc::Sender<Update>,
+        time: f64,
+    }
+
+    impl VoiceDriver {
+        fn new(visual_v2: bool) -> Self {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
+            app.dialogs = vec![super::folder_fixture_dialog(7, "user", "Ana", 0, false, false, true, 0)];
+            app.peer = Some(7);
+            app.live = true;
+            app.connected = true;
+            let (request_tx, requests) = mpsc::channel();
+            let (updates, update_rx) = mpsc::channel();
+            app.request = request_tx;
+            app.updates = update_rx;
+            Self { ctx, app, requests, updates, time: 0.0 }
+        }
+
+        fn frame(&mut self, dt: f64, events: Vec<egui::Event>) -> Vec<(String, Pos2)> {
+            self.time += dt;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))), events, time: Some(self.time), ..Default::default() };
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+            });
+            output.textures_delta.clear();
+            output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos + text.galley.size() * 0.5)),
+                _ => None,
+            }).collect()
+        }
+
+        fn mic(&self) -> Pos2 { self.ctx.data(|data| data.get_temp::<Rect>(voice_mic_rect_id(7))).expect("mic rect").center() }
+        fn press(&mut self, at: Pos2) { self.frame(1.0 / 60.0, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]); }
+        fn release(&mut self, at: Pos2, dt: f64) { self.frame(dt, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]); }
+        fn gesture(&self) -> Option<VoiceGesture> { match &self.app.voice { Some(VoiceDraft { state: VoiceState::Recording { gesture, .. }, .. }) => Some(*gesture), _ => None } }
+        fn feed(&self, seconds: f32) { if let Some(VoiceDraft { state: VoiceState::Recording { capture, .. }, .. }) = &self.app.voice { capture.feed(seconds); } }
+        fn prepared(&self) -> bool { self.requests.try_iter().any(|request| matches!(request, Request::PrepareVoice { .. })) }
+        fn click_text(&mut self, label: &str) {
+            let pos = self.frame(1.0 / 60.0, vec![]).into_iter().find(|(text, _)| text == label).expect(label).1;
+            self.frame(1.0 / 60.0, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }, egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        }
+    }
+
+    #[test]
+    fn voice_hold_and_release_sends() {
+        for visual_v2 in [false, true] {
+            let mut driver = VoiceDriver::new(visual_v2);
+            driver.frame(1.0 / 60.0, vec![]); driver.frame(1.0 / 60.0, vec![]);
+            let mic = driver.mic(); driver.press(mic);
+            assert!(matches!(driver.gesture(), Some(VoiceGesture::Holding { .. })));
+            driver.feed(1.0); driver.frame(0.5, vec![]); driver.release(mic, 1.0 / 60.0);
+            assert!(driver.prepared());
+            assert!(matches!(driver.app.voice.as_ref().map(|voice| &voice.state), Some(VoiceState::Preparing { auto_send: Some(None), .. })));
+            driver.updates.send(Update::VoicePrepared { peer: 7, sequence: driver.app.voice_sequence, result: Ok(crate::voice_recording::Encoded { bytes: vec![1], duration: Duration::from_secs(1), waveform: vec![0; 32] }) }).unwrap();
+            driver.app.receive(&driver.ctx);
+            assert!(driver.requests.try_iter().any(|request| matches!(request, Request::SendVoice { peer: 7, .. })));
+        }
+    }
+
+    #[test]
+    fn voice_drag_left_cancels() {
+        for visual_v2 in [false, true] {
+            let mut driver = VoiceDriver::new(visual_v2); driver.frame(1.0 / 60.0, vec![]); driver.frame(1.0 / 60.0, vec![]);
+            let mic = driver.mic(); driver.press(mic); driver.frame(0.3, vec![egui::Event::PointerMoved(mic - vec2(130.0, 0.0))]);
+            assert!(driver.app.voice.is_none()); driver.release(mic - vec2(130.0, 0.0), 1.0 / 60.0);
+            assert!(driver.app.voice.is_none()); assert!(!driver.prepared());
+        }
+    }
+
+    #[test]
+    fn voice_drag_up_locks_pause_resume_and_send() {
+        for visual_v2 in [false, true] {
+            let mut driver = VoiceDriver::new(visual_v2); driver.frame(1.0 / 60.0, vec![]); driver.frame(1.0 / 60.0, vec![]);
+            let mic = driver.mic(); driver.press(mic); driver.frame(0.3, vec![egui::Event::PointerMoved(mic - vec2(0.0, 70.0))]);
+            assert_eq!(driver.gesture(), Some(VoiceGesture::Locked)); driver.release(mic - vec2(0.0, 70.0), 1.0 / 60.0);
+            assert_eq!(driver.gesture(), Some(VoiceGesture::Locked)); driver.feed(1.0);
+            driver.click_text("Pausar"); assert_eq!(driver.gesture(), Some(VoiceGesture::Paused));
+            let elapsed = match &driver.app.voice { Some(VoiceDraft { state: VoiceState::Recording { capture, .. }, .. }) => capture.elapsed(), _ => panic!("recording") };
+            driver.feed(1.0); assert_eq!(match &driver.app.voice { Some(VoiceDraft { state: VoiceState::Recording { capture, .. }, .. }) => capture.elapsed(), _ => panic!("recording") }, elapsed);
+            driver.click_text("Retomar"); assert_eq!(driver.gesture(), Some(VoiceGesture::Locked));
+            driver.click_text("Enviar"); assert!(driver.prepared());
+            assert!(matches!(driver.app.voice.as_ref().map(|voice| &voice.state), Some(VoiceState::Preparing { auto_send: Some(None), .. })));
+        }
+    }
+
+    #[test]
+    fn voice_quick_tap_shows_hint() {
+        for visual_v2 in [false, true] {
+            let mut driver = VoiceDriver::new(visual_v2); driver.frame(1.0 / 60.0, vec![]); driver.frame(1.0 / 60.0, vec![]);
+            let mic = driver.mic(); driver.press(mic); driver.release(mic, 1.0 / 60.0);
+            assert!(driver.app.voice.is_none()); assert_eq!(driver.app.notice.as_ref().unwrap().0, "Segure para gravar, solte para enviar"); assert!(!driver.prepared());
+        }
+    }
+
+    #[test]
+    fn voice_timer_shows_elapsed() {
+        for visual_v2 in [false, true] {
+            let mut driver = VoiceDriver::new(visual_v2); driver.frame(1.0 / 60.0, vec![]); driver.frame(1.0 / 60.0, vec![]);
+            let mic = driver.mic(); driver.press(mic); driver.feed(7.0);
+            let texts = driver.frame(0.3, vec![]);
+            assert!(texts.iter().any(|(text, _)| text.contains("0:07"))); assert!(texts.iter().any(|(text, _)| text == "‹ Deslize para cancelar"));
+        }
     }
 
     /// Drives the chat list of the classic or V2 sidebar with pointer and
