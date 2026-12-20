@@ -40694,7 +40694,7 @@ impl CacheChat {
                                 if let Some(phone) = &peer_info_phone {
                                     ui.label(egui::RichText::new(phone).color(colors.window_fg));
                                     ui.label(
-                                        egui::RichText::new("Telefone")
+                                        egui::RichText::new("Celular")
                                             .size(12.0)
                                             .color(colors.window_sub_text_fg),
                                     );
