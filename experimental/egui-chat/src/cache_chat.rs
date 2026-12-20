@@ -16107,6 +16107,7 @@ impl CacheChat {
                     slowmode_next_send_date: None,
                     verified: false,
                     blocked: false,
+                    bot_can_join_groups: None,
                     media: Vec::new(),
                 },
             );
@@ -16524,6 +16525,7 @@ impl CacheChat {
                     slowmode_next_send_date: None,
                     verified: true,
                     blocked: false,
+                    bot_can_join_groups: None,
                     media: Vec::new(),
                 },
             );
@@ -40390,7 +40392,7 @@ impl CacheChat {
                     details.push((format!("@{username}"), "Nome de usuário"));
                 }
                 if let Some(about) = info.as_ref().map(|info| info.about.trim().to_owned()).filter(|a| !a.is_empty()) {
-                    details.push((about, if group_like { "Descrição" } else { "Bio" }));
+                    details.push((about, if group_like || dialog.bot { "Descrição" } else { "Bio" }));
                 }
                 if let Some(link) = info.as_ref().and_then(|info| info.invite_link.clone()) {
                     details.push((link, "Link de convite"));
@@ -40427,6 +40429,13 @@ impl CacheChat {
                     open_tab = Some(tab);
                 }
                 ui.add_space(8.0);
+                if dialog.bot {
+                    let (band, _) = ui.allocate_exact_size(vec2(width, 8.0), egui::Sense::hover());
+                    ui.painter().rect_filled(band, 0, colors.window_bg_over);
+                    ui.add_space(4.0);
+                    self.info_bot_actions(ui, &dialog);
+                    ui.add_space(4.0);
+                }
 
                 // Members: tdesktop's "N MEMBERS" header and the list.
                 if has_members {
@@ -40540,6 +40549,48 @@ impl CacheChat {
             && self.dialogs.iter().any(|row| row.id == member)
         {
             self.open(member);
+        }
+    }
+
+    /// tdesktop's bot profile actions, shared by V1 and V2: "Adicionar ao
+    /// grupo" when the bot accepts groups (disabled: rustgram has no way to
+    /// add a member yet) and "Parar bot" in red / "Reiniciar bot", which
+    /// block and unblock it through the chat menu's confirmation.
+    fn info_bot_actions(&mut self, ui: &mut Ui, dialog: &DialogRow) {
+        let can_join = self
+            .peer_info
+            .get(&dialog.id)
+            .and_then(|info| info.bot_can_join_groups)
+            .unwrap_or(false);
+        if can_join {
+            drawer_row(
+                ui,
+                "info-bot-add-to-group",
+                Icon::Group,
+                "Adicionar ao grupo",
+                false,
+                None,
+                false,
+                1.0,
+                Some("Adicionar bots a grupos ainda não está disponível."),
+            );
+        }
+        let blocked = self.peer_blocked(dialog.id);
+        let enabled = self.connected && !self.cache_only;
+        if drawer_row(
+            ui,
+            "info-bot-block",
+            Icon::Lock,
+            if blocked { "Reiniciar bot" } else { "Parar bot" },
+            enabled,
+            None,
+            !blocked,
+            1.0,
+            Some(OFFLINE_CHAT_ACTIONS_HINT),
+        )
+        .clicked()
+        {
+            self.apply_chat_menu_pick(dialog.id, ChatMenuPick::Block(!blocked));
         }
     }
 
@@ -40893,8 +40944,9 @@ impl CacheChat {
                                         egui::RichText::new(&peer_info_about)
                                             .color(colors.window_fg),
                                     );
+                                    let about_caption = if dialog.bot || dialog.kind != "user" { "Descrição" } else { "Bio" };
                                     ui.label(
-                                        egui::RichText::new("Bio")
+                                        egui::RichText::new(about_caption)
                                             .size(12.0)
                                             .color(colors.window_sub_text_fg),
                                     );
@@ -40921,6 +40973,13 @@ impl CacheChat {
                                 self.info_media_page = Some(tab);
                             }
                         });
+                        if dialog.bot {
+                            ui.add_space(12.0);
+                            crate::visual_v2::section_card_frame(&colors, 24).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                self.info_bot_actions(ui, &dialog);
+                            });
+                        }
 
                         // Members card right after the media list, as in V1/tdesktop
                         // (each media row opens its gallery; no Members/Media tabs).
@@ -46748,6 +46807,7 @@ mod tests {
                     slowmode_next_send_date: None,
                     verified: false,
                     blocked: false,
+                    bot_can_join_groups: None,
                     media: Vec::new(),
                 },
             );
@@ -46913,6 +46973,7 @@ mod tests {
             slowmode_next_send_date: None,
             verified: false,
             blocked: false,
+            bot_can_join_groups: None,
             media: Vec::new(),
         }
     }
@@ -52344,6 +52405,67 @@ mod info_media_page_tests {
         assert!(requests.try_iter().any(|request| matches!(request,
             Request::Page { before: Some(5021), .. }
         )));
+    }
+
+    /// tdesktop's bot profile: description and @username in the info block,
+    /// "Adicionar ao grupo" (disabled) and "Parar bot"; a plain user keeps
+    /// the bio with its caption and gets no bot actions. V1 and V2.
+    #[test]
+    fn bot_profile_shows_description_and_actions_user_profile_shows_bio() {
+        for visual_v2 in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
+            let mut bot = folder_fixture_dialog(7, "user", "HermesBot", 0, false, false, false, 0);
+            bot.bot = true;
+            let user = folder_fixture_dialog(8, "user", "Ana", 0, false, false, true, 1);
+            app.dialogs = vec![bot, user];
+            for (id, username, about, can_join) in [
+                (7, "hermes_bot", "Busca torrents para você.", Some(true)),
+                (8, "ana", "Minha bio pessoal", None),
+            ] {
+                let mut info = peer_info_with_online(id, None);
+                info.kind = "user".into();
+                info.is_group = false;
+                info.members = None;
+                info.username = Some(username.into());
+                info.about = about.into();
+                info.bot_can_join_groups = can_join;
+                app.peer_info.insert(id, info);
+            }
+            let mut texts_for = |app: &mut CacheChat, peer| {
+                app.peer = Some(peer);
+                app.info_modal = true;
+                let mut texts = Vec::new();
+                for _ in 0..6 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 900.0))),
+                        ..Default::default()
+                    };
+                    let output = ctx.run_ui(input, |ui| app.info_modal_layer(ui.ctx()));
+                    fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+                        match shape {
+                            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                            egui::Shape::Vec(nested) => nested.iter().for_each(|shape| walk(shape, out)),
+                            _ => {}
+                        }
+                    }
+                    texts.clear();
+                    output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut texts));
+                }
+                texts
+            };
+            let label = format!("v2={visual_v2}");
+            let bot_texts = texts_for(&mut app, 7);
+            for wanted in ["Busca torrents para você.", "Descrição", "@hermes_bot", "Nome de usuário", "Adicionar ao grupo", "Parar bot"] {
+                assert!(bot_texts.iter().any(|t| t == wanted), "{label}: bot panel lacks {wanted:?}: {bot_texts:?}");
+            }
+            let user_texts = texts_for(&mut app, 8);
+            for wanted in ["Minha bio pessoal", "Bio", "@ana"] {
+                assert!(user_texts.iter().any(|t| t == wanted), "{label}: user panel lacks {wanted:?}: {user_texts:?}");
+            }
+            assert!(!user_texts.iter().any(|t| t == "Parar bot" || t == "Adicionar ao grupo"), "{label}");
+        }
     }
 
     /// Both profile styles, narrow and wide modal, with no server counts and a
