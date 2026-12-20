@@ -40610,25 +40610,19 @@ impl CacheChat {
             p.galley(pos, galley, rank_color);
         }
         let text_width = (text_right - row.left() - 78.0).max(20.0);
-        let name = p.layout(
-            member.name.clone(),
-            font(appearance::STYLE_DIALOG_NAME),
-            colors.window_fg,
-            text_width,
-        );
-        p.galley(pos2(row.left() + 78.0, row.top() + 9.0), name, colors.window_fg);
+        // One clipped line each, so a long name or status never runs into
+        // the next line or under the rank.
+        let name_font = font(appearance::STYLE_DIALOG_NAME);
+        list_line_parts(ui, pos2(row.left() + 78.0, row.top() + 9.0), text_width,
+            &[(&member.name, name_font, colors.window_fg)]);
         let (status, online) = if member.is_self {
             ("online".to_owned(), true)
         } else {
             crate::rich_text::format_presence(&member.presence)
         };
-        p.text(
-            pos2(row.left() + 78.0, row.top() + 31.0),
-            Align2::LEFT_TOP,
-            status,
-            font(appearance::STYLE_DIALOG_PREVIEW),
-            if online { colors.window_active_text_fg } else { colors.dialogs_text_fg },
-        );
+        let status_color = if online { colors.window_active_text_fg } else { colors.dialogs_text_fg };
+        list_line_parts(ui, pos2(row.left() + 78.0, row.top() + 31.0), text_width,
+            &[(&status, font(appearance::STYLE_DIALOG_PREVIEW), status_color)]);
         response.clicked() && !member.is_self
     }
 
@@ -52528,7 +52522,7 @@ mod info_media_page_tests {
             app.avatars.insert((-9101, 55), Some(texture.clone()));
             app.group_members.insert(7, vec![online::GroupMember {
                 id: -9101,
-                name: "Membro Um".into(),
+                name: "Membro Um com um apelido comprido demais para caber".into(),
                 username: String::new(),
                 rank: "Chucro".into(),
                 administrator: false,
@@ -52550,7 +52544,13 @@ mod info_media_page_tests {
                 egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
                 _ => None,
             });
-            let name = at("Membro Um").unwrap_or_else(|| panic!("v2={visual_v2}: member name"));
+            let name_text = shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with("Membro Um") => Some(text.clone()),
+                _ => None,
+            }).unwrap_or_else(|| panic!("v2={visual_v2}: member name"));
+            // A long name stays on one clipped line instead of running into the status.
+            assert_eq!(name_text.galley.rows.len(), 1, "v2={visual_v2}: long name wraps");
+            let name = name_text.pos;
             let status = at("visto recentemente").unwrap_or_else(|| panic!("v2={visual_v2}: member status"));
             let rank = at("Chucro").unwrap_or_else(|| panic!("v2={visual_v2}: member rank"));
             assert!(status.y > name.y && (status.x - name.x).abs() < 1.0, "v2={visual_v2}: status under the name");
