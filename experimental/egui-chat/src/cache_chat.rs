@@ -5048,18 +5048,26 @@ fn positive_online_count(count: Option<i32>) -> Option<i32> {
 }
 
 /// Web K subtitle: "1.234 membros" / "1.234 inscritos", plus " · N online".
-fn member_subtitle(kind: &str, members: Option<i32>, online: Option<i32>) -> String {
-    let group = |n: i32| {
-        let digits = n.to_string();
-        let mut out = String::new();
-        for (i, c) in digits.chars().enumerate() {
-            if i > 0 && (digits.len() - i) % 3 == 0 {
-                out.push('.');
-            }
-            out.push(c);
+/// pt-BR thousands grouping: 39456 -> "39.456".
+fn group_digits(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::from(if n < 0 { "-" } else { "" });
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('.');
         }
-        out
-    };
+        out.push(c);
+    }
+    out
+}
+
+/// "1 foto", "39.456 fotos": grouped count plus singular/plural noun.
+fn count_label(n: i64, one: &str, many: &str) -> String {
+    format!("{} {}", group_digits(n), if n == 1 { one } else { many })
+}
+
+fn member_subtitle(kind: &str, members: Option<i32>, online: Option<i32>) -> String {
+    let group = |n: i32| group_digits(i64::from(n));
     let word = if kind == "channel" { "inscritos" } else { "membros" };
     match (members, online) {
         (Some(m), Some(o)) if kind != "channel" => format!("{} {word}, {} online", group(m), group(o)),
@@ -39947,7 +39955,7 @@ impl CacheChat {
             colors.menu_icon_fg,
         );
         let label = match self.media_count_for(peer, SharedMediaTab::Photos) {
-            Some(count) if count > 0 => format!("{count} {}", if count == 1 { "foto" } else { "fotos" }),
+            Some(count) if count > 0 => count_label(count, "foto", "fotos"),
             _ => "Galeria de fotos".to_owned(),
         };
         ui.painter().text(
@@ -39958,6 +39966,70 @@ impl CacheChat {
             colors.window_fg,
         );
         response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    }
+
+    /// tdesktop's shared-media list ("39.456 fotos", "12 vídeos", ...):
+    /// returns the section a clicked row opens.
+    fn info_media_rows(
+        &mut self,
+        ui: &mut Ui,
+        peer: i64,
+        info: Option<&online::PeerInfo>,
+        colors: crate::theme::Palette,
+    ) -> Option<SharedMediaTab> {
+        let mut open_tab = None;
+        // Shared media rows: use server totals once available; until
+        // then use the local index and loaded history.
+        let media = match info.map(|info| info.media.clone()).filter(|media| !media.is_empty()) {
+            Some(media) => media,
+            None => {
+                self.load_media_counts(peer);
+                self.local_media_entries(peer)
+            }
+        };
+        if !media.iter().any(|count| count.kind == "photo")
+            && self.info_gallery_row(ui, peer, colors)
+        {
+            open_tab = Some(SharedMediaTab::Photos);
+        }
+        for count in &media {
+            let Some((icon, one, many, tab)) = info_media_row(count.kind) else {
+                continue;
+            };
+            let (row, response) = ui.allocate_exact_size(
+                vec2(ui.available_width(), 37.5),
+                if tab.is_some() { egui::Sense::click() } else { egui::Sense::hover() },
+            );
+            let p = ui.painter();
+            if tab.is_some() && response.hovered() {
+                p.rect_filled(row, 0, colors.window_bg_over);
+            }
+            let icon_center = pos2(row.left() + 35.0, row.center().y);
+            if count.kind == "poll" {
+                // tdesktop's poll glyph: three rounded bars of
+                // different heights (no such icon is bundled).
+                for (i, h) in [10.0_f32, 16.0, 7.0].into_iter().enumerate() {
+                    let x = icon_center.x - 5.0 + i as f32 * 5.0;
+                    p.line_segment(
+                        [pos2(x, icon_center.y + 7.0 - h), pos2(x, icon_center.y + 7.0)],
+                        egui::Stroke::new(1.8, colors.menu_icon_fg),
+                    );
+                }
+            } else {
+                crate::icons::draw(p, icon_center, icon, 20.0, colors.menu_icon_fg);
+            }
+            p.text(
+                pos2(row.left() + 78.0, row.center().y),
+                Align2::LEFT_CENTER,
+                count_label(i64::from(count.count), one, many),
+                appearance::themed_font(ui.ctx(), appearance::STYLE_DIALOG_PREVIEW),
+                colors.window_fg,
+            );
+            if response.clicked() {
+                open_tab = tab;
+            }
+        }
+        open_tab
     }
 
     fn info_panel(&mut self, ui: &mut Ui) {
@@ -40167,61 +40239,12 @@ impl CacheChat {
                     ui.add_space(8.0);
                 }
 
-                // Shared media rows: use server totals once available; until
-                // then use the local index and loaded history.
-                let media = match info.as_ref().map(|info| info.media.clone()).filter(|media| !media.is_empty()) {
-                    Some(media) => media,
-                    None => {
-                        self.load_media_counts(dialog.id);
-                        self.local_media_entries(dialog.id)
-                    }
-                };
-                {
-                    ui.add_space(if details.is_empty() { 8.0 } else { 0.0 });
-                    if !media.iter().any(|count| count.kind == "photo")
-                        && self.info_gallery_row(ui, dialog.id, colors)
-                    {
-                        open_tab = Some(SharedMediaTab::Photos);
-                    }
-                    for count in &media {
-                        let Some((icon, one, many, tab)) = info_media_row(count.kind) else {
-                            continue;
-                        };
-                        let (row, response) = ui.allocate_exact_size(
-                            vec2(width, 37.5),
-                            if tab.is_some() { egui::Sense::click() } else { egui::Sense::hover() },
-                        );
-                        let p = ui.painter();
-                        if tab.is_some() && response.hovered() {
-                            p.rect_filled(row, 0, colors.window_bg_over);
-                        }
-                        let icon_center = pos2(row.left() + 35.0, row.center().y);
-                        if count.kind == "poll" {
-                            // tdesktop's poll glyph: three rounded bars of
-                            // different heights (no such icon is bundled).
-                            for (i, h) in [10.0_f32, 16.0, 7.0].into_iter().enumerate() {
-                                let x = icon_center.x - 5.0 + i as f32 * 5.0;
-                                p.line_segment(
-                                    [pos2(x, icon_center.y + 7.0 - h), pos2(x, icon_center.y + 7.0)],
-                                    egui::Stroke::new(1.8, colors.menu_icon_fg),
-                                );
-                            }
-                        } else {
-                            crate::icons::draw(p, icon_center, icon, 20.0, colors.menu_icon_fg);
-                        }
-                        p.text(
-                            pos2(row.left() + 78.0, row.center().y),
-                            Align2::LEFT_CENTER,
-                            format!("{} {}", count.count, if count.count == 1 { one } else { many }),
-                            font(appearance::STYLE_DIALOG_PREVIEW),
-                            colors.window_fg,
-                        );
-                        if response.clicked() {
-                            open_tab = tab;
-                        }
-                    }
-                    ui.add_space(8.0);
+                // Shared media rows, below the cover and details as in tdesktop.
+                ui.add_space(if details.is_empty() { 8.0 } else { 0.0 });
+                if let Some(tab) = self.info_media_rows(ui, dialog.id, info.as_ref(), colors) {
+                    open_tab = Some(tab);
                 }
+                ui.add_space(8.0);
 
                 // Members: tdesktop's "N MEMBERS" header and the list.
                 if has_members {
@@ -40511,11 +40534,6 @@ impl CacheChat {
                     prepare_member_list(ui.ctx(), members);
                 }
 
-                // Pinned above the scroll area: the gallery is one click away
-                // without scrolling past a long member list.
-                if self.info_gallery_row(ui, dialog.id, colors) {
-                    self.info_media_page = Some(SharedMediaTab::Photos);
-                }
                 // Each peer and tab (and media sub-tab) keeps its own offset.
                 let tab_state_id = egui::Id::new(("info-panel-v2-tab", dialog.id));
                 let scroll_tab = ui.ctx().data(|d| d.get_temp::<u8>(tab_state_id)).unwrap_or(0);
@@ -40703,6 +40721,18 @@ impl CacheChat {
                                 }
                             });
                         }
+
+                        // Shared media counts below the cover, actions and
+                        // details, before the member list (tdesktop's order).
+                        ui.add_space(12.0);
+                        let media_info = self.peer_info.get(&dialog.id).cloned();
+                        crate::visual_v2::section_card_frame(&colors, 24).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            if let Some(tab) = self.info_media_rows(ui, dialog.id, media_info.as_ref(), colors) {
+                                self.info_media_page = Some(tab);
+                            }
+                        });
 
                         // Pill tab bar (height: 48px, border-radius: 24px)
                         ui.add_space(12.0);
@@ -50116,6 +50146,45 @@ mod tests {
         assert_eq!(member_subtitle("channel", Some(1234567), Some(9)), "1.234.567 inscritos");
         assert_eq!(member_subtitle("channel", Some(13), None), "13 inscritos");
         assert_eq!(member_subtitle("group", None, None), "Grupo");
+    }
+
+    #[test]
+    fn media_count_labels_use_pt_br_grouping_and_plural() {
+        assert_eq!(count_label(1, "foto", "fotos"), "1 foto");
+        assert_eq!(count_label(2, "foto", "fotos"), "2 fotos");
+        assert_eq!(count_label(39456, "foto", "fotos"), "39.456 fotos");
+        assert_eq!(count_label(1_234_567, "vídeo", "vídeos"), "1.234.567 vídeos");
+    }
+
+    #[test]
+    fn profile_media_counts_are_painted_below_the_name() {
+        for visual_v2 in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
+            app.dialogs = vec![folder_fixture_dialog(7, "group", "Amor e ódio", 0, false, false, true, 0)];
+            app.peer = Some(7);
+            app.info_modal = true;
+            app.media_counts.insert(7, vec![("photo".to_owned(), 39456), ("video".to_owned(), 1)]);
+            let mut texts = Vec::new();
+            for step in 0..3 {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 900.0))),
+                    time: Some(f64::from(step) / 60.0),
+                    ..Default::default()
+                }, |ui| app.info_modal_layer(ui.ctx()));
+                out.textures_delta.clear();
+                texts = out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos.y)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+            }
+            let y = |wanted: &str| texts.iter().find(|(text, _)| text == wanted).map(|(_, y)| *y)
+                .unwrap_or_else(|| panic!("v2={visual_v2}: no {wanted:?} in {texts:?}"));
+            assert!(y("39.456 fotos") > y("Amor e ódio"), "v2={visual_v2}: count above the name");
+            assert!(y("1 vídeo") > y("39.456 fotos"), "v2={visual_v2}");
+            assert!(!texts.iter().any(|(text, _)| text == "39456 fotos"), "v2={visual_v2}");
+        }
     }
 
     #[test]
