@@ -3264,6 +3264,11 @@ pub(crate) enum Request {
         send_as_id: Option<i64>,
         silent: bool,
     },
+    CallStart(i64),
+    CallAccept(i64),
+    CallReject(i64),
+    CallHangup(i64),
+    CallSetMuted(i64, bool),
     /// Voice-to-text from the "Aa" chip on a voice bubble.
     Transcribe {
         peer: i64,
@@ -4294,6 +4299,8 @@ pub(crate) enum Update {
     DownloadProgress(MediaKey, Option<u64>),
     DocumentSaved(MediaKey, Result<Option<PathBuf>, String>),
     Event(Vec<UiEvent>),
+    VoiceCall(rustgram_core::voice_call::VoiceCallEvent),
+    VoiceCallError { call_id: i64, message: String },
     Sent {
         peer: i64,
         result: Result<Option<MessageRow>, String>,
@@ -7585,6 +7592,8 @@ fn worker(
                 Request::CacheSize | Request::CacheUsage | Request::ClearCache => continue,
                 Request::FetchTelegramThemes { .. } | Request::SetTelegramChatTheme { .. } => continue,
                 Request::MyAccount => continue,
+                Request::CallStart(_) | Request::CallAccept(_) | Request::CallReject(_)
+                | Request::CallHangup(_) | Request::CallSetMuted(_, _) => continue,
                 // Prefetch only runs on the live worker.
                 Request::PrefetchPage { .. } => continue,
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -7925,6 +7934,21 @@ fn passcode_error(error: &rustgram_core::error::UiError) -> String {
         ),
         "PASSCODE_DAMAGED" => "Os dados criptografados não podem ser lidos.".into(),
         _ => error.message.clone(),
+    }
+}
+
+fn publish_voice_call_result(
+    sink: &LiveSink,
+    call_id: i64,
+    result: Result<rustgram_core::voice_call::VoiceCallSnapshot, rustgram_core::error::UiError>,
+) {
+    use rustgram_core::voice_call::VoiceCallEvent;
+    match result {
+        Ok(call) => sink.publish(Update::VoiceCall(VoiceCallEvent::Changed { call })),
+        Err(error) => sink.publish(Update::VoiceCallError {
+            call_id,
+            message: live_error(error),
+        }),
     }
 }
 
@@ -8451,6 +8475,26 @@ fn online_worker(
             }
         }
         match request {
+            Request::CallStart(peer_id) => {
+                let result = runtime.block_on(telegram.voice_calls.start_outgoing(&telegram, peer_id));
+                publish_voice_call_result(&sink, 0, result);
+            }
+            Request::CallAccept(call_id) => {
+                let result = runtime.block_on(telegram.voice_calls.accept(&telegram, call_id));
+                publish_voice_call_result(&sink, call_id, result);
+            }
+            Request::CallReject(call_id) => {
+                let result = runtime.block_on(telegram.voice_calls.reject(&telegram, call_id));
+                publish_voice_call_result(&sink, call_id, result);
+            }
+            Request::CallHangup(call_id) => {
+                let result = runtime.block_on(telegram.voice_calls.hangup(&telegram, call_id));
+                publish_voice_call_result(&sink, call_id, result);
+            }
+            Request::CallSetMuted(call_id, muted) => {
+                let result = telegram.voice_calls.set_muted(call_id, muted);
+                publish_voice_call_result(&sink, call_id, result);
+            }
             Request::Mcp(call) => {
                 let telegram = telegram.clone();
                 runtime.spawn(async move { call.run(&telegram).await });
@@ -14387,6 +14431,9 @@ pub struct CacheChat {
     info_menu_open: bool,
     connected: bool,
     connection_activity: Option<ConnectionActivity>,
+    voice_call: Option<rustgram_core::voice_call::VoiceCallSnapshot>,
+    voice_backend_available: bool,
+    voice_backend_reason: Option<String>,
     drafts: HashMap<i64, ComposerDraft>,
     draft_stashes: HashMap<i64, MessageStash>,
     composing: Option<(i32, bool)>,
@@ -15720,6 +15767,9 @@ impl CacheChat {
             } else {
                 None
             },
+            voice_call: None,
+            voice_backend_available: false,
+            voice_backend_reason: Some("Chamadas de voz não disponíveis neste build.".into()),
             drafts: HashMap::new(),
             draft_stashes: HashMap::new(),
             composing: None,
@@ -21656,6 +21706,15 @@ impl CacheChat {
                         self.event(event);
                     }
                 }
+                Update::VoiceCall(event) => self.apply_voice_call_event(event),
+                Update::VoiceCallError { call_id, message } => {
+                    if let Some(call) = self.voice_call.as_mut().filter(|call| call.call_id == call_id) {
+                        call.state = rustgram_core::voice_call::VoiceCallState::Failed;
+                        call.error = Some(message);
+                    } else {
+                        self.notify(message);
+                    }
+                }
                 Update::TopicSent { peer, topic, result } => {
                     self.sending = None;
                     let key = (peer, topic);
@@ -22582,6 +22641,7 @@ impl CacheChat {
 
     fn event(&mut self, event: UiEvent) {
         match event {
+            UiEvent::VoiceCall { event } => self.apply_voice_call_event(event),
             UiEvent::Upload { token, bytes } => {
                 if let Some((job, item)) = token
                     .strip_prefix("egui-attachment-")
@@ -22922,6 +22982,90 @@ impl CacheChat {
             }
             _ => {}
         }
+    }
+
+    fn apply_voice_call_event(&mut self, event: rustgram_core::voice_call::VoiceCallEvent) {
+        use rustgram_core::voice_call::VoiceCallEvent as CallEvent;
+        match event {
+            CallEvent::BackendStatus { available, reason } => {
+                self.voice_backend_available = available;
+                self.voice_backend_reason = reason;
+            }
+            CallEvent::Changed { call } => {
+                self.voice_call = Some(call);
+            }
+            // Signaling is owned by the call engine/core. The UI never parses
+            // or displays opaque signaling payloads.
+            CallEvent::Signaling { .. } => {}
+        }
+    }
+
+    fn show_voice_call_panel(&mut self, ctx: &egui::Context) {
+        let Some(call) = self.voice_call.clone() else { return; };
+        if call.state == rustgram_core::voice_call::VoiceCallState::Active {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        use rustgram_core::voice_call::{VoiceCallDirection, VoiceCallState};
+        let phase = match call.state {
+            VoiceCallState::Ringing if call.direction == VoiceCallDirection::Incoming => crate::voice_call_ui::CallPhase::Incoming,
+            VoiceCallState::Ringing => crate::voice_call_ui::CallPhase::Outgoing,
+            VoiceCallState::Connecting => crate::voice_call_ui::CallPhase::Connecting,
+            VoiceCallState::Active => crate::voice_call_ui::CallPhase::Active,
+            VoiceCallState::Ending | VoiceCallState::Ended => crate::voice_call_ui::CallPhase::Ending,
+            VoiceCallState::Failed => crate::voice_call_ui::CallPhase::Failed,
+        };
+        let elapsed = call.started_at.map_or(Duration::ZERO, |started| {
+            Duration::from_secs(
+                (chrono::Utc::now().timestamp() - started).max(0) as u64,
+            )
+        });
+        let peer_name = self.dialogs.iter().find(|dialog| dialog.id == call.peer_id)
+            .map(|dialog| dialog.title.clone())
+            .unwrap_or_else(|| self.peer_info.get(&call.peer_id).map(|info| info.title.clone()).filter(|name| !name.is_empty()).unwrap_or_else(|| "Telegram".into()));
+        let card = crate::voice_call_ui::CallCard {
+            peer_name,
+            phase,
+            elapsed,
+            muted: call.muted,
+            error: call.error.clone(),
+            backend_available: self.voice_backend_available,
+            backend_reason: self.voice_backend_reason.clone(),
+        };
+        let mut action = None;
+        egui::Area::new(egui::Id::new("voice-call-panel"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -24.0))
+            .show(ctx, |ui| action = crate::voice_call_ui::show(ui, &card, &self.language));
+        let request = match action {
+            Some(crate::voice_call_ui::CallAction::Accept) => Some(Request::CallAccept(call.call_id)),
+            Some(crate::voice_call_ui::CallAction::Reject) => Some(Request::CallReject(call.call_id)),
+            Some(crate::voice_call_ui::CallAction::ToggleMute) => Some(Request::CallSetMuted(call.call_id, !call.muted)),
+            Some(crate::voice_call_ui::CallAction::Hangup) => Some(Request::CallHangup(call.call_id)),
+            Some(crate::voice_call_ui::CallAction::Dismiss) => {
+                self.voice_call = None;
+                None
+            }
+            None => None,
+        };
+        if let Some(request) = request {
+            let _ = self.request.send(request);
+        }
+    }
+
+    fn end_voice_call_on_close(&mut self) {
+        use rustgram_core::voice_call::{VoiceCallDirection, VoiceCallState};
+        let Some(call) = self.voice_call.as_ref() else { return; };
+        let request = if call.state == VoiceCallState::Ringing
+            && call.direction == VoiceCallDirection::Incoming
+        {
+            Request::CallReject(call.call_id)
+        } else if matches!(call.state, VoiceCallState::Ended | VoiceCallState::Failed) {
+            return;
+        } else {
+            Request::CallHangup(call.call_id)
+        };
+        let _ = self.request.send(request);
+        self.voice_call = None;
     }
 
     fn notify(&mut self, message: impl Into<String>) {
@@ -39576,18 +39720,21 @@ impl CacheChat {
                     pos2(right_edge - btn_size, btn_y),
                     vec2(btn_size, btn_size),
                 );
-                // ponytail: calls are not implemented, so this is a disabled placeholder.
-                appearance::on_hover_text(
-                    icon_button(
+                let call_button = icon_button(
                         ui,
                         call_rect,
                         "chat-call",
                         Icon::Call,
                         colors.menu_icon_fg,
-                        false,
-                    ),
-                    "Chamadas 1:1 indisponíveis: backend de voz não integrado",
-                );
+                        self.connected && self.voice_backend_available && self.voice_call.is_none(),
+                    );
+                let tooltip = self.voice_backend_reason.as_deref()
+                    .unwrap_or("Iniciar chamada de voz");
+                if appearance::on_hover_text(call_button, tooltip).clicked()
+                    && self.connected && self.voice_backend_available
+                {
+                    let _ = self.request.send(Request::CallStart(self.peer.unwrap_or_default()));
+                }
                 right_edge = call_rect.left() - 2.0;
             }
             if let Some(dialog) = selected_dialog.as_ref()
@@ -41704,12 +41851,10 @@ impl CacheChat {
             if info.clicked() {
                 self.show_peer_info(can_open_info, true);
             }
-            // Call button on private user chats, like tdesktop. Keep it
-            // unavailable until a Telegram P2P signaling and media backend is
-            // integrated; audio playback and voice-note capture are separate.
+            // The core reports backend capability at runtime. A compiled
+            // no-backend build keeps the action disabled with its exact reason.
             if has_call {
-                appearance::on_hover_text(
-                    icon_button(
+                let call_button = icon_button(
                         ui,
                         Rect::from_center_size(
                             header.right_center() - vec2(108.0, 0.0),
@@ -41718,10 +41863,15 @@ impl CacheChat {
                         "chat-call",
                         Icon::Call,
                         colors.menu_icon_fg,
-                        false,
-                    ),
-                    "Chamadas 1:1 indisponíveis: backend de voz não integrado",
-                );
+                        self.connected && self.voice_backend_available && self.voice_call.is_none(),
+                    );
+                let tooltip = self.voice_backend_reason.as_deref().unwrap_or("Iniciar chamada de voz");
+                if appearance::on_hover_text(call_button, tooltip).clicked()
+                    && let Some(peer) = self.peer
+                    && self.voice_backend_available
+                {
+                    let _ = self.request.send(Request::CallStart(peer));
+                }
             }
         }
         let search_open = self.search_open && self.connected && self.peer.is_some();
@@ -45522,6 +45672,7 @@ impl eframe::App for CacheChat {
         if ctx.input(|input| input.viewport().close_requested()) {
             if self.quit_requested {
                 self.quit_requested = false;
+                self.end_voice_call_on_close();
                 self.revoke_mcp(None, false);
             } else if should_hide_to_tray(
                 true,
@@ -45536,6 +45687,7 @@ impl eframe::App for CacheChat {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 return;
             } else {
+                self.end_voice_call_on_close();
                 self.revoke_mcp(None, false);
             }
         }
@@ -45594,6 +45746,7 @@ impl eframe::App for CacheChat {
             self.phone_login_screen(ui);
             return;
         }
+        self.show_voice_call_panel(ctx);
         let can_cancel_selection = self.selection_active()
             && !ctx.text_edit_focused()
             && !egui::Popup::is_any_open(ctx)

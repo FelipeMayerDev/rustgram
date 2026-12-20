@@ -35,6 +35,10 @@ pub(crate) enum CallAction {
     Dismiss,
 }
 
+pub(crate) fn accept_enabled(card: &CallCard) -> bool {
+    card.backend_available
+}
+
 fn text(source: &str, language: &str) -> String {
     let translated = rustgram_core::i18n::tr(source);
     if translated != source {
@@ -127,7 +131,7 @@ pub(crate) fn show(ui: &mut Ui, card: &CallCard, language: &str) -> Option<CallA
                 match card.phase {
                     CallPhase::Incoming => {
                         let accept = ui.add_enabled(
-                            card.backend_available,
+                            accept_enabled(card),
                             egui::Button::new(text("Accept", language)),
                         );
                         if !card.backend_available {
@@ -186,5 +190,24 @@ mod tests {
     fn phase_action_contract_is_stable() {
         assert_eq!(CallAction::Accept, CallAction::Accept);
         assert_ne!(CallPhase::Incoming, CallPhase::Active);
+    }
+
+    #[test]
+    fn incoming_fixture_is_not_accepted_without_backend_in_v1_or_v2() {
+        let ctx = egui::Context::default();
+        let card = CallCard {
+            peer_name: "Fixture contact".into(),
+            phase: CallPhase::Incoming,
+            elapsed: Duration::ZERO,
+            muted: false,
+            error: None,
+            backend_available: false,
+            backend_reason: Some("fixture: no native backend".into()),
+        };
+        for visual_v2 in [false, true] {
+            crate::theme::set_visual_v2(&ctx, visual_v2);
+            assert_eq!(crate::theme::is_visual_v2(&ctx), visual_v2);
+            assert!(!accept_enabled(&card));
+        }
     }
 }
