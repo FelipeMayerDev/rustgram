@@ -14,6 +14,7 @@ mod about_dialog;
 mod bubble;
 mod motion;
 mod cache_chat;
+mod single_instance;
 mod attachment_media;
 mod audio_output;
 mod composer_format;
@@ -145,12 +146,27 @@ fn main() -> eframe::Result {
     let about_fixture = std::env::args().any(|arg| arg == "--fixture-about");
     let scheduled_message_fixture =
         std::env::args().any(|arg| arg == "--fixture-scheduled-message");
+    let link = single_instance::link_arg(std::env::args().skip(1));
     // Packaged binaries open the real client on double-click. Explicit
     // arguments retain the fixture, benchmark and classic launch modes.
-    let packaged = option_env!("RUSTGRAM_PACKAGE").is_some() && std::env::args_os().len() == 1;
+    let packaged = option_env!("RUSTGRAM_PACKAGE").is_some()
+        && (std::env::args_os().len() == 1 || (std::env::args_os().len() == 2 && link.is_some()));
     let live = packaged || !std::env::args().any(|arg| arg.starts_with("--fixture-"))
         && std::env::args().any(|arg| arg == "--live");
     let dev = std::env::args().any(|arg| arg == "--dev");
+    let primary = if live {
+        match single_instance::file().map(|path| single_instance::claim(&path, link.as_deref())) {
+            Some(Ok(None)) => return Ok(()), // forwarded to the running window
+            Some(Ok(Some(primary))) => Some(primary),
+            Some(Err(err)) => {
+                eprintln!("single instance: {err}");
+                None
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     let pinned_fixture = std::env::args().any(|arg| arg == "--fixture-pinned");
     let settings_fixture = std::env::args().any(|arg| arg == "--fixture-settings");
     let light_theme_fixture = std::env::args().any(|arg| arg == "--fixture-light-theme");
@@ -710,6 +726,7 @@ fn main() -> eframe::Result {
                     light_theme_fixture,
                     visual_v2_fixture,
                 );
+                app.attach_instance(primary.map(|p| p.serve(ctx.clone())), link.clone());
                 if emoji_status_fixture {
                     app.open_emoji_status_fixture();
                 } else if main_menu_fixture {

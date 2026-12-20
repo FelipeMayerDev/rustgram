@@ -84,7 +84,7 @@ const MAX_ATTACHMENT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_POLL_QUESTION_LEN: usize = 255;
 const MAX_POLL_ANSWER_LEN: usize = 100;
 const MAX_POLL_ANSWERS: usize = 12;
-const APP_ID: &str = "app.rustgram.desktop";
+pub(crate) const APP_ID: &str = "app.rustgram.desktop";
 const DEMO_CACHE_SIZE: u64 = 428_000_000;
 
 fn should_hide_to_tray(
@@ -1403,6 +1403,10 @@ fn parse_telegram_link(url: &str) -> Option<TelegramLink> {
         return None;
     }
     Some(TelegramLink::Username { username: username.to_owned(), message })
+}
+
+pub(crate) fn is_telegram_link(url: &str) -> bool {
+    parse_telegram_link(url).is_some()
 }
 
 fn masked_text_url(url: &str, text: &str, entities: &[chats::Entity]) -> bool {
@@ -13241,6 +13245,9 @@ impl PickerState {
 
 pub struct CacheChat {
     mcp: Option<mcp::Server>,
+    // Single-instance forwarding state.
+    instance_inbox: Option<std::sync::mpsc::Receiver<String>>,
+    pending_link: Option<String>,
     window_position_checked: bool,
     /// Chat whose bot "Menu" command panel is open (tdesktop's bot menu).
     bot_menu_peer: Option<i64>,
@@ -14400,6 +14407,8 @@ impl CacheChat {
             sidebar_ratio: None,
             sidebar_window_width: 0.0,
             mcp: mcp::autostart(ctx),
+            instance_inbox: None,
+            pending_link: None,
             theme: dev.then(crate::theme::Watcher::new),
             request,
             page_requests,
@@ -31658,6 +31667,42 @@ impl CacheChat {
         self.my_account_requested = true;
     }
 
+    // Single-instance forwarded launch handling.
+    pub fn attach_instance(
+        &mut self,
+        inbox: Option<std::sync::mpsc::Receiver<String>>,
+        link: Option<String>,
+    ) {
+        self.instance_inbox = inbox;
+        self.pending_link = link;
+    }
+
+    /// Second launches raise the window; links wait for a connected, unlocked, loaded list.
+    fn handle_instance_messages(&mut self, ctx: &egui::Context) {
+        while let Some(url) = self
+            .instance_inbox
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+            if !url.is_empty() { self.pending_link = Some(url); }
+        }
+        // Never route while offline: follow_message_link would hand tg:// to the
+        // browser, which re-launches us and loops.
+        if self.connected
+            && !self.locked
+            && !self.dialogs.is_empty()
+            && let Some(url) = self.pending_link.take()
+        {
+            self.follow_message_link(ctx, url, false);
+        }
+    }
+
     pub fn open_emoji_status_fixture(&mut self) {
         self.open_main_menu_fixture();
         self.emoji_status_open = true;
@@ -41872,6 +41917,7 @@ impl eframe::App for CacheChat {
         self.initialize_tray(ctx);
         self.handle_tray_actions(ctx);
         self.handle_notification_clicks(ctx);
+        self.handle_instance_messages(ctx);
         if !self.recents_loaded
             && let Some(storage) = frame.storage_mut()
         {

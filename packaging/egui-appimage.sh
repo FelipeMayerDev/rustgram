@@ -19,10 +19,11 @@ cat > "$app/rustgram.desktop" <<'DESKTOP'
 [Desktop Entry]
 Name=Rustgram
 Type=Application
-Exec=rustgram
+Exec=rustgram %u
 Icon=rustgram
 Terminal=false
 Categories=Network;InstantMessaging;
+MimeType=x-scheme-handler/tg;
 DESKTOP
 cat > "$app/AppRun" <<'RUN'
 #!/bin/sh

@@ -19,7 +19,32 @@ Use cargo-zigbuild with Zig 0.14.1 and the Rust x86_64-pc-windows-gnu target. Li
 RUSTGRAM_PACKAGE=1 cargo zigbuild --release --locked --no-default-features --target x86_64-pc-windows-gnu --manifest-path experimental/egui-chat/Cargo.toml
 ```
 
-Distribute `experimental/egui-chat/target/x86_64-pc-windows-gnu/release/rustgram-egui-chat.exe` as a standalone executable. Package builds start the live Visual V2 client when launched without arguments. Explicit arguments still select the development modes.
+Distribute `experimental/egui-chat/target/x86_64-pc-windows-gnu/release/rustgram-egui-chat.exe` as a standalone executable. Package builds start the live Visual V2 client when launched without arguments or with a single `tg://` or `t.me` link. Explicit arguments still select the development modes.
+
+## Telegram links
+
+Package builds use one live window per profile. A later launch forwards a `tg://` or `t.me` link to the running client and exits; a launch without a link brings the existing window forward.
+
+On Linux, after installing the AppImage desktop entry, register it as the `tg` handler:
+
+```sh
+xdg-mime default rustgram.desktop x-scheme-handler/tg
+```
+
+On Windows, import a registry file after replacing the executable path with its actual location:
+
+```reg
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Classes\tg]
+@="URL:Telegram Link"
+"URL Protocol"=""
+
+[HKEY_CURRENT_USER\Software\Classes\tg\shell\open\command]
+@="\"C:\\path\\to\\rustgram-egui-chat.exe\" \"%1\""
+```
+
+This replaces Telegram Desktop as the `tg` handler for the current Windows user.
 
 ## Verification
 
