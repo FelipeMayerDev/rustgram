@@ -39,7 +39,7 @@ RUN
 chmod +x "$app/AppRun"
 plugins=(app coreelements playback typefindfunctions autodetect alsa pulseaudio
   audioconvert audioparsers audioresample volume opus ogg isomp4 matroska
-  videoconvertscale videoparsersbad vpx openh264 faad wavparse mpg123 gio)
+  videoconvertscale videoparsersbad soundtouch vpx openh264 faad wavparse mpg123 gio)
 for name in "${plugins[@]}"; do
   cp -L "/usr/lib/gstreamer-1.0/libgst$name.so" "$lib/gstreamer-1.0/"
 done
@@ -49,7 +49,9 @@ ldd "$app/usr/bin/rustgram" "$lib"/gstreamer-1.0/*.so "$lib/libayatana-appindica
 if grep 'not found' "$app/deps"; then exit 1; fi
 awk '$2=="=>" && $3 ~ /^\// {print $3}' "$app/deps" | sort -u > "$app/libs"
 while read -r file; do cp -L "$file" "$lib/"; done < "$app/libs"
-pacman -Qqo $(cat "$app/libs") /usr/lib/gstreamer-1.0/libgstplayback.so /usr/lib/libayatana-appindicator3.so.1 | sort -u > "$app/packages"
+pacman -Qqo $(cat "$app/libs") /usr/lib/gstreamer-1.0/libgstplayback.so \
+  /usr/lib/gstreamer-1.0/libgstsoundtouch.so /usr/lib/libayatana-appindicator3.so.1 \
+  | sort -u > "$app/packages"
 pacman -Q $(cat "$app/packages") > "$licenses/packages.txt"
 while read -r package; do
   if [[ -d /usr/share/licenses/$package ]]; then cp -rL "/usr/share/licenses/$package" "$licenses/"; fi

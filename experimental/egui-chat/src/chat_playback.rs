@@ -1854,6 +1854,10 @@ mod tests {
         std::fs::write(&path, include_bytes!("../fixtures/history-audio.wav")).unwrap();
         let mut playback = Playback::open_audio(path, 0.0).unwrap();
         playback.set_muted(true);
+        for rate in VOICE_SPEEDS {
+            playback.set_rate(rate);
+            assert_eq!(playback.rate, rate, "voice speed {rate}× should be accepted");
+        }
         assert!(!playback.is_paused());
         assert!(!playback.ended());
         std::thread::sleep(Duration::from_millis(250));
