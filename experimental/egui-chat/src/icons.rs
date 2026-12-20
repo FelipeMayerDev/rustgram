@@ -164,7 +164,8 @@ fn source(icon: Icon) -> Option<Source> {
         Icon::Folder => Svg(svg!("folders/svg/folders_custom.svg")),
         Icon::Lock => Svg(svg!("folders/svg/folders_private.svg")),
         Icon::Settings => Svg(svg!("folders/svg/section_settings.svg")),
-        Icon::Photo => Svg(svg!("local_storage/photos.svg")),
+        // ponytail: tdesktop’s wallpaper glyph is not in the bundled icon set.
+        Icon::Photo | Icon::Wallpaper => Svg(svg!("local_storage/photos.svg")),
         Icon::Video => Svg(svg!("local_storage/videos.svg")),
         Icon::File => Svg(svg!("local_storage/documents.svg")),
         Icon::Location => Svg(svg!("menu/rich/location.svg")),

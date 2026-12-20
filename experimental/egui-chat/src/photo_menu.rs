@@ -124,8 +124,7 @@ pub fn popup_frame(ctx: &egui::Context) -> Frame {
         .corner_radius(style.corner_radius)
         .stroke(Stroke::new(1.0, style.border));
     if theme::is_visual_v2(ctx) {
-        // Fill is the glass painted inside `show` (needs the final content rect).
-        frame.fill(egui::Color32::TRANSPARENT).shadow(egui::Shadow {
+        frame.shadow(egui::Shadow {
             offset: [0, 4],
             blur: 16,
             spread: 0,
@@ -133,6 +132,31 @@ pub fn popup_frame(ctx: &egui::Context) -> Frame {
         })
     } else {
         frame
+    }
+}
+
+fn menu_frame(ctx: &egui::Context) -> Frame {
+    if theme::is_visual_v2(ctx) {
+        popup_frame(ctx).fill(egui::Color32::TRANSPARENT)
+    } else {
+        popup_frame(ctx)
+    }
+}
+
+// Reserve a paint slot below all rows, including popups that return early.
+fn menu_contents<R>(draw: impl FnOnce(&mut Ui) -> R) -> impl FnOnce(&mut Ui) -> R {
+    move |ui| {
+        if !theme::is_visual_v2(ui.ctx()) {
+            return draw(ui);
+        }
+        let slot = ui.painter().add(egui::Shape::Noop);
+        let result = draw(ui);
+        let style = theme::current(ui.ctx()).photo_menu;
+        let rect = ui.min_rect().expand(f32::from(style.padding));
+        let radius = f32::from(style.corner_radius) - 1.0;
+        let layers = crate::visual_v2::menu_glass_shapes(ui.ctx(), rect, radius);
+        ui.painter().set(slot, egui::Shape::Vec(layers));
+        result
     }
 }
 
@@ -255,10 +279,8 @@ pub fn show(response: &Response, options: Options<'_>, force_open: bool) -> Opti
         } else {
             egui::PopupCloseBehavior::CloseOnClickOutside
         })
-        .frame(if v2 {
-            popup_frame(&response.ctx)
-        } else if reveal_clip.is_none() {
-            popup_frame(&response.ctx)
+        .frame(if v2 || reveal_clip.is_none() {
+            menu_frame(&response.ctx)
         } else {
             // The V1 frame is painted inside the same animated clip as its
             // rows, avoiding a shadow or border flashing in ahead of content.
@@ -267,7 +289,7 @@ pub fn show(response: &Response, options: Options<'_>, force_open: bool) -> Opti
                 .stroke(Stroke::new(1.0, egui::Color32::TRANSPARENT))
                 .shadow(egui::Shadow::NONE)
         })
-        .show(|ui| {
+        .show(menu_contents(|ui| {
             ui.set_min_width(style.width - 2.0 * f32::from(style.padding));
             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
             begin_rows(ui);
@@ -281,7 +303,6 @@ pub fn show(response: &Response, options: Options<'_>, force_open: bool) -> Opti
             } else {
                 None
             };
-            let glass = v2.then(|| ui.painter().add(egui::Shape::Noop));
             let mut action = None;
             if options.reply && action.is_none() {
                 action = item(ui, "Responder", Icon::Reply, false, style)
@@ -378,12 +399,6 @@ pub fn show(response: &Response, options: Options<'_>, force_open: bool) -> Opti
                 }
                 action = seen_items(ui, response.id, seen, style);
             }
-            if let Some(glass) = glass {
-                // Frame rect = content + padding; inset 1px for the stroke.
-                let rect = ui.min_rect().expand(f32::from(style.padding) - 1.0);
-                let shapes = crate::visual_v2::glass_shapes(ui.ctx(), rect, f32::from(style.corner_radius) - 1.0);
-                ui.painter().set(glass, egui::Shape::Vec(shapes));
-            }
             if let (Some(frame_shape), Some((menu_rect, _))) = (frame_shape, reveal_frame)
                 && reveal > 0.0
             {
@@ -393,7 +408,7 @@ pub fn show(response: &Response, options: Options<'_>, force_open: bool) -> Opti
             }
             menu_keys(ui, open_group_id, false);
             action
-        });
+        }));
 
     if let Some(menu_inner) = menu_popup {
         let menu_rect = menu_inner.response.rect;
@@ -594,8 +609,8 @@ fn seen_items(ui: &mut Ui, response_id: egui::Id, seen: &Seen<'_>, style: PhotoM
         .gap(4.0)
         .width(style.width)
         .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
-        .frame(popup_frame(ui.ctx()))
-        .show(|ui| {
+        .frame(menu_frame(ui.ctx()))
+        .show(menu_contents(|ui| {
             ui.set_min_width(style.width - 2.0 * f32::from(style.padding));
             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
             if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -634,7 +649,10 @@ fn seen_items(ui: &mut Ui, response_id: egui::Id, seen: &Seen<'_>, style: PhotoM
                 }
             });
             picked
-        });
+        }));
+    if let Some(menu) = &popup {
+        dismiss_departed_group(ui, state_id, Group::Seen, rect, menu.response.rect);
+    }
     let action = popup.and_then(|popup| popup.inner);
     if action.is_some() {
         ui.data_mut(|data| data.remove::<Group>(state_id));
@@ -701,7 +719,20 @@ fn delete_items(
 }
 
 /// Draws the group row and keeps the open secondary menu in egui's temp data.
-/// Hovering opens it when nothing else is open, and pointer clicks (touch
+// Keep the small gap between the row and the popup traversable. Keyboard
+// navigation must not be cancelled by a stationary pointer elsewhere.
+fn dismiss_departed_group(ui: &Ui, state: egui::Id, group: Group, row: Rect, popup: Rect) {
+    let left = ui.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone))
+        && input.pointer.hover_pos().is_none_or(|p| {
+            !row.expand2(vec2(6.0, 1.0)).contains(p) && !popup.expand(5.0).contains(p)
+        }));
+    if left && ui.data(|d| d.get_temp::<Group>(state)) == Some(group) {
+        ui.data_mut(|d| d.remove::<Group>(state));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Hovering opens the group, and pointer clicks (touch
 /// included) keep it open, like egui's `SubMenu`; only the keyboard toggles,
 /// so a click cannot undo a hover-open. Returns the row rect while the group
 /// is open, to anchor the secondary menu.
@@ -720,7 +751,7 @@ fn open_group(
         group_icon(group)
     };
     let (response, rect) = group_item(ui, label, icon, open, group != Group::Seen, style);
-    let nothing_open = ui.data(|data| data.get_temp::<Group>(state_id)).is_none();
+
     let set_open = if response.clicked_by(egui::PointerButton::Primary) {
         Some(true)
     } else if response.clicked() {
@@ -730,7 +761,7 @@ fn open_group(
         }
         Some(!open)
     } else if response.hovered()
-        && nothing_open
+        && !open
         && !response.is_pointer_button_down_on()
     {
         Some(true)
@@ -798,8 +829,8 @@ fn submenu(
     .gap(4.0)
     .width(style.width)
     .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
-    .frame(popup_frame(ui.ctx()))
-    .show(|ui| {
+    .frame(menu_frame(ui.ctx()))
+    .show(menu_contents(|ui| {
         ui.set_min_width(style.width - 2.0 * f32::from(style.padding));
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
         // Escape closes only the secondary menu; consuming the key keeps the
@@ -818,7 +849,10 @@ fn submenu(
         }
         menu_keys(ui, state_id, true);
         picked
-    });
+    }));
+    if let Some(menu) = &popup {
+        dismiss_departed_group(ui, state_id, group, rect, menu.response.rect);
+    }
     let action = popup.and_then(|popup| popup.inner);
     if action.is_some() {
         ui.data_mut(|data| data.remove::<Group>(state_id));
@@ -1214,8 +1248,8 @@ pub fn who_reacted(
         .gap(2.0)
         .width(248.0)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .frame(popup_frame(ctx))
-        .show(|ui| {
+        .frame(menu_frame(ctx))
+        .show(menu_contents(|ui| {
             ui.set_min_width(200.0);
             ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
             if entries.is_empty() {
@@ -1264,7 +1298,7 @@ pub fn who_reacted(
                     );
                 }
             }
-        });
+        }));
     let should_close = response
         .map(|response| response.response.should_close())
         .unwrap_or(true);
@@ -1383,8 +1417,8 @@ pub fn sticker_set_button(
         .id(set_id.with("sticker-set-menu"))
         .width(style.width)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-        .frame(popup_frame(ui.ctx()))
-        .show(|ui| {
+        .frame(menu_frame(ui.ctx()))
+        .show(menu_contents(|ui| {
             ui.set_min_width(style.width - 2.0 * f32::from(style.padding));
             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
             let (label, restore) = if archived {
@@ -1403,7 +1437,7 @@ pub fn sticker_set_button(
             if item(ui, "Remover coleção", Icon::Delete, true, style) {
                 action = Some(StickerSetAction::Remove(short_name.to_owned()));
             }
-        });
+        }));
     action
 }
 
@@ -2528,6 +2562,46 @@ mod tests {
             menu.press(&[ArrowDown, ArrowDown, ArrowDown, Enter]);
             assert!(matches!(menu.action, Some(Action::Forward)), "v2={v2}");
         }
+    }
+
+    #[test]
+    fn v2_copy_submenu_and_parent_share_glass_surface() {
+        let mut menu = KeyMenu::new(true, copy_group_options);
+        menu.open();
+        let initial = menu.frame(vec![]);
+        let copy = initial.shapes.iter()
+            .find_map(|s| find_label(&s.shape, "Copiar")).unwrap();
+        menu.frame(vec![egui::Event::PointerMoved(copy)]);
+        let _ = menu.frame(vec![]);
+        let output = menu.frame(vec![]);
+        let surface = theme::current(&menu.ctx).photo_menu.background.to_opaque().gamma_multiply(0.85);
+        let backgrounds: Vec<_> = output.shapes.iter().filter_map(|s| {
+            let egui::Shape::Vec(layers) = &s.shape else { return None };
+            let egui::Shape::Rect(rect) = layers.last()? else { return None };
+            (rect.fill == surface).then_some(rect.rect)
+        }).collect();
+        for label in ["Copiar", "Copiar imagem"] {
+            let pos = output.shapes.iter().find_map(|s| find_label(&s.shape, label)).unwrap();
+            assert!(backgrounds.iter().any(|rect| rect.contains(pos)), "{label}: {backgrounds:?}");
+        }
+    }
+
+    #[test]
+    fn pointer_leaving_copy_group_closes_submenu() {
+        let mut menu = KeyMenu::new(true, copy_group_options);
+        menu.open();
+        let label = |out: &egui::FullOutput, text: &str| {
+            out.shapes.iter().find_map(|s| find_label(&s.shape, text))
+        };
+        let initial = menu.frame(vec![]);
+        let copy = label(&initial, "Copiar").unwrap();
+        menu.frame(vec![egui::Event::PointerMoved(copy)]);
+        let opened = menu.frame(vec![]);
+        assert!(label(&opened, "Copiar imagem").is_some());
+        let reply = label(&opened, "Responder").unwrap();
+        menu.frame(vec![egui::Event::PointerMoved(reply)]);
+        assert!(label(&menu.frame(vec![]), "Copiar imagem").is_none());
+        assert!(menu.action.is_none());
     }
 
     #[test]

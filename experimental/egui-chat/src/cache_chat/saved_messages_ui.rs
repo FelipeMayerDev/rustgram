@@ -48,7 +48,7 @@ pub(super) struct SavedMessagesState {
 impl Default for SavedMessagesState {
     fn default() -> Self {
         Self {
-            view_mode: SavedViewMode::ByOrigin,
+            view_mode: SavedViewMode::Chronological,
             filter: SavedFilter::default(),
             origins_page: 0,
             origins_page_size: DEFAULT_ORIGINS_PAGE_SIZE,
@@ -574,6 +574,8 @@ fn paint_messages_pane(
     caps: SavedCapabilities,
     split_mode: bool,
     selected_origin_title: Option<&str>,
+    pictures: &mut super::Pictures,
+    request: &std::sync::mpsc::Sender<Request>,
 ) -> Option<SavedUiAction> {
     let mut action = None;
 
@@ -731,6 +733,26 @@ fn paint_messages_pane(
                                 .color(colors.window_sub_text_fg),
                         );
                     } else {
+                        if super::image_message(row) || matches!(row.kind.as_str(), "gif" | "video") {
+                            let width = ui.available_width().clamp(1.0, 300.0);
+                            let (rect, response) = ui.allocate_exact_size(
+                                vec2(width, width * 0.6), egui::Sense::click(),
+                            );
+                            if let Some(texture) = super::shared_media_thumbnail(
+                                ui, rect, pictures, request, row,
+                            ) {
+                                let size = texture.size_vec2();
+                                let scale = super::viewer_fit_scale(size, rect.size());
+                                egui::Image::new(&texture).paint_at(
+                                    ui, egui::Rect::from_center_size(rect.center(), size * scale),
+                                );
+                            } else {
+                                ui.painter().rect_filled(rect, 6.0, colors.filter_input_inactive_bg);
+                            }
+                            if response.clicked() {
+                                action = Some(SavedUiAction::OpenInChronological(row.id));
+                            }
+                        }
                         let body = safe_saved_preview(row);
                         ui.label(egui::RichText::new(body).color(colors.window_fg));
                     }
@@ -840,6 +862,8 @@ pub(super) fn render_saved_messages_2(
     peer_titles: &HashMap<i64, String>,
     self_premium: bool,
     is_v2: bool,
+    pictures: &mut super::Pictures,
+    request: &std::sync::mpsc::Sender<Request>,
 ) -> (bool, Option<SavedUiAction>) {
     let theme = crate::theme::current(ui.ctx());
     let colors = theme.colors;
@@ -937,6 +961,8 @@ pub(super) fn render_saved_messages_2(
                                     caps,
                                     true,
                                     selected_origin_title.as_deref(),
+                                    pictures,
+                                    request,
                                 ) {
                                     action = Some(next_action);
                                 }
@@ -957,6 +983,8 @@ pub(super) fn render_saved_messages_2(
                     caps,
                     false,
                     selected_origin_title.as_deref(),
+                    pictures,
+                    request,
                 ) {
                     action = Some(next_action);
                 }
@@ -1172,6 +1200,8 @@ impl CacheChat {
             &peer_titles,
             self.self_premium,
             is_v2,
+            &mut self.pictures,
+            &self.request,
         );
 
         let mut request_older = false;
@@ -1277,7 +1307,7 @@ impl CacheChat {
         self.history_established = true;
         self.history_latest_id = self.history.last().map(|row| row.id);
         self.self_premium = premium;
-        self.saved_v2 = SavedMessagesState::default();
+        self.saved_v2 = SavedMessagesState { view_mode: SavedViewMode::ByOrigin, ..Default::default() };
         self.saved_v2.tag_titles.insert("⭐".into(), "Favoritos".into());
         self.saved_v2.tag_titles.insert("📌".into(), "Importante".into());
         self.saved_v2.tag_titles.insert("💡".into(), "Ideias".into());
@@ -1319,6 +1349,8 @@ mod tests {
                     peer_titles,
                     premium,
                     is_v2,
+                    &mut super::super::Pictures::new(),
+                    &std::sync::mpsc::channel().0,
                 );
                 consumed = c;
                 action = a;
@@ -1337,11 +1369,52 @@ mod tests {
     }
 
     #[test]
+    fn saved_v2_default_timeline_and_origin_photo_loading() {
+        let ctx = egui::Context::default();
+        crate::theme::set_visual_v2(&ctx, true);
+        let (dialog, mut history, titles) = saved_messages_fixture_data();
+        history.truncate(1);
+        history[0].kind = "photo".into();
+        let key = (dialog.id, history[0].id);
+        let mut state = SavedMessagesState::default();
+        let mut pictures = super::super::Pictures::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for step in 0..4 {
+            if step == 1 {
+                state.set_view_mode(SavedViewMode::ByOrigin);
+                history[0].protected = true;
+            } else if step == 2 {
+                history[0].protected = false;
+            } else if step == 3 {
+                pictures.finish(&ctx, key, Some(egui::ColorImage::filled([80, 40], egui::Color32::RED)));
+            }
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(970.0, 600.0))),
+                ..Default::default()
+            }, |ui| {
+                let (consumed, _) = render_saved_messages_2(
+                    ui, &mut state, &mut history, dialog.id, &titles, false, true, &mut pictures, &tx,
+                );
+                assert_eq!(consumed, step != 0);
+            });
+            if step == 2 {
+                assert!(matches!(rx.try_recv(), Ok(Request::Image { key: k, original: true }) if k == key));
+            }
+            assert!(rx.try_recv().is_err());
+            if step == 3 {
+                let id = pictures.cached(key).unwrap().id();
+                assert!(output.shapes.iter().any(|shape| shape.shape.texture_id() == id));
+            }
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn saved_v2_selection_origin_navigation_and_chronological_preservation() {
         let ctx = egui::Context::default();
         crate::theme::set_visual_v2(&ctx, true);
         let (dialog, mut history, peer_titles) = saved_messages_fixture_data();
-        let mut state = SavedMessagesState::default();
+        let mut state = SavedMessagesState { view_mode: SavedViewMode::ByOrigin, ..Default::default() };
         state.tag_titles.insert("⭐".into(), "Favoritos".into());
 
         // V2 wide layout renders dedicated split view with origins and messages.
@@ -1396,6 +1469,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (dialog, mut history, peer_titles) = saved_messages_fixture_data();
         let mut state = SavedMessagesState {
+            view_mode: SavedViewMode::ByOrigin,
             origins_page_size: 3,
             messages_page_size: 4,
             ..Default::default()
@@ -1441,7 +1515,7 @@ mod tests {
 
     #[test]
     fn saved_v2_older_search_claims_each_filter_cursor_once() {
-        let mut state = SavedMessagesState::default();
+        let mut state = SavedMessagesState { view_mode: SavedViewMode::ByOrigin, ..Default::default() };
         state.selected_ids.insert(7);
         assert!(state.claim_older_request(200, true, false));
         assert!(!state.claim_older_request(200, true, false));
@@ -1467,7 +1541,7 @@ mod tests {
         let (dialog, mut history, peer_titles) = saved_messages_fixture_data();
 
         // Non-Premium account: official tags are blocked and fallback message is shown.
-        let mut free_state = SavedMessagesState::default();
+        let mut free_state = SavedMessagesState { view_mode: SavedViewMode::ByOrigin, ..Default::default() };
         free_state.filter.tag_id = Some("⭐".into());
         let free_caps = free_state.capabilities(false);
         assert_eq!(
@@ -1508,7 +1582,7 @@ mod tests {
         );
 
         // Premium account sees official tags and can filter by them.
-        let mut premium_state = SavedMessagesState::default();
+        let mut premium_state = SavedMessagesState { view_mode: SavedViewMode::ByOrigin, ..Default::default() };
         premium_state.tag_titles.insert("⭐".into(), "Favoritos".into());
         let premium_caps = premium_state.capabilities(true);
         assert!(premium_state.toggle_tag_filter("⭐", premium_caps).is_ok());
@@ -1530,7 +1604,7 @@ mod tests {
     fn saved_v2_hidden_origin_and_empty_results() {
         let ctx = egui::Context::default();
         let (dialog, mut history, peer_titles) = saved_messages_fixture_data();
-        let mut state = SavedMessagesState::default();
+        let mut state = SavedMessagesState { view_mode: SavedViewMode::ByOrigin, ..Default::default() };
 
         // Filter to hidden origin.
         state.select_origin(Some(HIDDEN_ORIGIN_KEY.into()));
