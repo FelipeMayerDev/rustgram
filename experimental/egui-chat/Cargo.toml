@@ -53,6 +53,7 @@ rlottie = { version = "=0.5.4", default-features = false, features = ["vendor-sa
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+rustix = { version = "1", features = ["event"] }
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-video = "0.25"

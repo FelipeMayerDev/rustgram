@@ -60,8 +60,37 @@ pub(super) struct Receiver {
     state: State,
     device: WlDataDevice,
     seat: WlSeat,
-    stop: std::sync::mpsc::Sender<()>,
+    stop: UnixStream,
     watcher: Option<std::thread::JoinHandle<()>>,
+}
+
+fn watch_events(backend: Backend, shutdown: UnixStream, wake: impl Fn()) {
+    use rustix::event::{PollFd, PollFlags, poll};
+    loop {
+        // prepare_read closes the race with winit consuming the socket
+        // between checking our queue and sleeping. Cancel the guard
+        // before calling egui or waiting for winit to finish its read.
+        if let Some(guard) = backend.prepare_read() {
+            let mut fds = [
+                PollFd::from_borrowed_fd(guard.connection_fd(), PollFlags::IN),
+                PollFd::new(&shutdown, PollFlags::IN),
+            ];
+            match poll(&mut fds, None) {
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+                Ok(_) if !fds[1].revents().is_empty() || fds[0].revents() != PollFlags::IN => break,
+                Ok(_) => {}
+            }
+            drop(guard);
+            // Winit is the reader. Avoid spinning while it drains the fd.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        match backend.dispatch_inner_queue() {
+            Ok(0) => {}
+            Ok(_) => wake(),
+            Err(_) => break,
+        }
+    }
 }
 
 impl Receiver {
@@ -90,19 +119,11 @@ impl Receiver {
         // This avoids submitting a GPU frame for every idle poll.
         let backend = conn.backend();
         let wake = ctx.clone();
-        let (stop, shutdown) = std::sync::mpsc::channel();
+        let (stop, shutdown) = UnixStream::pair().ok()?;
         let watcher = std::thread::Builder::new()
             .name("wayland-file-events".into())
             .spawn(move || {
-                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                    shutdown.recv_timeout(Duration::from_millis(50))
-                {
-                    match backend.dispatch_inner_queue() {
-                        Ok(0) => {}
-                        Ok(_) => wake.request_repaint(),
-                        Err(_) => break,
-                    }
-                }
+                watch_events(backend, shutdown, || wake.request_repaint());
             })
             .ok()?;
         Some(Self {
@@ -158,7 +179,7 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        let _ = self.stop.shutdown(std::net::Shutdown::Both);
         if let Some(watcher) = self.watcher.take() {
             let _ = watcher.join();
         }
@@ -282,4 +303,33 @@ fn uri_list_only_accepts_local_files() {
     drop(file);
     std::fs::remove_file(&path).unwrap();
     assert_eq!(paths, [path]);
+}
+
+/// Exercise the shared display with the same division of work as winit and
+/// the guest queue. No application window or Telegram session is needed.
+#[test]
+#[ignore = "requires a running Wayland compositor"]
+fn guest_queue_wakes_on_events_and_stops_while_idle() {
+    let owner = Connection::connect_to_env().unwrap();
+    // SAFETY: the owner outlives the watcher and all guest objects.
+    let backend = unsafe { Backend::from_foreign_display(owner.backend().display_ptr()) };
+    let guest = Connection::from_backend(backend.clone());
+    struct Probe;
+    wayland_client::delegate_noop!(Probe: ignore wayland_client::protocol::wl_callback::WlCallback);
+    let queue = guest.new_event_queue::<Probe>();
+    let (stop, shutdown) = UnixStream::pair().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        watch_events(backend, shutdown, || {
+            let _ = tx.send(());
+        })
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    let _callback = guest.display().sync(&queue.handle(), ());
+    guest.flush().unwrap();
+    owner.roundtrip().unwrap();
+    rx.recv_timeout(Duration::from_secs(1))
+        .expect("guest queue wake");
+    stop.shutdown(std::net::Shutdown::Both).unwrap();
+    watcher.join().unwrap();
 }

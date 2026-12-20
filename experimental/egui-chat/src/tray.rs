@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use egui::epaint::text::{Fonts, LayoutJob};
@@ -16,7 +17,17 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 const ICON: &[u8] = include_bytes!("../../../native/icons/128x128@2x.png");
 const BADGE_FONT: &[u8] = include_bytes!("../../../native/fonts/OpenSans-SemiBold.ttf");
-const SYNC_INTERVAL: Duration = Duration::from_millis(200);
+// One pending wake is enough: sync reads the latest values on the GTK thread.
+#[cfg(target_os = "linux")]
+static TRAY_WAKE: OnceLock<tokio::sync::mpsc::Sender<()>> = OnceLock::new();
+
+pub(crate) fn request_sync() {
+    #[cfg(target_os = "linux")]
+    if let Some(tx) = TRAY_WAKE.get() {
+        let _ = tx.try_send(());
+    }
+}
+
 /// Base logical tray icon pixel dimension at 1.0x display scale.
 const BASE_ICON_SIZE: u32 = 64;
 const MIN_ICON_SIZE: u32 = 32;
@@ -43,7 +54,9 @@ pub enum Action {
 
 /// Feeds the tray the same unread total the chat list and title use.
 pub fn set_unread(count: u64) {
-    UNREAD.store(count, Ordering::Relaxed);
+    if UNREAD.swap(count, Ordering::Relaxed) != count {
+        request_sync();
+    }
 }
 
 fn unread() -> u32 {
@@ -60,7 +73,10 @@ fn sanitize_scale(scale: f32) -> f32 {
 
 /// Feeds the tray the monitor's physical-to-logical scale factor.
 pub fn set_display_scale(scale: f32) {
-    DISPLAY_SCALE_BITS.store(sanitize_scale(scale).to_bits(), Ordering::Relaxed);
+    let bits = sanitize_scale(scale).to_bits();
+    if DISPLAY_SCALE_BITS.swap(bits, Ordering::Relaxed) != bits {
+        request_sync();
+    }
 }
 
 fn display_scale() -> f32 {
@@ -778,11 +794,15 @@ impl Controller {
                         let _ = ready_tx.send(false);
                         return;
                     };
-                    let _ = ready_tx.send(true);
-                    gtk::glib::timeout_add_local(SYNC_INTERVAL, move || {
+                    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                    let _ = TRAY_WAKE.set(tx);
+                    gtk::glib::MainContext::default().spawn_local(async move {
                         tray.sync();
-                        gtk::glib::ControlFlow::Continue
+                        while rx.recv().await.is_some() {
+                            tray.sync();
+                        }
                     });
+                    let _ = ready_tx.send(true);
                     gtk::main();
                 });
             spawned.is_ok()

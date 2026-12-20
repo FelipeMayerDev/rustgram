@@ -14,7 +14,9 @@ pub fn mute_all() -> bool {
 }
 
 pub fn set_mute_all(on: bool) {
-    MUTE_ALL.store(on, Ordering::Relaxed);
+    if MUTE_ALL.swap(on, Ordering::Relaxed) != on {
+        crate::tray::request_sync();
+    }
 }
 
 /// Queues a chat to open, from a notification click (D-Bus thread).

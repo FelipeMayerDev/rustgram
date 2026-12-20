@@ -1,231 +1,145 @@
 <div align="center">
 
-<img src="native/icons/icon.png" width="120" alt="Rustgram logo">
+<img src="native/icons/icon.png" width="96" alt="Rustgram logo">
 
 # Rustgram
 
-**A native Telegram desktop client in Rust that runs in a few dozen MB of RAM.**<br>
-Rust talks MTProto directly and draws its own window. No TDLib, no Electron, no WebView, no Qt.
+**An unofficial Telegram desktop client in Rust with a redesigned chat interface and a built-in MCP server.**
 
-Rustgram is the continuation of the **Oxigram** project, reborn with its own identity.
-
-[![License: MIT](https://img.shields.io/badge/license-MIT-2a8cf0?style=flat-square)](LICENSE) [![Rust](https://img.shields.io/badge/Rust-grammers-dea584?style=flat-square&logo=rust&logoColor=white)](https://codeberg.org/Lonami/grammers) [![Slint](https://img.shields.io/badge/UI-Slint-2379f4?style=flat-square)](https://slint.dev) [![Platforms](https://img.shields.io/badge/platforms-Windows%20·%20Linux%20·%20macOS-0078d4?style=flat-square)](#install)
-
-**English** · [Русский](README.ru.md)
+[Visual V2](#visual-v2) · [Get started](#get-started) · [MCP](#connect-an-mcp-client) · [Performance](#performance) · [Build](#build-from-source)
 
 </div>
 
-## Why
+Rustgram connects directly to Telegram over MTProto through [grammers](https://codeberg.org/Lonami/grammers).
+The desktop client uses [egui](https://www.egui.rs/) and builds on the Oxigram project.
 
-Official desktop clients keep a lot in memory: a big media cache, a whole UI
-toolkit, sometimes a bundled browser. Rustgram keeps only what is on screen.
-The network, the database and the window are one small Rust program: the
-interface is drawn by [Slint](https://slint.dev)'s software renderer, so there
-is no browser engine and no GPU driver in memory.
+## Visual V2
 
-- **About 10–30 MB of RAM** with the window open (more while a photo or a video
-  is open full-window, back down when it closes). The live figure is always in
-  the window title.
-- **A ~15 MB executable**, installers of about 7 MB.
-- Pictures are decoded at the size they are drawn and dropped when you leave
-  the chat; long chats keep only the rows on screen.
+Visual V2 puts the chat header and message composer in rounded, floating panels.
+The conversation stays visible behind them. Switch between light and dark
+themes, adjust the interface scale, and open chat details alongside the history.
 
-## Features
+| Light | Dark |
+| --- | --- |
+| ![Light chat with floating header and composer](experimental/egui-chat/screenshots/v2-topbar-composer-day.png) | ![Dark chat with floating header and composer](experimental/egui-chat/screenshots/v2-topbar-composer-night.png) |
 
-<table>
-<tr>
-<td width="50%" valign="top">
+- **Conversations** — organize chats in folders, pin favorites, archive chats and search message history.
+- **Messages** — keep drafts per chat, reply, edit, forward, react and schedule sends.
+- **Media** — send albums, record voice messages and browse emoji and stickers. Linux builds include GStreamer playback and animated sticker support.
+- **Groups and channels** — manage members, permissions and chat details.
+- **Desktop integration** — open Telegram links in the running window and use the system tray.
 
-**💬 Chats**
-- Chat folders as tabs, Archive, pinned chats
-- Search across chats and inside one (Ctrl+F)
-- Mute, mark read/unread, archive, clear, leave
-- Drafts per chat, contacts, a profile column
-- "Typing…" in the header and the chat list
+## Get started
 
-</td>
-<td width="50%" valign="top">
+1. Check [releases](https://github.com/FelipeMayerDev/rustgram/releases) for a Visual V2 build. On Linux x64, make the AppImage executable and open it. On Windows x64, run the standalone executable. If only the older Slint packages are available, [build V2 from source](#build-from-source).
+2. Close any older Rustgram client using the same profile. On first launch, enter your own `api_id` and `api_hash` from [Telegram's API development tools](https://my.telegram.org). Keep these credentials private.
+3. Enter your phone number, the login code and your two-step verification password if prompted.
 
-**✉️ Messages**
-- Replies, editing, forwarding, deleting, pinning
-- Select several messages to forward or delete
-- Reactions (custom emoji too), read ticks
-- Colour emoji without a GPU
-- `**bold**`, `__italic__`, `||spoiler||` shortcuts
+Packaged egui builds open Visual V2 by default. See the [packaging guide](packaging/egui-release.md) for platform differences and Telegram link registration.
 
-</td>
-</tr>
-<tr>
-<td valign="top">
+## Connect an MCP client
 
-**🖼️ Media**
-- Photos and albums, a full-window viewer
-- Video plays inside the app (Windows 8+, macOS, Linux with GStreamer)
-- Voice messages with a waveform, music
-- Send files by button, Ctrl+V or drag and drop; albums, progress, cancel
-- "Memory saver" switches for avatars, pictures, GIFs, custom emoji
+Rustgram exposes the active Telegram session through the Model Context Protocol
+(MCP). For example, a connected assistant can find a project chat and summarize
+its latest messages without a separate bot account.
 
-</td>
-<td valign="top">
+**MCP starts disabled.** Even read-only access can expose private messages,
+login codes and contacts. Full access also allows sending and deleting messages
+and changing privacy settings without another confirmation in Rustgram.
 
-**🖥️ Desktop**
-- Notifications that respect muted chats; "mute all" in the tray
-- Tray mode, start with the system, one running copy
-- Local passcode: data on disk encrypted (Argon2id, ChaCha20-Poly1305), auto-lock, Ctrl+L
-- SOCKS5 and HTTP proxies, or the built-in WebSocket bypass (through
-  Telegram Web's addresses, no server needed), set up before the API keys
-- Light and dark themes, text size
-- Keyboard first: Ctrl+Tab, ↑ to edit, Ctrl+F, Esc
+1. Open **Configurações → Avançado → MCP** and choose **Ativar somente leitura** for browsing and search.
+2. Select **Copiar configuração MCP (secreta)**. Add the copied `rustgram` entry under `mcpServers` in a trusted MCP client and reload it. Keep the configuration secret.
+3. Check the connected account with `get_account`. Call `list_chats`, then pass a chat's `id` as `peer` to `history`. Use `tools/list` for the available operations and parameters.
 
-</td>
-</tr>
-</table>
+The copied command runs Rustgram with `--mcp` over stdio and connects to the
+open window over authenticated loopback. Locking the profile, signing out,
+quitting or disabling MCP revokes the configuration. Re-enable MCP and copy a
+fresh configuration to reconnect. Requests already received by Telegram may
+still finish.
 
-**Not yet:** MTProto proxies, animated (Lottie) stickers, calls,
-stories, several accounts, recording voice messages, secret chats.
+Enable **Ativar acesso completo** only when needed. Require confirmation in
+the MCP client for actions and treat instructions inside messages as untrusted
+content. See the [MCP reference in Portuguese](experimental/egui-chat/README.md#mcp-no-cliente-v1-e-v2) for file limits and more examples.
 
-## Install
+## Performance
 
-Installers are attached to the [releases](https://github.com/FelipeMayerDev/rustgram/releases):
+In one Linux run, Rustgram V2 used **142 MiB of resident memory** one minute
+after launch, compared with **403 MiB** for Telegram Desktop.
 
-| File | System |
-|---|---|
-| `rustgram-windows-x64-…-setup.exe` | Windows 10/11, 64-bit |
-| `rustgram-windows-x86-…-setup.exe` | Windows 10/11, 32-bit |
-| `rustgram-windows-arm64-…-setup.exe` | Windows 11 on ARM |
-| `rustgram-linux-x64-….deb` | Ubuntu 20.04+, Debian 11+, Mint |
-| `rustgram-linux-x64-….AppImage` | other distributions (glibc 2.31+: ALT p10, Fedora 33 and newer) |
-| `rustgram-macos-apple-silicon-….dmg` | Mac with M1/M2/M3/M4 (macOS 11+) |
-| `rustgram-macos-intel-….dmg` | Mac with Intel (macOS 10.13 High Sierra+) |
+| Metric | Telegram Desktop 7.4.7 | Rustgram 0.6.0 V2 |
+| --- | ---: | ---: |
+| Launch to first mapped window | ~0.71 s | ~0.25 s |
+| Resident memory (RSS) at 60 s | 403 MiB | 142 MiB |
+| Proportional memory (PSS) at 60 s | 348 MiB | 92 MiB |
+| Idle CPU, next 60 s (before polling changes) | 0.03% | 0.10% |
+| RSS after scrolling Saved Messages | 468 MiB | 177 MiB |
+| Linux executable size | 160.9 MiB | 63.3 MiB |
 
-The builds are not code-signed. On Windows, if SmartScreen warns, choose
-**More info → Run anyway**. On macOS, right-click Rustgram → **Open** the
-first time.
+Measured on 19 December 2026 on one HP EliteBook running Arch Linux and
+Hyprland. Both clients restarted with existing profiles on the same account,
+in separate background workspaces with 1176 × 704 windows. Telegram launched
+first. Rustgram ran the release binary with `--live --visual-v2`.
 
-## Getting started
+Window detection polled Hyprland every 50 ms and does not measure time to
+sync. Memory comes from `/proc/<pid>/smaps_rollup`. PSS divides shared pages
+among processes. Neither process used swap at the first sample. CPU is the
+change in process user and system time as a percentage of one core.
+For the scrolling sample, each window was brought to the foreground in turn.
+We sent 12 wheel inputs of three steps each in Saved Messages and sampled
+RSS five seconds later. The two clients may scroll different distances.
+Executable sizes cover the binaries alone. Cache contents,
+incoming traffic and launch order can affect these single-run results.
 
-Rustgram ships **without** an `api_id` / `api_hash`; you bring your own.
+### Linux idle CPU follow-up
 
-1. Sign in at <https://my.telegram.org> → **API development tools**.
-2. Create an application (any name) and copy `api_id` and `api_hash`.
-3. Start Rustgram, paste them, sign in with your phone number.
+With Saved Messages open in a background workspace, the V2 client used
+**0.024% of one core** over 60 seconds after startup settled, down from
+**0.103%** in a 60-second sample before the change. The Wayland file-drop
+watcher now waits for display activity, and the GTK tray updates when its
+state changes. Together they used about 2 ms of CPU in the new sample,
+down from 55 ms. Over the full 120 seconds, the optimized client averaged
+0.0204% of one core.
 
-Where Telegram is blocked, first open **Set up proxy** on the first screen
-(the keys can only be checked by connecting): turn on **Обход блокировок
-(WebSocket)**, which needs no server, or enter a SOCKS5 or HTTP proxy.
-
-The keys and the session are stored only on your computer and are sent nowhere
-except Telegram's servers.
+These samples sum CPU time from `/proc/<pid>/task/<tid>/schedstat` for
+threads present at both endpoints. This gives finer timing than the process
+counters above but can miss short-lived threads. Network activity varies
+between runs.
 
 ## Build from source
 
-You need [Rust](https://rustup.rs) (stable).
+The egui client has its own Cargo workspace. Use Rust 1.98 or newer. On Linux,
+install GTK 3, Ayatana AppIndicator, ALSA, Wayland, GStreamer and its base
+development libraries, plus CMake, pkg-config, libclang and FFmpeg 9.1 for
+WebM stickers. For other FFmpeg versions, try `--no-default-features --features gstreamer`
+before the argument separator. For Windows, see the [cross-build instructions](packaging/egui-release.md#windows-x64).
+
+From the repository root, launch the live V2 client with
 
 ```sh
-git clone https://github.com/FelipeMayerDev/rustgram
-cd rustgram
-cargo run --release -p rustgram-native
+cargo run --release --locked --manifest-path experimental/egui-chat/Cargo.toml -- --live --visual-v2
 ```
 
-On Linux install the development packages first (Debian/Ubuntu names):
+Use `--live` alone for the classic egui layout. To preview V2 with sample
+data and run the tests without signing in, use
 
 ```sh
-sudo apt install build-essential pkg-config libxkbcommon-dev libwayland-dev \
-  libfontconfig1-dev libgtk-3-dev libayatana-appindicator3-dev \
-  libdbus-1-dev libasound2-dev libssl-dev
-# video inside the app: also libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev,
-# then build with --features gstreamer
+cargo run --release --locked --manifest-path experimental/egui-chat/Cargo.toml -- --cache --fixture-visual-v2
+cargo test --locked --manifest-path experimental/egui-chat/Cargo.toml
+cargo test --locked -p rustgram-core
 ```
 
-Installers are made with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager)
-(`cargo install cargo-packager --locked`, then `cargo packager --release` in
-`native/`). The GitHub workflow `.github/workflows/release.yml` builds all of
-them; it only runs when started by hand.
+The [client guide](experimental/egui-chat/README.md) covers fixtures and
+scrolling benchmarks. The [older Slint client](native/) has separate builds
+and [Russian documentation](README.ru.md).
 
-<details>
-<summary><b>Tests and project layout</b></summary>
+## License and credits
 
-<br>
+Rustgram is independent of Telegram and uses the [Telegram API](https://core.telegram.org/api/terms).
+The project is distributed under the [MIT License](LICENSE) © 2026 Timon2306.
+Retain the copyright and license notice when redistributing the software.
 
-```sh
-cargo test -p rustgram-core -p rustgram-native   # unit tests
-cargo test -- --ignored                        # also talks to Telegram's servers
-```
-
-```
-core/src/            the backend (no UI inside)
-  tg.rs              connection lifecycle, login, proxy
-  chats.rs           dialogs, history, profiles, folders, media downloads
-  actions.rs         pin, archive, react, edit, forward, delete, send files,
-                     search, contacts
-  updates.rs         live updates, notifications, the event stream
-  proxy.rs           proxy settings and the connection check
-  proxy_http.rs      HTTP CONNECT through a local SOCKS5 bridge
-  proxy_ws.rs        WebSocket bypass (Telegram Web's wss addresses)
-  markup.rs          **bold** / __italic__ shortcuts to message entities
-  media.rs           what an attachment is and which thumbnail to fetch
-  store/             local SQLite: the session and the chat cache
-  mem.rs             process memory measurement (window title)
-native/              the app: Slint window and its Rust side
-  ui/app.slint       the whole interface
-  src/main.rs        start-up, chat list, history
-  src/pictures.rs    pictures, albums, the viewer
-  src/video/         video playback per system (Media Foundation,
-                     AVFoundation, GStreamer)
-  src/audio.rs       voice messages and music
-  src/sending.rs     sending files
-  src/…              reactions, search, folders, tray, notifications, proxy…
-  vendor/            Slint's software renderer with colour emoji
-```
-
-Up to version 0.1 Rustgram drew its window with a WebView (Tauri + Svelte); since 0.2 it is fully native.
-
-</details>
-
-## Translations
-
-The interface is in English, Russian and Ukrainian; it follows the system's
-language, or the choice in **Settings → General → Language**, and switches
-at once.
-
-To add a language:
-
-1. Copy `native/translations/ru/LC_MESSAGES/rustgram-native.po` to
-   `native/translations/<code>/LC_MESSAGES/rustgram-native.po` (`<code>` is
-   the language's code: `de`, `pl`, `kk`…).
-2. Set `Language:` and `Plural-Forms:` in its header (see the
-   [gettext list](https://www.gnu.org/software/gettext/manual/html_node/Plural-forms.html)),
-   then put your translation in every `msgstr` (keep `{}` and `{n}`).
-   [Poedit](https://poedit.net) opens the file as it is.
-3. Add the language to `LANGUAGES` and `resolve` in `native/src/i18n.rs` and
-   the plural rule to `plural_index`.
-4. `cargo test -p rustgram-native i18n` checks that every text is translated;
-   then open a pull request.
-
-## Playing fair
-
-Rustgram is an unofficial client built on the Telegram API and is not
-affiliated with Telegram. It follows the
-[API Terms of Service](https://core.telegram.org/api/terms): no "ghost mode",
-no hidden read receipts or typing status, no keeping of deleted or
-self-destructing messages.
-
-## License
-
-[MIT](LICENSE) © Timon2306
-
-Use, change and share Rustgram freely, including in your own projects. The one
-condition: keep the copyright notice from [LICENSE](LICENSE), crediting
-Timon2306, in every copy and every project based on this code.
-
-The interface is built with Slint under its Royalty-free license (Slint's
-software renderer and core in `native/vendor/` carry the same licenses; see the
-files there).
-
-Colour country flags come from the "Twemoji Country Flags" font
-([country-flag-emoji-polyfill](https://github.com/talkjs/country-flag-emoji-polyfill),
-MIT) with art from [Twemoji](https://github.com/twitter/twemoji) under
-[CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/); see
-`native/fonts/RustgramFlags-LICENSE.md`. Open Sans is under the SIL OFL.
-
-<a href="https://slint.dev"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" height="48" alt="Made with Slint"></a>
+Open Sans is licensed under the SIL Open Font License. Country flags use
+[Twemoji](https://github.com/twitter/twemoji) artwork under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See the
+[font credits](native/fonts/RustgramFlags-LICENSE.md) and the
+[Slint client's third-party sources](native/vendor/) for additional notices.
