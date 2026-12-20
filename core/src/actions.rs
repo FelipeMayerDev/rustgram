@@ -5,6 +5,10 @@ use grammers_client::message::InputReactions;
 use grammers_client::tl;
 use grammers_session::types::{PeerKind, PeerRef};
 use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::collections::VecDeque;
 
 use crate::chats::{self, resolve_peer, with_db};
 use crate::error::UiError;
@@ -2228,6 +2232,117 @@ pub struct FoundMessage {
     pub peer: chats::PeerSummary,
 }
 
+/// One incremental page of a global search. The pager owns the Telegram
+/// iterator, so subsequent calls continue at Telegram's server cursor.
+pub struct GlobalSearchPage {
+    pub messages: Vec<FoundMessage>,
+    pub has_more: bool,
+}
+
+/// Stateful global search cursor for UI pagination. Native and MCP callers
+/// keep using the bounded one-shot functions below.
+pub struct GlobalSearchPager {
+    source: Box<dyn GlobalSearchSource>,
+    ready: VecDeque<FoundMessage>,
+    done: bool,
+    seen: HashSet<(i64, i32)>,
+}
+
+trait GlobalSearchSource: Send {
+    fn next<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<FoundMessage>, UiError>> + Send + 'a>>;
+}
+
+struct TelegramGlobalSearchSource {
+    iter: grammers_client::client::GlobalSearchIter,
+}
+
+impl GlobalSearchSource for TelegramGlobalSearchSource {
+    fn next<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<FoundMessage>, UiError>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.iter.next().await?.map(found_message)) })
+    }
+}
+
+impl GlobalSearchPager {
+    pub async fn next_page(&mut self, page_size: usize) -> Result<GlobalSearchPage, UiError> {
+        let page_size = page_size.clamp(1, 100);
+        while self.ready.len() < page_size.saturating_add(1) && !self.done {
+            let Some(message) = self.next_unique().await? else {
+                self.done = true;
+                break;
+            };
+            self.ready.push_back(message);
+        }
+        let take = page_size.min(self.ready.len());
+        let messages = self.ready.drain(..take).collect();
+        let has_more = !self.ready.is_empty();
+        Ok(GlobalSearchPage { messages, has_more })
+    }
+
+    async fn next_unique(&mut self) -> Result<Option<FoundMessage>, UiError> {
+        let mut duplicates = 0;
+        loop {
+            let found = if self.done {
+                None
+            } else {
+                self.source.next().await?
+            };
+            let Some(found) = found else {
+                self.done = true;
+                return Ok(None);
+            };
+            let key = (found.message.peer_id, found.message.id);
+            if self.seen.insert(key) {
+                return Ok(Some(found));
+            }
+            duplicates += 1;
+            if duplicates >= 100 {
+                self.done = true;
+                return Ok(None);
+            }
+        }
+    }
+}
+
+fn found_message(message: grammers_client::message::Message) -> FoundMessage {
+    let peer_id = chats::dialog_id(message.peer_id());
+    FoundMessage {
+        message: chats::message_row(&message, peer_id),
+        peer: chats::peer_summary(message.peer()),
+    }
+}
+
+/// Opens a global search iterator with Telegram's supported media filter.
+/// `None` searches message text; `Some(kind)` uses the corresponding
+/// `InputMessagesFilter_*` on the server. The grammers iterator does not
+/// expose `messages.searchGlobal.min_date` or `max_date`, so date presets in
+/// the UI remain a local filter over pages returned by this server cursor.
+pub async fn global_search_pager(
+    tg: &Telegram,
+    query: &str,
+    kind: Option<&str>,
+) -> Result<GlobalSearchPager, UiError> {
+    let query = query.trim();
+    if query.chars().count() < 2 {
+        return Err(UiError::new("BAD_REQUEST", "search query is too short"));
+    }
+    let mut iter = tg.handles().await?.client.search_all_messages().query(query);
+    if let Some(kind) = kind {
+        let filter = messages_filter(kind)
+            .ok_or_else(|| UiError::new("BAD_REQUEST", "unknown media kind"))?;
+        iter = iter.filter(filter);
+    }
+    Ok(GlobalSearchPager {
+        source: Box::new(TelegramGlobalSearchSource { iter }),
+        ready: VecDeque::new(),
+        done: false,
+        seen: HashSet::new(),
+    })
+}
+
 /// Messages in all chats containing `query`, newest first.
 pub async fn search_global(
     tg: &Telegram,
@@ -2243,14 +2358,10 @@ pub async fn search_global(
         .client
         .search_all_messages()
         .query(query)
-        .limit(limit.clamp(1, 100));
+        .limit(limit.clamp(1, 1_000));
     let mut found = Vec::new();
     while let Some(message) = iter.next().await? {
-        let peer_id = chats::dialog_id(message.peer_id());
-        found.push(FoundMessage {
-            message: chats::message_row(&message, peer_id),
-            peer: chats::peer_summary(message.peer()),
-        });
+        found.push(found_message(message));
     }
     let total = iter.total().await.unwrap_or(found.len()).max(found.len());
     Ok((found, total))
@@ -2268,6 +2379,9 @@ pub fn messages_filter(kind: &str) -> Option<tl::enums::MessagesFilter> {
         "link" => Some(F::InputMessagesFilterUrl),
         "audio" => Some(F::InputMessagesFilterMusic),
         "voice" => Some(F::InputMessagesFilterVoice),
+        "photo" => Some(F::InputMessagesFilterPhotos),
+        "video" => Some(F::InputMessagesFilterVideo),
+        "mentions" => Some(F::InputMessagesFilterMyMentions),
         _ => None,
     }
 }
@@ -2326,11 +2440,7 @@ pub async fn search_global_media(
         .limit(limit.clamp(1, 100));
     let mut found = Vec::new();
     while let Some(message) = iter.next().await? {
-        let peer_id = chats::dialog_id(message.peer_id());
-        found.push(FoundMessage {
-            message: chats::message_row(&message, peer_id),
-            peer: chats::peer_summary(message.peer()),
-        });
+        found.push(found_message(message));
     }
     let total = iter.total().await.unwrap_or(found.len()).max(found.len());
     Ok((found, total))
@@ -3098,8 +3208,95 @@ mod account_contacts_tests {
 
 #[cfg(test)]
 mod global_search_filter_tests {
-    use super::messages_filter;
+    use super::{
+        FoundMessage, GlobalSearchPager, GlobalSearchSource, UiError, chats, messages_filter,
+    };
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
     use grammers_client::tl::enums::MessagesFilter as F;
+
+    enum Step {
+        Message(FoundMessage),
+        Error,
+        End,
+    }
+
+    struct FakeSearchSource(VecDeque<Step>);
+
+    impl GlobalSearchSource for FakeSearchSource {
+        fn next<'a>(
+            &'a mut self,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<FoundMessage>, UiError>> + Send + 'a>> {
+            Box::pin(async move {
+                match self.0.pop_front().unwrap_or(Step::End) {
+                    Step::Message(message) => Ok(Some(message)),
+                    Step::Error => Err(UiError::new("NETWORK", "synthetic failure")),
+                    Step::End => Ok(None),
+                }
+            })
+        }
+    }
+
+    fn synthetic_message(peer_id: i64, id: i32) -> FoundMessage {
+        use crate::store::chats::MessageRow;
+        FoundMessage {
+            message: MessageRow {
+                id,
+                peer_id,
+                sender_id: None,
+                sender_name: String::new(),
+                sender_photo: None,
+                unread_mention: false,
+                media_unread: false,
+                sender_rank: String::new(),
+                date: 1_700_000_000,
+                text: format!("message {id}"),
+                kind: "text".into(),
+                sticker_emoji: String::new(),
+                special_media: None,
+                outgoing: false,
+                protected: false,
+                edited: false,
+                send_state: Default::default(),
+                image_w: 0,
+                image_h: 0,
+                file_name: String::new(),
+                file_size: 0,
+                playable: false,
+                duration: 0,
+                waveform: Vec::new(),
+                track: String::new(),
+                grouped_id: None,
+                reactions: Vec::new(),
+                reply_to_id: None,
+                comments: 0,
+                views: 0,
+                forward_from: String::new(),
+                forward_id: 0,
+                entities: Vec::new(),
+                web: None,
+                buttons: Vec::new(),
+                poll: None,
+            },
+            peer: chats::PeerSummary {
+                kind: "group".into(),
+                is_group: true,
+                title: "Synthetic".into(),
+                photo_id: None,
+                verified: false,
+            },
+        }
+    }
+
+    fn pager(steps: impl IntoIterator<Item = Step>) -> GlobalSearchPager {
+        GlobalSearchPager {
+            source: Box::new(FakeSearchSource(steps.into_iter().collect())),
+            ready: VecDeque::new(),
+            done: false,
+            seen: Default::default(),
+        }
+    }
 
     #[test]
     fn kinds_map_to_expected_input_filters() {
@@ -3127,7 +3324,63 @@ mod global_search_filter_tests {
             messages_filter("voice"),
             Some(F::InputMessagesFilterVoice)
         ));
+        assert!(matches!(messages_filter("photo"), Some(F::InputMessagesFilterPhotos)));
+        assert!(matches!(messages_filter("video"), Some(F::InputMessagesFilterVideo)));
+        assert!(matches!(messages_filter("mentions"), Some(F::InputMessagesFilterMyMentions)));
         assert!(messages_filter("chat").is_none());
+    }
+
+    #[tokio::test]
+    async fn pager_resumes_after_mid_page_error_without_losing_consumed_rows() {
+        let mut pager = pager([
+            Step::Message(synthetic_message(1, 1)),
+            Step::Error,
+            Step::Message(synthetic_message(1, 2)),
+            Step::Message(synthetic_message(1, 3)),
+            Step::End,
+        ]);
+        assert!(matches!(pager.next_page(2).await, Err(error) if error.code == "NETWORK"));
+
+        let page = pager.next_page(2).await.unwrap();
+        assert_eq!(page.messages.iter().map(|row| row.message.id).collect::<Vec<_>>(), [1, 2]);
+        assert!(page.has_more);
+
+        let page = pager.next_page(2).await.unwrap();
+        assert_eq!(page.messages.iter().map(|row| row.message.id).collect::<Vec<_>>(), [3]);
+        assert!(!page.has_more);
+    }
+
+    #[tokio::test]
+    async fn pager_resumes_when_lookahead_errors_after_a_full_page() {
+        let mut pager = pager([
+            Step::Message(synthetic_message(1, 10)),
+            Step::Message(synthetic_message(1, 11)),
+            Step::Error,
+            Step::Message(synthetic_message(1, 12)),
+            Step::End,
+        ]);
+        assert!(matches!(pager.next_page(2).await, Err(error) if error.code == "NETWORK"));
+
+        let page = pager.next_page(2).await.unwrap();
+        assert_eq!(page.messages.iter().map(|row| row.message.id).collect::<Vec<_>>(), [10, 11]);
+        assert!(page.has_more);
+        let page = pager.next_page(2).await.unwrap();
+        assert_eq!(page.messages.iter().map(|row| row.message.id).collect::<Vec<_>>(), [12]);
+        assert!(!page.has_more);
+    }
+
+    #[tokio::test]
+    async fn pager_skips_duplicates_and_detects_an_exact_page_end() {
+        let mut pager = pager([
+            Step::Message(synthetic_message(3, 20)),
+            Step::Message(synthetic_message(3, 20)),
+            Step::Message(synthetic_message(3, 21)),
+            Step::End,
+        ]);
+        let page = pager.next_page(2).await.unwrap();
+        assert_eq!(page.messages.iter().map(|row| row.message.id).collect::<Vec<_>>(), [20, 21]);
+        assert!(!page.has_more);
+        assert!(pager.next_page(2).await.unwrap().messages.is_empty());
     }
 }
 

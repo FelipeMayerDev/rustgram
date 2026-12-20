@@ -55,7 +55,13 @@ impl DesktopNotifier {
 
 impl Notifier for DesktopNotifier {
     fn looking(&self) -> bool {
-        self.context.input(|input| input.focused)
+        if crate::power::is_window_obscured(&self.context) {
+            return false;
+        }
+        self.context.input(|input| {
+            let focused = input.viewport().focused.unwrap_or(input.focused);
+            focused && input.viewport().minimized != Some(true)
+        })
     }
 
     fn show(&self, title: String, body: String, avatar: Option<(i64, String)>, sound: bool) {
@@ -127,6 +133,67 @@ mod tests {
         push_click(723, 9);
         assert_eq!(drain_clicks(), vec![(-8010, 41), (723, 9)]);
         assert!(drain_clicks().is_empty());
+    }
+
+    #[test]
+    fn looking_is_false_when_unfocused_minimized_or_hidden_so_notifications_keep_firing() {
+        let ctx = egui::Context::default();
+        let notifier = DesktopNotifier {
+            context: ctx.clone(),
+            cache_dir: std::env::temp_dir(),
+        };
+
+        // Focused & visible: user is looking at the open chat.
+        let mut input = egui::RawInput::default();
+        input.events = vec![egui::Event::WindowFocused(true)];
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(false);
+        let mut output = ctx.run_ui(input.clone(), |_| {});
+        output.textures_delta.clear();
+        crate::power::sync_context(
+            &ctx,
+            &crate::power::PowerSavingSettings::default(),
+            crate::power::WindowState::Active,
+            false,
+            false,
+        );
+        assert!(notifier.looking());
+
+        // Focus lost: user is not looking, so notifications must be delivered.
+        input.events = vec![egui::Event::WindowFocused(false)];
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(false);
+        let mut output = ctx.run_ui(input.clone(), |_| {});
+        output.textures_delta.clear();
+        crate::power::sync_context(
+            &ctx,
+            &crate::power::PowerSavingSettings::default(),
+            crate::power::WindowState::Unfocused,
+            false,
+            false,
+        );
+        assert!(!notifier.looking());
+
+        // Minimized: even if focused flag lags, user is not looking.
+        input.events = vec![egui::Event::WindowFocused(true)];
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+        let mut output = ctx.run_ui(input.clone(), |_| {});
+        output.textures_delta.clear();
+        assert!(!notifier.looking());
+
+        // Hidden to tray: obscured state forces looking() == false.
+        input.events.clear();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(false);
+        let mut output = ctx.run_ui(input, |_| {});
+        output.textures_delta.clear();
+        crate::power::sync_context(
+            &ctx,
+            &crate::power::PowerSavingSettings::default(),
+            crate::power::WindowState::Suspended,
+            false,
+            true,
+        );
+        assert!(!notifier.looking());
     }
 
     /// Pops a real desktop toast with a click target. Run with

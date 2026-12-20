@@ -14,7 +14,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -196,6 +196,14 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         // Old rows have no proof that Telegram permits exporting them.
         tx.execute_batch("ALTER TABLE messages ADD COLUMN protected INTEGER NOT NULL DEFAULT 1")?;
     }
+    if (14..18).contains(&version) {
+        // Old cached rows did not retain their Saved Messages origin; unknown
+        // origins stay empty/self until Telegram refreshes their history.
+        tx.execute_batch(
+            "ALTER TABLE messages ADD COLUMN forward_from TEXT NOT NULL DEFAULT '';
+             ALTER TABLE messages ADD COLUMN forward_id INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -217,6 +225,29 @@ mod tests {
             "SELECT protected FROM messages WHERE id = 42", [], |row| row.get(0)
         ).unwrap();
         assert!(protected);
+        let origin: (String, i64) = conn.query_row(
+            "SELECT forward_from, forward_id FROM messages WHERE id = 42",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(origin, (String::new(), 0));
+    }
+
+    #[test]
+    fn upgrade_v17_adds_empty_saved_origin_columns_without_recreating_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+                            INSERT INTO messages VALUES (42, 'cached');
+                            PRAGMA user_version = 17;").unwrap();
+        migrate(&mut conn).unwrap();
+        let migrated: (i64, String, String, i64) = conn.query_row(
+            "SELECT id, text, forward_from, forward_id FROM messages",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(migrated, (42, "cached".into(), String::new(), 0));
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, 18);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Live updates: one task reads Telegram's update stream, keeps the local
 //! cache in step and forwards what the window needs to redraw.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,11 +34,12 @@ struct NotificationGate {
     session_started_at: i64,
     seen: HashSet<(i64, i32)>,
     order: VecDeque<(i64, i32)>,
+    topic_read: HashMap<(i64, i32), i32>,
 }
 
 impl NotificationGate {
     fn new(session_started_at: i64) -> Self {
-        Self { session_started_at, seen: HashSet::new(), order: VecDeque::new() }
+        Self { session_started_at, seen: HashSet::new(), order: VecDeque::new(), topic_read: HashMap::new() }
     }
 
     fn reconnect(&mut self, session_started_at: i64) {
@@ -72,6 +73,14 @@ impl NotificationGate {
         !read_inbox.is_some_and(|read| id <= read)
     }
 
+    fn is_topic_unread(&self, peer_id: i64, topic_id: i32, id: i32) -> bool {
+        !self.topic_read.get(&(peer_id, topic_id)).is_some_and(|read| id <= *read)
+    }
+
+    fn mark_topic_read(&mut self, peer_id: i64, topic_id: i32, max_id: i32) {
+        self.topic_read.entry((peer_id, topic_id)).and_modify(|read| *read = (*read).max(max_id)).or_insert(max_id);
+    }
+
     fn remember(&mut self, peer_id: i64, id: i32) -> bool {
         let key = (peer_id, id);
         if !self.seen.insert(key) {
@@ -96,6 +105,12 @@ pub enum UiEvent {
         /// Enough to show a chat that is not in the list yet.
         peer: PeerSummary,
     },
+    /// A new forum reply routed to its thread instead of main history.
+    TopicMessage { message: MessageRow, peer: PeerSummary, topic_id: i32 },
+    /// An edit to a forum reply; callers must keep it inside that thread.
+    TopicEdited { message: MessageRow, topic_id: i32 },
+    /// Read marker for a forum thread; it does not change the main chat marker.
+    TopicRead { peer_id: i64, topic_id: i32, unread: i32, max_id: i32 },
     Edited {
         message: MessageRow,
     },
@@ -130,6 +145,8 @@ pub enum UiEvent {
     },
     /// The chat's cloud draft changed (another device). Empty text = cleared.
     Draft { peer_id: i64, draft: cache::CloudDraft },
+    /// A forum thread's cloud draft, isolated by its topic root ID.
+    TopicDraft { peer_id: i64, topic_id: i32, draft: cache::CloudDraft },
     /// The reactions under a message changed.
     Reactions {
         peer_id: i64,
@@ -160,6 +177,9 @@ pub enum UiEvent {
     /// A peer posted a story or one was read: the sidebar stories bar
     /// refetches.
     StoriesChanged,
+    /// Telegram changed the account theme catalog. Consumers refresh it and
+    /// reapply their existing local selection.
+    TelegramThemesChanged,
 }
 
 /// Where events go: the window's queue.
@@ -427,6 +447,40 @@ fn should_suppress_muted_chat(include_muted: bool, muted: Option<bool>, peer_id:
 mod notification_tests {
     use super::*;
 
+    fn message(id: i32) -> MessageRow {
+        MessageRow {
+            id, peer_id: 7, sender_id: None, sender_name: String::new(), sender_photo: None,
+            unread_mention: false, media_unread: false, sender_rank: String::new(), date: 100,
+            text: format!("mensagem {id}"), kind: "text".into(), sticker_emoji: String::new(),
+            special_media: None, outgoing: false, protected: false, edited: false,
+            send_state: crate::store::chats::SendState::Sent, image_w: 0, image_h: 0,
+            file_name: String::new(), file_size: 0, playable: false, duration: 0,
+            waveform: Vec::new(), track: String::new(), grouped_id: None, reactions: Vec::new(),
+            reply_to_id: None, comments: 0, views: 0, forward_from: String::new(), forward_id: 0,
+            entities: Vec::new(), web: None, buttons: Vec::new(), poll: None,
+        }
+    }
+
+    #[test]
+    fn raw_theme_update_notifies_the_window_without_rpc_side_effects() {
+        let update = tl::enums::Update::Theme(tl::types::UpdateTheme {
+            theme: tl::enums::Theme::Theme(tl::types::Theme {
+                creator: false,
+                default: false,
+                for_chat: false,
+                id: 1,
+                access_hash: 2,
+                slug: "night".into(),
+                title: "Night".into(),
+                document: None,
+                settings: None,
+                emoticon: Some("🌙".into()),
+                installs_count: Some(0),
+            }),
+        });
+        assert!(matches!(raw_theme_event(&update), Some(UiEvent::TelegramThemesChanged)));
+    }
+
     #[test]
     fn notification_preferences_distinguish_broadcasts_from_megagroups() {
         let preferences = NotificationPreferences {
@@ -476,6 +530,30 @@ mod notification_tests {
         assert!(gate.is_unread(3, Some(2)));
         assert!(!gate.precheck_identity(7, 3, 100, false, 100)); // replayed update
         assert!(gate.precheck_identity(8, 3, 100, false, 100)); // IDs are peer-local
+    }
+
+    #[test]
+    fn topic_notification_read_state_is_isolated_and_deduplicated() {
+        let mut gate = NotificationGate::new(100);
+        gate.mark_topic_read(7, 71, 20);
+        assert!(!gate.is_topic_unread(7, 71, 20));
+        assert!(gate.is_topic_unread(7, 71, 21));
+        assert!(gate.is_topic_unread(7, 82, 20));
+        assert!(gate.precheck_identity(7, 21, 100, false, 100));
+        assert!(!gate.precheck_identity(7, 21, 100, false, 100));
+    }
+
+    #[test]
+    fn topic_live_rows_update_preview_without_entering_main_history_cache() {
+        let db = crate::store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let topic = message(71);
+        cache_live_message(&mut conn, &topic, Some(70)).unwrap();
+        assert!(cache::load_messages(&conn, 7, None, 10).unwrap().is_empty());
+        assert_eq!(cache::load_dialogs(&conn).unwrap().len(), 0);
+        let main = message(72);
+        cache_live_message(&mut conn, &main, None).unwrap();
+        assert_eq!(cache::load_messages(&conn, 7, None, 10).unwrap().iter().map(|row| row.id).collect::<Vec<_>>(), [72]);
     }
 
     #[test]
@@ -560,18 +638,18 @@ pub async fn run(client: Client, receiver: mpsc::Receiver<UpdatesLike>, db: Db, 
 
 fn notify_new(ui: &UiSink, db: &Db, gate: &mut NotificationGate, events: &[UiEvent]) {
     for event in events {
-        if let UiEvent::Message { message, peer } = event {
-            if !gate.precheck(message, unix_timestamp()) {
-                continue;
+        match event {
+            UiEvent::TopicRead { peer_id, topic_id, max_id, .. } => gate.mark_topic_read(*peer_id, *topic_id, *max_id),
+            UiEvent::Message { message, peer } => {
+                if !gate.precheck(message, unix_timestamp()) { continue; }
+                let read_inbox = db.lock().ok().and_then(|conn| cache::read_inbox_limit(&conn, message.peer_id));
+                if gate.is_unread(message.id, read_inbox) { ui.notify(db, message, peer, &message.sender_name); }
             }
-            let read_inbox = db
-                .lock()
-                .ok()
-                .and_then(|conn| cache::read_inbox_limit(&conn, message.peer_id));
-            if !gate.is_unread(message.id, read_inbox) {
-                continue;
+            UiEvent::TopicMessage { message, peer, topic_id } => {
+                if !gate.precheck(message, unix_timestamp()) || !gate.is_topic_unread(message.peer_id, *topic_id, message.id) { continue; }
+                ui.notify(db, message, peer, &message.sender_name);
             }
-            ui.notify(db, message, peer, &message.sender_name);
+            _ => {}
         }
     }
 }
@@ -581,6 +659,13 @@ fn unix_timestamp() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+fn cache_live_message(conn: &mut rusqlite::Connection, row: &MessageRow, topic_id: Option<i32>) -> rusqlite::Result<()> {
+    if topic_id.is_none() {
+        cache::save_messages(conn, std::slice::from_ref(row))?;
+    }
+    cache::set_last_message(conn, row)
 }
 
 /// The body of a notification: the text, or what kind of message it is.
@@ -607,23 +692,50 @@ fn notification_text(message: &MessageRow) -> String {
 }
 
 /// Applies one update to the cache and returns the event for the window.
+fn forum_root_id(message: &tl::enums::Message) -> Option<i32> {
+    let reply = match message {
+        tl::enums::Message::Message(raw) => raw.reply_to.as_ref(),
+        tl::enums::Message::Service(raw) => raw.reply_to.as_ref(),
+        tl::enums::Message::Empty(_) => None,
+    }?;
+    let tl::enums::MessageReplyHeader::Header(header) = reply else { return None };
+    header.reply_to_top_id.or_else(|| header.forum_topic.then_some(header.reply_to_msg_id).flatten())
+}
+
 fn apply(db: &Db, ui: &UiSink, root: &std::path::Path, recent: &crate::tg::RecentMessages, update: Update) -> Option<UiEvent> {
     match update {
         Update::NewMessage(message) => {
             let peer_id = chats::dialog_id(message.peer_id());
+            let topic_id = match &message.raw {
+                tl::enums::Update::NewMessage(raw) => forum_root_id(&raw.message),
+                tl::enums::Update::NewChannelMessage(raw) => forum_root_id(&raw.message),
+                _ => None,
+            };
             let row = chats::message_row(&message, peer_id);
             let peer = chats::peer_summary(message.peer());
-            store(db, |conn| {
-                cache::save_messages(conn, std::slice::from_ref(&row))?;
-                cache::set_last_message(conn, &row)
-            });
-            Some(UiEvent::Message { message: row, peer })
+            // Forum replies advance the conversation preview, but belong only
+            // to their thread and must not enter the main-history cache.
+            store(db, |conn| cache_live_message(conn, &row, topic_id));
+            Some(match topic_id {
+                Some(topic_id) if topic_id > 0 => UiEvent::TopicMessage { message: row, peer, topic_id },
+                _ => UiEvent::Message { message: row, peer },
+            })
         }
         Update::MessageEdited(message) => {
             let peer_id = chats::dialog_id(message.peer_id());
+            let topic_id = match &message.raw {
+                tl::enums::Update::EditMessage(raw) => forum_root_id(&raw.message),
+                tl::enums::Update::EditChannelMessage(raw) => forum_root_id(&raw.message),
+                _ => None,
+            };
             let row = chats::message_row(&message, peer_id);
-            store(db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)));
-            Some(UiEvent::Edited { message: row })
+            if topic_id.is_none() {
+                store(db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)));
+            }
+            Some(match topic_id {
+                Some(topic_id) if topic_id > 0 => UiEvent::TopicEdited { message: row, topic_id },
+                _ => UiEvent::Edited { message: row },
+            })
         }
         Update::MessageDeleted(deletion) => {
             let peer_id = deletion
@@ -643,6 +755,9 @@ fn apply(db: &Db, ui: &UiSink, root: &std::path::Path, recent: &crate::tg::Recen
 /// Updates grammers has no wrapper for yet.
 fn raw_event(db: &Db, ui: &UiSink, update: tl::enums::Update) -> Option<UiEvent> {
     use tl::enums::Update as U;
+    if let Some(event) = raw_theme_event(&update) {
+        return Some(event);
+    }
     match update {
         // A call to this account: Rustgram has no audio stack, so it only says
         // who is calling; the call itself is answered in Telegram's app.
@@ -660,7 +775,11 @@ fn raw_event(db: &Db, ui: &UiSink, update: tl::enums::Update) -> Option<UiEvent>
             let peer_id = chats::dialog_id(PeerId::channel(read.channel_id)?);
             read_outbox(db, peer_id, read.max_id)
         }
-        // Threads of forums keep their own counters.
+        // Threads of forums keep their own counters and notification read markers.
+        U::ReadHistoryInbox(read) if read.top_msg_id.is_some() => {
+            let peer_id = chats::dialog_id(PeerId::from(read.peer));
+            Some(UiEvent::TopicRead { peer_id, topic_id: read.top_msg_id.unwrap_or_default(), unread: read.still_unread_count, max_id: read.max_id })
+        }
         U::ReadHistoryInbox(read) if read.top_msg_id.is_none() => {
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
             read_inbox(db, peer_id, read.still_unread_count, read.max_id)
@@ -679,7 +798,13 @@ fn raw_event(db: &Db, ui: &UiSink, update: tl::enums::Update) -> Option<UiEvent>
             store(db, |conn| cache::set_unread_mark(conn, peer_id, mark.unread));
             Some(UiEvent::UnreadMark { peer_id, unread: mark.unread })
         }
-        // Forum topics and Saved Messages sub-chats keep their own drafts; not shown.
+        U::DraftMessage(update) if update.top_msg_id.is_some() && update.saved_peer_id.is_none() => {
+            Some(UiEvent::TopicDraft {
+                peer_id: chats::dialog_id(PeerId::from(update.peer)),
+                topic_id: update.top_msg_id.unwrap_or_default(),
+                draft: chats::cloud_draft(&update.draft),
+            })
+        }
         U::DraftMessage(update) if update.top_msg_id.is_none() && update.saved_peer_id.is_none() => {
             Some(UiEvent::Draft {
                 peer_id: chats::dialog_id(PeerId::from(update.peer)),
@@ -732,6 +857,11 @@ fn raw_event(db: &Db, ui: &UiSink, update: tl::enums::Update) -> Option<UiEvent>
         U::Story(_) | U::ReadStories(_) => Some(UiEvent::StoriesChanged),
         _ => None,
     }
+}
+
+fn raw_theme_event(update: &tl::enums::Update) -> Option<UiEvent> {
+    matches!(update, tl::enums::Update::Theme(_))
+        .then_some(UiEvent::TelegramThemesChanged)
 }
 
 /// What the other side is doing, as the window words it.

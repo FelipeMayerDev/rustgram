@@ -13,6 +13,7 @@ mod appearance;
 mod about_dialog;
 mod bubble;
 mod motion;
+mod power;
 mod cache_chat;
 mod single_instance;
 mod attachment_media;
@@ -23,6 +24,7 @@ mod confirmation_dialog;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod chat_playback;
 mod theme;
+mod omarchy;
 mod visual_v2;
 mod icons;
 mod layout;
@@ -31,6 +33,8 @@ mod photo_menu;
 mod stories_viewer;
 mod rich_text;
 mod sticker_anim;
+mod system_theme;
+mod theme_sync;
 mod webm_decode;
 #[path = "../../../native/src/voice_recording.rs"]
 mod voice_recording;

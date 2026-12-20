@@ -1455,6 +1455,13 @@ impl Playback {
         }
     }
 
+    /// Sets the paused state idempotently (no-op if already in `paused`).
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.is_paused() != paused {
+            self.toggle();
+        }
+    }
+
     pub fn toggle(&mut self) {
         match &mut self.source {
             Source::Gif { next, .. } => {
@@ -1554,13 +1561,21 @@ impl Playback {
     }
 
     pub fn tick(&mut self, ctx: &Context) -> Result<(), String> {
+        self.tick_with_visual(ctx, true)
+    }
+
+    /// Advances playback state. When `visual_active` is false (e.g. window is
+    /// minimized or hidden to tray), audio playback stays uninterrupted without
+    /// scheduling visual progress-bar repaints, and visual-only GIF/video frame
+    /// pumping pauses without requesting repaints.
+    pub fn tick_with_visual(&mut self, ctx: &Context, visual_active: bool) -> Result<(), String> {
         let image = match &mut self.source {
             Source::Gif {
                 frames,
                 next,
                 index,
             } => {
-                if self.gif_paused {
+                if self.gif_paused || !visual_active {
                     return Ok(());
                 }
                 let now = Instant::now();
@@ -1575,6 +1590,12 @@ impl Playback {
                 Some(egui::ImageData::Color(image.clone()))
             }
             Source::GifStream { path, worker } => {
+                if !visual_active {
+                    if let Some(worker) = worker {
+                        worker.paused.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(());
+                }
                 if worker.is_none() {
                     let started = Arc::new(GifStreamWorker {
                         stop: AtomicBool::new(false),
@@ -1594,6 +1615,7 @@ impl Playback {
                     *worker = Some(started);
                 }
                 let worker = worker.as_ref().expect("GIF worker initialized");
+                worker.paused.store(self.gif_paused, Ordering::Relaxed);
                 if let Some(error) = worker.error.lock().unwrap().take() {
                     return Err(error);
                 }
@@ -1612,10 +1634,13 @@ impl Playback {
                 })
             }
             Source::Video(player) => {
-                let frame = player.frame();
                 if let Some(error) = player.error() {
                     return Err(error);
                 }
+                if !visual_active {
+                    return Ok(());
+                }
+                let frame = player.frame();
                 if !player.is_paused() && !player.ended() {
                     ctx.request_repaint_after(Duration::from_millis(33));
                 }
@@ -1630,7 +1655,7 @@ impl Playback {
                 if let Some(error) = player.error() {
                     return Err(error);
                 }
-                if !player.is_paused() && !player.ended() {
+                if visual_active && !player.is_paused() && !player.ended() {
                     ctx.request_repaint_after(Duration::from_millis(80));
                 }
                 None
@@ -1639,7 +1664,7 @@ impl Playback {
                 if player.failed() {
                     return Err("Não foi possível reproduzir o áudio.".into());
                 }
-                if !player.is_paused() && !player.finished() {
+                if visual_active && !player.is_paused() && !player.finished() {
                     ctx.request_repaint_after(Duration::from_millis(80));
                 }
                 None
@@ -2382,5 +2407,100 @@ mod tests {
         assert!(middle_prev && middle_next);
         assert!(!first_prev && first_next);
         assert!(!voice_prev && !voice_next);
+    }
+
+    #[test]
+    fn audio_playback_stays_unpaused_without_ui_repaints_while_visually_suspended() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.wav");
+        std::fs::write(&path, include_bytes!("../fixtures/history-audio.wav")).unwrap();
+        let mut playback = Playback::open_audio(path, 0.0).unwrap();
+        playback.set_muted(true);
+
+        let ctx = Context::default();
+        // egui emits an immediate repaint for a newly created context. Drain
+        // that bootstrap frame so this assertion measures only playback.
+        for _ in 0..2 {
+            let mut bootstrap = ctx.run_ui(egui::RawInput::default(), |_| {});
+            bootstrap.textures_delta.clear();
+        }
+        let out_hidden = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(playback.tick_with_visual(ui.ctx(), false).is_ok());
+        });
+        let mut out_hidden = out_hidden;
+        out_hidden.textures_delta.clear();
+        assert!(!playback.is_paused(), "visual suspension must never pause audio");
+        let hidden_delay = out_hidden
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|vp| vp.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert_eq!(
+            hidden_delay,
+            Duration::MAX,
+            "hidden audio tick must not schedule 80ms visual progress repaints"
+        );
+
+        let out_visible = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(playback.tick_with_visual(ui.ctx(), true).is_ok());
+        });
+        let mut out_visible = out_visible;
+        out_visible.textures_delta.clear();
+        let visible_delay = out_visible
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|vp| vp.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert!(
+            visible_delay <= Duration::from_millis(100),
+            "visible audio playback resumes progress updates promptly: {visible_delay:?}"
+        );
+    }
+
+    #[test]
+    fn gif_playback_suspends_and_resumes_cleanly_on_visual_toggle() {
+        let _slots = gif_slot_lock();
+        let gif_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/motion.gif");
+        let clip = prepare(gif_path).expect("prepare motion.gif");
+        let mut playback = Playback::open_inline_gif(clip).expect("open inline gif");
+        let ctx = Context::default();
+        for _ in 0..2 {
+            let mut bootstrap = ctx.run_ui(egui::RawInput::default(), |_| {});
+            bootstrap.textures_delta.clear();
+        }
+
+        // Visually suspended: no frame upload and no repaint scheduled.
+        let mut out_suspended = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(playback.tick_with_visual(ui.ctx(), false).is_ok());
+        });
+        out_suspended.textures_delta.clear();
+        assert!(playback.texture.is_none());
+        let suspended_delay = out_suspended
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|vp| vp.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert_eq!(suspended_delay, Duration::MAX);
+
+        // Resumed: uploads first frame and schedules animation.
+        let mut out_resumed = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(playback.tick_with_visual(ui.ctx(), true).is_ok());
+        });
+        out_resumed.textures_delta.clear();
+        assert!(playback.texture.is_some());
+        let resumed_delay = out_resumed
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|vp| vp.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert!(resumed_delay < Duration::from_secs(1));
+
+        // Idempotent pause/resume helper.
+        playback.set_paused(true);
+        playback.set_paused(true);
+        assert!(playback.is_paused());
+        playback.set_paused(false);
+        playback.set_paused(false);
+        assert!(!playback.is_paused());
     }
 }

@@ -788,7 +788,7 @@ pub fn folder_matches(dialog: &DialogRow, folder: &Folder) -> bool {
         "user" if dialog.bot => folder.bots,
         "user" if dialog.contact => folder.contacts,
         "user" => folder.non_contacts,
-        "group" => folder.groups,
+        "group" | "supergroup" => folder.groups,
         "channel" => folder.channels,
         _ => false,
     }

@@ -1161,6 +1161,46 @@ pub fn current(ctx: &Context) -> Theme {
         .unwrap_or(DEFAULT_THEME)
 }
 
+/// Raises foreground contrast for users who need stronger text separation.
+pub fn high_contrast(mut theme: Theme) -> Theme {
+    let c = &mut theme.colors;
+    c.window_fg = ensure_contrast(c.window_fg, c.window_bg, 7.0);
+    c.window_bold_fg = ensure_contrast(c.window_bold_fg, c.window_bg, 7.0);
+    c.dialogs_name_fg = ensure_contrast(c.dialogs_name_fg, c.window_bg, 7.0);
+    c.dialogs_text_fg = ensure_contrast(c.dialogs_text_fg, c.window_bg, 7.0);
+    c.dialogs_date_fg = ensure_contrast(c.dialogs_date_fg, c.window_bg, 7.0);
+    c.window_sub_text_fg = ensure_contrast(c.window_sub_text_fg, c.window_bg, 7.0);
+    c.history_text_in_fg = ensure_contrast(c.history_text_in_fg, c.msg_in_bg, 7.0);
+    c.history_text_out_fg = ensure_contrast(c.history_text_out_fg, c.msg_out_bg, 7.0);
+    c.history_link_in_fg = ensure_contrast(c.history_link_in_fg, c.msg_in_bg, 4.5);
+    c.history_link_out_fg = ensure_contrast(c.history_link_out_fg, c.msg_out_bg, 4.5);
+    c.window_active_text_fg = ensure_contrast(c.window_active_text_fg, c.window_bg, 4.5);
+    theme
+}
+
+pub(crate) fn ensure_contrast(fg: Color32, bg: Color32, minimum: f32) -> Color32 {
+    fn luminance(c: Color32) -> f32 {
+        let channel = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+    let contrast = |a: Color32, b: Color32| {
+        let (hi, lo) = { let (a, b) = (luminance(a), luminance(b)); if a >= b { (a, b) } else { (b, a) } };
+        (hi + 0.05) / (lo + 0.05)
+    };
+    if contrast(fg, bg) >= minimum { return fg; }
+    let black = Color32::from_rgb(0x10, 0x10, 0x10);
+    let white = Color32::WHITE;
+    let target = if contrast(black, bg) >= contrast(white, bg) { black } else { white };
+    for step in 1..=10 {
+        let candidate = fg.lerp_to_gamma(target, step as f32 / 10.0);
+        if contrast(candidate, bg) >= minimum { return candidate; }
+    }
+    target
+}
+
 pub fn update(ctx: &Context, f: impl FnOnce(&mut Theme)) {
     let mut theme = current(ctx);
     f(&mut theme);
@@ -1399,10 +1439,17 @@ impl Watcher {
             ),
         }
     }
+
+    /// Forces the next development poll to reload the file after another theme
+    /// source temporarily owned the live context.
+    pub fn force_reload(&mut self) {
+        self.observed = None;
+        self.next_check = Instant::now();
+    }
 }
 
 impl Theme {
-    fn validate(self) -> Result<Self, String> {
+    pub(crate) fn validate(self) -> Result<Self, String> {
         let photo_menu = self.photo_menu;
         let metrics = self.metrics;
         for (name, value) in [
@@ -1730,5 +1777,22 @@ mod tests {
         assert_eq!(restored.colors.window_bg, Color32::from_rgb(12, 34, 56));
         assert_eq!(restored.metrics.dialog_row_height, 61.0);
         assert_eq!(restored.typography.message, 19.0);
+    }
+
+    #[test]
+    fn high_contrast_tokens_meet_text_contrast_targets() {
+        for mut theme in [DEFAULT_THEME, LIGHT_THEME, crate::visual_v2::WEB_V2_NIGHT_THEME,
+            crate::visual_v2::WEB_V2_DAY_THEME]
+        {
+            theme.colors.window_fg = Color32::from_rgb(120, 120, 120);
+            theme.colors.dialogs_text_fg = Color32::from_rgb(120, 120, 120);
+            let high = high_contrast(theme);
+            assert!(ensure_contrast(high.colors.window_fg, high.colors.window_bg, 7.0)
+                == high.colors.window_fg);
+            assert!(ensure_contrast(high.colors.dialogs_text_fg, high.colors.window_bg, 7.0)
+                == high.colors.dialogs_text_fg);
+            assert!(ensure_contrast(high.colors.history_text_in_fg, high.colors.msg_in_bg, 7.0)
+                == high.colors.history_text_in_fg);
+        }
     }
 }

@@ -193,23 +193,29 @@ fn install_scrollbar_idle_hide(ctx: &Context) {
                 last_tick: None,
             });
             let target = if scrolling { 1.0 } else { 0.0 };
-            let dt = state
-                .last_tick
-                .map_or(0.0, |tick| now.duration_since(tick).as_secs_f32());
-            state.last_tick = Some(now);
-            let speed = dt / if scrolling { SCROLLBAR_FADE_IN } else { SCROLLBAR_FADE_OUT };
-            state.fade = if state.fade < target {
-                (state.fade + speed).min(target)
+            let effects_on = crate::power::effects_allowed(&ctx);
+            if !effects_on {
+                state.fade = target;
+                state.last_tick = Some(now);
             } else {
-                (state.fade - speed).max(target)
-            };
+                let dt = state
+                    .last_tick
+                    .map_or(0.0, |tick| now.duration_since(tick).as_secs_f32());
+                state.last_tick = Some(now);
+                let speed = dt / if scrolling { SCROLLBAR_FADE_IN } else { SCROLLBAR_FADE_OUT };
+                state.fade = if state.fade < target {
+                    (state.fade + speed).min(target)
+                } else {
+                    (state.fade - speed).max(target)
+                };
+            }
             let fade = state.fade;
             ctx.all_styles_mut(|style| {
                 style.spacing.scroll.active_handle_opacity = SCROLLBAR_HANDLE_OPACITY * fade;
                 style.spacing.scroll.active_background_opacity =
                     SCROLLBAR_BACKGROUND_OPACITY * fade;
             });
-            if fade != target {
+            if effects_on && fade != target {
                 // Keep fading while nothing else repaints the window.
                 ctx.request_repaint_after(Duration::from_millis(16));
             }

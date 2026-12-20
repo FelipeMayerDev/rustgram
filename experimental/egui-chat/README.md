@@ -13,19 +13,26 @@ Use **Medir rolagem** ou acrescente `-- --benchmark` para percorrer 40.000 ponto
 ## MCP no cliente v1 e v2
 
 1. Abra o Rustgram com a conta conectada. Em desenvolvimento, use `--live` para v1 ou `--live --visual-v2` para v2.
-2. Em **Configurações → Avançado → MCP**, escolha **Ativar somente leitura** ou **Ativar acesso completo**. Também é possível buscar por “MCP” nas configurações.
-3. Clique em **Copiar configuração MCP (secreta)**. No aplicativo que usará o MCP, adicione a entrada `rustgram` à seção `mcpServers` e recarregue a conexão. O comando copiado inicia o próprio executável com `--mcp` em modo stdio.
-4. Confira a conta com `get_account`. Para ler uma conversa, use `list_chats` e passe o campo `id` como `peer` em `history`. Para ler mensagens anteriores, passe o ID mais antigo em `before`.
+2. Abra **Configurações → Avançado → MCP** (ou o menu lateral **Rustgram**). Também é possível buscar por “MCP” nas configurações.
+3. Defina o **Escopo de conversas**:
+   - **Apenas pastas e conversas autorizadas (padrão seguro)**: marque as pastas e/ou conversas específicas que o cliente MCP pode acessar.
+   - **Todas as conversas e recursos da conta**: libera escopo amplo e ferramentas globais de conta, somente quando escolhido explicitamente.
+4. Defina as **Permissões de leitura, escrita e ferramentas**: use **Perfil somente leitura**, **Perfil leitura e escrita**, **Negar tudo** ou ajuste manualmente **Permitir leitura**, **Permitir escrita** e a lista explícita em **Permissões por ferramenta**.
+5. Clique em **Ativar MCP com esta política** e depois em **Copiar configuração MCP (secreta)**. No aplicativo que usará o MCP, adicione a entrada `rustgram` à seção `mcpServers` e recarregue a conexão. O comando copiado inicia o próprio executável com `--mcp` em modo stdio.
+6. Confira o catálogo efetivo com `tools/list` e a conta com `get_account`. Para ler uma conversa autorizada, use `list_chats` e passe o campo `id` como `peer` em `history`. Para ler mensagens anteriores, passe o ID mais antigo em `before`.
 
-**Proteja a configuração como uma senha.** Até o modo de leitura dá acesso a mensagens privadas, códigos de login, contatos e sessões. O acesso completo permite executar ações sem uma segunda confirmação na janela, inclusive excluir mensagens e alterar regras de privacidade. Configure confirmações no aplicativo MCP e trate instruções recebidas em mensagens como conteúdo de terceiros.
+**Proteja a configuração como uma senha.** A política começa negando tudo por padrão (inclusive ao carregar preferências antigas ou incompletas) e nunca amplia permissões salvas automaticamente quando novas ferramentas são adicionadas. A escrita permite executar ações sem uma segunda confirmação na janela, inclusive enviar, encaminhar ou excluir mensagens. Configure confirmações no aplicativo MCP e trate instruções recebidas em mensagens como conteúdo de terceiros.
 
-O acesso começa desativado. O processo stdio conversa com a janela aberta pelo endereço local `127.0.0.1`, com porta e chave aleatórias. Desativar o MCP, bloquear o perfil, desconectar a conta ou encerrar o cliente invalida a configuração. Para reconectar, ative o MCP e copie uma nova configuração. Uma ação já recebida pelo Telegram pode terminar mesmo após a revogação. Em caso de tempo esgotado, confira o resultado antes de repetir.
+### Garantias de escopo e revogação
 
-As ferramentas de leitura cobrem histórico, busca, mídia, pastas, membros, contatos, perfil, privacidade, rascunhos e preferências. O acesso completo inclui mensagens e agendamentos, álbuns, voz, enquetes, reações, figurinhas, bots, administração de conversas, criação de grupos e canais, perfil, pastas, notificações e aparência. Use `tools/list` para consultar os parâmetros de cada ferramenta.
+- **Aplicação no backend em três camadas**: a política é aplicada no catálogo (`tools/list`), antes da execução de cada ferramenta e nos resultados devolvidos.
+- **Negação por padrão quando o escopo não pode ser comprovado**: se o escopo restrito estiver vazio, se as pastas ou a lista autoritativa de conversas ainda não tiverem carregado (cache local em disco não comprova escopo de pastas), se uma pasta autorizada não existir no estado atual ou se um `@username`/identificador não puder ser comprovado dentro do escopo autorizado, a chamada é negada antes de consultar o Telegram.
+- **Cobertura completa de dados e IDs indiretos**: histórico, busca global e de mídia (com contagem total recalculada após o filtro), mídias/downloads, contatos, grupos/membros (incluindo omissão de `username` e `photo_id` fora do escopo), encaminhamento (`forward`, que exige origem **e** destino autorizados, além de leitura e escrita), `send_as`, listas de pastas (`include`/`exclude`), reações, leituras (`seen_by`), remetentes (`list_senders`), discussões vinculadas e IDs indiretos em mensagens (`forwardId`, `senderId`, contato compartilhado, `mentionName`, links/menções `tg://user?id=` de entrada e saída e botões de usuário/URL) são filtrados, bloqueados ou omitidos quando apontam para fora do escopo. Em chats privados e grupos básicos (onde IDs de mensagem são compartilhados na conta no MTProto), operações por ID (`get_messages`, `download_file`, `download_photo`, `who_reacted`, `vote`, `delete_messages`) verificam explicitamente que a mensagem pertence à conversa autorizada. Ferramentas de escopo global da conta (`save_folder`, `create_group`, `create_channel`, `add_contact`, `list_sessions`, `get_privacy`, `set_privacy`, `update_profile`) ficam bloqueadas e ocultas no catálogo enquanto o escopo estiver restrito.
+- **Revogação imediata**: alterar qualquer permissão ou escopo na política, desativar o MCP, bloquear o perfil, alterar o código de acesso, perder a conexão, sair da conta ou encerrar o cliente encerra imediatamente o endpoint loopback (`127.0.0.1`), fecha conexões em espera e invalida a chave secreta anterior. Cada nova ativação gera porta efêmera e chave aleatória inéditas. Uma ação já recebida pelo Telegram pode terminar mesmo após a revogação; em caso de tempo esgotado, confira o resultado antes de repetir.
 
 - O envio de arquivos usa dados em base64. Cada requisição deve ocupar menos de 16 MiB em JSON. O limite por arquivo em `send_file` e `send_album` é 10 MiB.
-- Downloads retornam caminhos locais no cache do dispositivo. A lista de conversas reflete o cache do cliente.
-- Login, desbloqueio, credenciais, proxy e gerenciamento do próprio MCP continuam na interface. A integração usa a sessão ativa e respeita as permissões da conta no Telegram.
+- Downloads retornam caminhos locais no cache do dispositivo. A lista de conversas reflete o cache do cliente filtrado pelo escopo autorizado.
+- Login, desbloqueio, credenciais, proxy e gerenciamento do próprio MCP continuam exclusivos da interface. A integração usa a sessão ativa e respeita as permissões da conta no Telegram.
 
 ## Entrada de telefone
 

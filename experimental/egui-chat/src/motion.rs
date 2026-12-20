@@ -30,7 +30,12 @@ fn css_ease_matches_control_curve() {
 }
 
 /// 0..=1 progress of a boolean state with Web A easing; requests repaints while moving.
+/// When UI effects are disabled or the window is visually suspended, snaps immediately
+/// without scheduling repaints.
 pub fn progress(ctx: &Context, id: Id, on: bool, secs: f32) -> f32 {
+    if !crate::power::effects_allowed(ctx) {
+        return if on { 1.0 } else { 0.0 };
+    }
     ctx.animate_bool_with_time_and_easing(id, on, secs, ease)
 }
 
@@ -49,6 +54,10 @@ pub fn ripple(
     const SECS: f32 = 0.6;
     let ctx = &response.ctx;
     let id = response.id.with("ripple");
+    if !crate::power::effects_allowed(ctx) {
+        ctx.data_mut(|d| d.remove::<(egui::Pos2, f64)>(id));
+        return;
+    }
     if (response.is_pointer_button_down_on() || response.clicked_by(egui::PointerButton::Primary))
         && ctx.input(|i| i.pointer.primary_pressed())
     {
@@ -80,4 +89,68 @@ pub fn ripple(
     let alpha = (1.0 - t) * 0.5;
     painter.circle_filled(origin, radius, color.gamma_multiply(alpha));
     ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn progress_snaps_without_repaints_when_effects_disabled_or_suspended() {
+        let ctx = Context::default();
+        let mut settings = crate::power::PowerSavingSettings::default();
+        settings.effects = false;
+        crate::power::sync_context(&ctx, &settings, crate::power::WindowState::Active, false, false);
+
+        let id = Id::new("power-test-progress");
+        let mut value = 0.0;
+        for _ in 0..2 {
+            let mut bootstrap = ctx.run_ui(egui::RawInput::default(), |_| {});
+            bootstrap.textures_delta.clear();
+        }
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                value = progress(ui.ctx(), id, true, 0.5);
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(value, 1.0);
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|vp| vp.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert_eq!(delay, Duration::MAX, "snapped progress must not schedule a repaint");
+
+        // Suspended window also snaps immediately even if effects toggle is on.
+        crate::power::sync_context(
+            &ctx,
+            &crate::power::PowerSavingSettings::default(),
+            crate::power::WindowState::Suspended,
+            true,
+            false,
+        );
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                value = progress(ui.ctx(), id, false, 0.5);
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(value, 0.0);
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|vp| vp.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert_eq!(delay, Duration::MAX);
+    }
 }

@@ -421,11 +421,12 @@ pub fn button(
     active_bg: Option<Color32>,
     enabled: bool,
 ) -> Response {
-    let response = ui.interact(
+    let response = ui.push_id(id, |ui| ui.put(
         rect,
-        ui.scope_id().with(id),
-        if enabled { Sense::click() } else { Sense::hover() },
-    );
+        egui::Button::new("").frame(false).min_size(rect.size()).sense(if enabled { Sense::click() } else { Sense::hover() }),
+    )).inner;
+    let label = id.replace('-', " ");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.clone()));
     let hovered = enabled && response.hovered();
     if let Some(bg) = active_bg {
         ui.painter().circle_filled(rect.center(), rect.height().min(rect.width()) * 0.48, bg);
@@ -439,6 +440,13 @@ pub fn button(
     } else {
         color
     };
+    if enabled && response.has_focus() {
+        ui.painter().circle_stroke(
+            rect.center(),
+            rect.height().min(rect.width()) * 0.48,
+            egui::Stroke::new(1.5, hover_color),
+        );
+    }
     // Web A: 24px glyph in a 40px hit area.
     let size = if crate::theme::is_visual_v2(ui.ctx()) {
         (rect.width().min(rect.height()) * 0.6).min(24.0)
