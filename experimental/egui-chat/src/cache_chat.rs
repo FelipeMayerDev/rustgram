@@ -44757,6 +44757,14 @@ impl eframe::App for CacheChat {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Drain worker results here, not only in `ui`: on Wayland eframe runs
+        // just `logic` while the compositor withholds frame callbacks (its
+        // overdue-redraw path), so a `ui`-only drain left the dialog list and
+        // media stuck in the channel. The sender's `request_repaint` wakes us.
+        // Wait for the first full pass: egui has no fonts before it.
+        if ctx.cumulative_pass_nr() > 0 {
+            self.receive(ctx);
+        }
         self.poll_system_theme(ctx);
         if self.applied_chat_theme_peer != self.peer {
             self.apply_active_chat_theme(ctx);
@@ -46967,6 +46975,29 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
+    // A worker result reaching an idle UI asks for a repaint, and is drained by
+    // `logic` alone (eframe's Wayland pass when frame callbacks are withheld).
+    #[test]
+    fn worker_result_wakes_idle_ui_and_drains_without_ui_pass() {
+        for visual_v2 in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = make_visual_v2_test_app(&ctx, visual_v2, false);
+            let (updates_tx, updates) = mpsc::channel();
+            app.updates = updates;
+            app.dialogs.clear();
+            while ctx.has_requested_repaint() {
+                let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+            }
+            let sink = LiveSink { ctx: ctx.clone(), updates: updates_tx };
+            sink.publish(Update::CachedDialogs(vec![folder_fixture_dialog(
+                101, "user", "Alice", 0, false, false, true, 1,
+            )]));
+            assert!(ctx.has_requested_repaint(), "v2={visual_v2}");
+            eframe::App::logic(&mut app, &ctx, &mut eframe::Frame::_new_kittest());
+            assert!(app.dialogs.iter().any(|row| row.id == 101), "v2={visual_v2}");
+        }
+    }
+
     #[test]
     fn visible_gifs_open_from_disk_only_after_prefetch_finished() {
         let ctx = egui::Context::default();
