@@ -50046,6 +50046,9 @@ mod tests {
             let bot = icon_before("Robo Teste").unwrap_or_else(|| panic!("v2={v2}: bot icon"));
             assert!(group != channel && channel != bot && group != bot, "v2={v2}: distinct glyphs");
             assert!(icon_before("Pessoa Teste").is_none(), "v2={v2}: plain user has no icon");
+        }
+    }
+
     /// Picks "Silenciar por…" from the open mute submenu, then "8 horas" in the box.
     fn mute_for_eight_hours(list: &mut ChatListMenuDriver, menu: &[(String, Pos2)], peer: i64, v2: bool) {
         let submenu = list.hover(painted(menu, "Silenciar notificações").expect("mute row"));
