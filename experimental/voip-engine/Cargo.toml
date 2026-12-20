@@ -12,6 +12,9 @@ native-tgcalls = []
 [build-dependencies]
 cc = "1"
 
+[dependencies]
+zeroize = "1"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

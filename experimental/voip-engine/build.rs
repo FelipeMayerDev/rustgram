@@ -4,6 +4,18 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-changed=native/bridge.cpp");
     println!("cargo:rerun-if-changed=native/bridge.h");
+    for name in [
+        "TGCALLS_ROOT",
+        "WEBRTC_ROOT",
+        "TGCALLS_LIB_DIR",
+        "TG_OWT_LIB_DIR",
+        "TGCALLS_LIB",
+        "TG_OWT_LIB",
+        "TGCALLS_EXTRA_LIBS",
+        "TGCALLS_EXTRA_LIBS_FILE",
+    ] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
     if env::var_os("CARGO_FEATURE_NATIVE_TGCALLS").is_none() {
         return;
     }
@@ -24,6 +36,19 @@ fn main() {
         "native-tgcalls requires TGCALLS_LIB_DIR (tdesktop-built tgcalls/WebRTC libraries)",
     );
     let tg_owt_lib_dir = env::var("TG_OWT_LIB_DIR").unwrap_or_else(|_| lib_dir.clone());
+    let tg_owt_cache = PathBuf::from(&tg_owt_lib_dir).join("CMakeCache.txt");
+    let tg_owt_cache_contents = std::fs::read_to_string(&tg_owt_cache).unwrap_or_else(|_| {
+        panic!(
+            "native-tgcalls requires a locally built TG OWT CMake tree at {} (prebuilt dummy-audio package archives are rejected)",
+            tg_owt_cache.display()
+        )
+    });
+    assert!(
+        tg_owt_cache_contents
+            .lines()
+            .any(|line| line.trim() == "TG_OWT_BUILD_AUDIO_BACKENDS:BOOL=ON"),
+        "TG OWT must be configured with TG_OWT_BUILD_AUDIO_BACKENDS=ON; dummy audio builds are rejected"
+    );
     let tgcalls_lib = env::var("TGCALLS_LIB").expect(
         "native-tgcalls requires TGCALLS_LIB (the exact tdesktop-built tgcalls archive name)",
     );
@@ -43,18 +68,49 @@ fn main() {
         revision.trim() == "f0bffbb7ba91a4b95136f9bd9354d3eae9226b7a",
         "TGCALLS_ROOT revision mismatch: expected tdesktop v7.4.7 tgcalls submodule f0bffbb7ba91a4b95136f9bd9354d3eae9226b7a"
     );
-    let extra = env::var("TGCALLS_EXTRA_LIBS").unwrap_or_default();
+    let mut extra = env::var("TGCALLS_EXTRA_LIBS").unwrap_or_default();
+    if let Some(path) = env::var_os("TGCALLS_EXTRA_LIBS_FILE") {
+        let mut path = PathBuf::from(path);
+        if path.is_relative() {
+            let manifest_dir = PathBuf::from(
+                env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest dir missing"),
+            );
+            if !path.exists() {
+                if let Ok(relative_to_crate) = path.strip_prefix("experimental/voip-engine") {
+                    path = manifest_dir.join(relative_to_crate);
+                } else {
+                    path = manifest_dir.join(path);
+                }
+            }
+        }
+        let file = std::fs::read_to_string(path).expect("could not read TGCALLS_EXTRA_LIBS_FILE");
+        extra.push(' ');
+        extra.push_str(
+            &file
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
 
-    cc::Build::new()
+    let mut bridge = cc::Build::new();
+    bridge
         .cpp(true)
+        .std("c++20")
         .file("native/bridge.cpp")
         .include("native")
         .include(tgcalls.join("tgcalls"))
         .include(&tgcalls)
         .include(webrtc)
-        .flag_if_supported("-std=c++20")
-        .flag_if_supported("-fexceptions")
-        .compile("voip_engine_bridge");
+        .define("WEBRTC_APP_TDESKTOP", None);
+    if target_os == "windows" {
+        bridge.define("WEBRTC_WIN", None);
+    } else {
+        bridge.define("WEBRTC_LINUX", None).define("WEBRTC_POSIX", None);
+    }
+    bridge.compile("voip_engine_bridge");
 
     println!("cargo:rustc-link-search=native={lib_dir}");
     println!("cargo:rustc-link-search=native={tg_owt_lib_dir}");
