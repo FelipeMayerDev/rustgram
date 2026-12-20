@@ -1324,10 +1324,33 @@ struct GlobalMessageResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TelegramLink {
     Username { username: String, message: Option<i32> },
+    Invite { hash: String },
     InternalChannel { channel_id: i64, message: i32 },
 }
 
 fn parse_telegram_link(url: &str) -> Option<TelegramLink> {
+    if let Some(query) = url
+        .strip_prefix("tg://resolve?")
+        .or_else(|| url.strip_prefix("tg://join?"))
+    {
+        let (mut domain, mut post, mut invite) = (None, None, None);
+        for pair in query.split('&') {
+            match pair.split_once('=')? {
+                ("domain", value) if !value.is_empty() => domain = Some(value),
+                ("post", value) => post = Some(value.parse::<i32>().ok().filter(|id| *id > 0)?),
+                ("invite", value) if !value.is_empty() => invite = Some(value),
+                _ => return None,
+            }
+        }
+        return match (url.starts_with("tg://join?"), domain, invite) {
+            (true, None, Some(hash)) => Some(TelegramLink::Invite { hash: hash.to_owned() }),
+            (false, Some(name), None) => Some(TelegramLink::Username {
+                username: name.to_owned(),
+                message: post,
+            }),
+            _ => None,
+        };
+    }
     let rest = url
         .strip_prefix("https://t.me/")
         .or_else(|| url.strip_prefix("http://t.me/"))
@@ -1342,6 +1365,15 @@ fn parse_telegram_link(url: &str) -> Option<TelegramLink> {
     let first = parts.next()?.trim_start_matches('@');
     if first.is_empty() {
         return None;
+    }
+    let invite = if first == "joinchat" { parts.next() } else { first.strip_prefix('+') };
+    if first == "joinchat" || first.starts_with('+') {
+        let hash = invite.filter(|hash| !hash.is_empty())?;
+        // t.me/+15551234 is a phone-number link, not an invite (tdesktop rule).
+        if parts.next().is_some() || hash.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        return Some(TelegramLink::Invite { hash: hash.to_owned() });
     }
     if first == "c" {
         let channel_id = parts.next()?.parse::<i64>().ok()?;
@@ -3047,6 +3079,12 @@ pub(crate) enum Request {
         sequence: u64,
         tab: GlobalSearchTab,
     },
+    // Telegram link previews and joins.
+    /// Opens t.me/<username>[/<post>] for a chat not in the list.
+    ResolveUsername { username: String, message: Option<i32> },
+    JoinChannel(i64),
+    CheckInvite(String),
+    ImportInvite(String),
     Pinned { peer: i64, sequence: u64 },
     ScheduledMessages { peer: i64, sequence: u64 },
     DeleteScheduled {
@@ -3899,6 +3937,11 @@ pub(crate) enum Update {
         sequence: u64,
         results: Result<GlobalSearchResults, String>,
     },
+    // Telegram link previews and joins.
+    Resolved { message: Option<i32>, result: Result<actions::FoundChat, String> },
+    Joined(i64, Result<(), String>),
+    Invite { hash: String, result: Result<actions::InviteCheck, String> },
+    InviteJoined(Result<actions::FoundChat, String>),
     Pinned {
         peer: i64,
         sequence: u64,
@@ -7283,6 +7326,10 @@ fn worker(
                 | Request::NextMention(_)
                 | Request::Search { .. }
                 | Request::GlobalSearch { .. }
+                | Request::ResolveUsername { .. }
+                | Request::JoinChannel(_)
+                | Request::CheckInvite(_)
+                | Request::ImportInvite(_)
                 | Request::Pinned { .. }
                 | Request::ScheduledMessages { .. }
                 | Request::DeleteScheduled { .. }
@@ -8989,6 +9036,50 @@ fn online_worker(
                     .await
                     .map_err(live_error);
                     sink.publish(Update::GlobalSearch { sequence, results: result });
+                });
+            }
+            // Telegram link previews and joins.
+            Request::ResolveUsername { username, message } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::resolve_username(&telegram, &username).await.map_err(|e| match e.code.as_str() {
+                        "USERNAME_NOT_OCCUPIED" | "USERNAME_INVALID" | "PEER_UNKNOWN" => "Usuário não encontrado".into(),
+                        _ => live_error(e),
+                    });
+                    sink.publish(Update::Resolved { message, result });
+                });
+            }
+            Request::JoinChannel(peer) => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::join_channel(&telegram, peer).await.map_err(|e| match e.code.as_str() {
+                        "INVITE_REQUEST_SENT" => "Pedido para entrar enviado.".into(),
+                        "CHANNELS_TOO_MUCH" => "Você está em canais e grupos demais.".into(),
+                        _ => live_error(e),
+                    });
+                    sink.publish(Update::Joined(peer, result));
+                });
+            }
+            Request::CheckInvite(hash) => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::check_chat_invite(&telegram, &hash).await.map_err(|e| match e.code.as_str() {
+                        "INVITE_HASH_EXPIRED" | "INVITE_HASH_INVALID" | "INVITE_HASH_EMPTY" => "Link de convite expirado".into(),
+                        _ => live_error(e),
+                    });
+                    sink.publish(Update::Invite { hash, result });
+                });
+            }
+            Request::ImportInvite(hash) => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::import_chat_invite(&telegram, &hash).await.map_err(|e| match e.code.as_str() {
+                        "INVITE_HASH_EXPIRED" | "INVITE_HASH_INVALID" => "Link de convite expirado".into(),
+                        "INVITE_REQUEST_SENT" => "Pedido para entrar enviado.".into(),
+                        "USER_ALREADY_PARTICIPANT" => "Você já participa deste chat.".into(),
+                        _ => live_error(e),
+                    });
+                    sink.publish(Update::InviteJoined(result));
                 });
             }
             Request::Pinned { peer, sequence } => {
@@ -13192,6 +13283,10 @@ pub struct CacheChat {
     peer: Option<i64>,
     masked_link_confirmation: Option<String>,
     masked_link_confirmation_fresh: bool,
+    /// Previewed public channels/groups the user has not joined: they get the ENTRAR bar.
+    join_preview: HashSet<i64>,
+    join_pending: Option<i64>,
+    invite_prompt: Option<(String, actions::InviteInfo, bool)>,
     chat_epoch: u64,
     next_delete_operation_id: u64,
     peer_info: HashMap<i64, online::PeerInfo>,
@@ -14338,6 +14433,9 @@ impl CacheChat {
             peer: None,
             masked_link_confirmation: None,
             masked_link_confirmation_fresh: false,
+            join_preview: HashSet::new(),
+            join_pending: None,
+            invite_prompt: None,
             chat_epoch: 0,
             next_delete_operation_id: 0,
             peer_info: HashMap::new(),
@@ -16478,6 +16576,7 @@ impl CacheChat {
         if self.dialogs.iter().any(|dialog| dialog.id == id) {
             return;
         }
+        let private = matches!(kind, "user" | "saved");
         self.dialogs.push(DialogRow {
             id,
             kind: kind.to_owned(),
@@ -16498,9 +16597,9 @@ impl CacheChat {
             contact: false,
             bot: false,
             presence: None,
-            can_post: false,
-            can_send_text: false,
-            can_send_media: false,
+            can_post: private,
+            can_send_text: private,
+            can_send_media: private,
             can_send_polls: false,
         });
         self.filter();
@@ -16570,6 +16669,15 @@ impl CacheChat {
             self.pending = false;
         }
         self.navigate_to_message(result.message.peer_id, result.message.id, ctx);
+    }
+
+    fn open_resolved(&mut self, chat: actions::FoundChat, message: Option<i32>, ctx: &egui::Context) {
+        self.notice = None;
+        self.ensure_search_dialog(chat.id, &chat.kind, &chat.title, chat.photo_id.clone(), "", 0, 0);
+        if chat.joinable { self.join_preview.insert(chat.id); } else { self.join_preview.remove(&chat.id); }
+        self.filter();
+        if self.peer != Some(chat.id) { self.open(chat.id); }
+        if let Some(id) = message { self.navigate_to_message(chat.id, id, ctx); }
     }
 
     /// tdesktop's header count: the other online members plus the account
@@ -17022,6 +17130,7 @@ impl CacheChat {
                     })?;
                 (id, message)
             }
+            TelegramLink::Invite { .. } => return None,
             TelegramLink::InternalChannel { channel_id, message } => {
                 ((-1_000_000_000_000i64).checked_sub(channel_id)?, Some(message))
             }
@@ -17032,6 +17141,19 @@ impl CacheChat {
         Some((id, message))
     }
 
+    /// Sends unknown t.me links to Telegram instead of the browser. True when dispatched.
+    fn resolve_telegram_link(&mut self, url: &str) -> bool {
+        if !self.connected { return false; }
+        let request = match parse_telegram_link(url) {
+            Some(TelegramLink::Username { username, message }) => Request::ResolveUsername { username, message },
+            Some(TelegramLink::Invite { hash }) => Request::CheckInvite(hash),
+            _ => return false,
+        };
+        let sent = self.request.send(request).is_ok();
+        if sent { self.notify("Abrindo link…"); }
+        sent
+    }
+
     fn follow_message_link(&mut self, ctx: &egui::Context, url: String, masked: bool) {
         if let Some((peer, message)) = self.internal_telegram_target(&url) {
             if self.peer != Some(peer) {
@@ -17040,6 +17162,8 @@ impl CacheChat {
             if let Some(id) = message {
                 self.navigate_to_message(peer, id, ctx);
             }
+        } else if self.resolve_telegram_link(&url) {
+            // The in-app resolver owns this Telegram link.
         } else if masked {
             self.ask_before_opening_masked_link(&url);
         } else if crate::rich_text::mention_user_id(&url).is_none() {
@@ -18988,7 +19112,11 @@ impl CacheChat {
                     self.connection_activity = None;
                     keep_fresh_details(&self.dialogs, &mut dialogs);
                     DialogRow::keep_read_outbox(&self.dialogs, &mut dialogs);
+                    let kept = self.peer.filter(|peer| !dialogs.iter().any(|dialog| dialog.id == *peer))
+                        .and_then(|peer| self.dialogs.iter().position(|dialog| dialog.id == peer))
+                        .map(|index| self.dialogs.swap_remove(index));
                     self.dialogs = dialogs;
+                    self.dialogs.extend(kept);
                     self.filter();
                 }
                 Update::Dialogs(Err(err)) => {
@@ -19690,6 +19818,30 @@ impl CacheChat {
                             self.global_total = total;
                         }
                         Err(error) => self.global_error = Some(error),
+                    }
+                }
+                // Telegram link previews and joins.
+                Update::Resolved { message, result } => match result {
+                    Ok(chat) => self.open_resolved(chat, message, ctx),
+                    Err(error) => self.notify(error),
+                },
+                Update::Joined(peer, result) => {
+                    self.join_pending = None;
+                    match result {
+                        Ok(()) => { self.join_preview.remove(&peer); let _ = self.request.send(Request::Dialogs); }
+                        Err(error) => self.notify(error),
+                    }
+                }
+                Update::Invite { hash, result } => match result {
+                    Ok(actions::InviteCheck::Already(chat)) => self.open_resolved(chat, None, ctx),
+                    Ok(actions::InviteCheck::Preview(info)) => { self.notice = None; self.invite_prompt = Some((hash, info, false)); }
+                    Err(error) => self.notify(error),
+                },
+                Update::InviteJoined(result) => {
+                    self.invite_prompt = None;
+                    match result {
+                        Ok(chat) => { self.open_resolved(chat, None, ctx); let _ = self.request.send(Request::Dialogs); }
+                        Err(error) => self.notify(error),
                     }
                 }
                 Update::SharedMedia {
@@ -22222,10 +22374,25 @@ impl CacheChat {
             || self.forward.is_some()
             || self.schedule_dialog.is_some()
             || self.masked_link_confirmation.is_some()
+            || self.invite_prompt.is_some()
             || self.media_viewer.is_some()
             || self.info_modal
             || self.settings_open
             || self.folder_editor.is_some()
+    }
+
+    fn join_bar(&mut self, ui: &mut Ui, peer: i64) {
+        let height = crate::theme::current(ui.ctx()).metrics.composer_height;
+        egui::Panel::bottom("join-bar").exact_size(height).show_separator_line(false).show(ui, |ui| {
+            ui.centered_and_justified(|ui| {
+                let joining = self.join_pending == Some(peer);
+                let label = if joining { "ENTRANDO…" } else { "ENTRAR" };
+                if ui.add_enabled(!joining, egui::Button::new(egui::RichText::new(label).strong()).frame(false)).clicked() {
+                    if self.request.send(Request::JoinChannel(peer)).is_ok() { self.join_pending = Some(peer); }
+                    else { self.notify("Não foi possível entrar."); }
+                }
+            });
+        });
     }
 
     fn composer(&mut self, ui: &mut Ui, chat: Rect) {
@@ -27192,6 +27359,7 @@ impl CacheChat {
             .any(|target| {
                 masked_text_url(target, &row.text, &row.entities)
                     && self.internal_telegram_target(target).is_none()
+                    && !(self.connected && parse_telegram_link(target).is_some())
             });
         // Screenshot fixture (`--fixture-viewer-menu`): preview the full ⋮
         // menu, including the actions that need a live connection.
@@ -27883,6 +28051,7 @@ impl CacheChat {
                         if response.clicked() {
                             if masked_text_url(&link.url, &row.text, &row.entities)
                                 && self.internal_telegram_target(&link.url).is_none()
+                                && !(self.connected && parse_telegram_link(&link.url).is_some())
                             {
                                 self.ask_before_opening_masked_link(&link.url);
                             } else if let Some((peer, Some(message))) =
@@ -27899,6 +28068,8 @@ impl CacheChat {
                                 if self.peer != Some(peer) {
                                     self.open(peer);
                                 }
+                            } else if self.resolve_telegram_link(&link.url) {
+                                self.close_media_viewer();
                             } else {
                                 ctx.open_url(egui::OpenUrl::new_tab(link.url.clone()));
                             }
@@ -38407,7 +38578,10 @@ impl CacheChat {
         }
         let drop_rect = ui.available_rect_before_wrap();
         if let Some(peer) = self.peer {
-            if is_v2 {
+            if self.join_preview.contains(&peer) {
+                ui.ctx().data_mut(|data| data.remove::<Rect>(v2_composer_rect_id(peer)));
+                self.join_bar(ui, peer);
+            } else if is_v2 {
                 let v2 = crate::visual_v2::WebV2Metrics::from_theme(&theme);
                 let selecting = self.selection_active();
                 let can_send = self
@@ -40139,6 +40313,38 @@ impl CacheChat {
                 }
                 if confirmed || cancelled {
                     self.masked_link_confirmation_fresh = false;
+                }
+            }
+            if let Some((hash, info, joining)) = self.invite_prompt.as_ref().map(|(hash, info, joining)| (
+                hash.clone(),
+                (info.title.clone(), info.channel, info.members, info.about.clone(), info.request_needed, info.photo),
+                *joining,
+            )) {
+                let (title, channel, members, about, request_needed, photo) = info;
+                let avatar = photo.and_then(|(peer, photo)| self.request_avatar_photo(peer, photo));
+                let (mut join, mut cancel) = (false, false);
+                let modal = egui::Modal::new(egui::Id::new("invite-link")).show(ui.ctx(), |ui| {
+                    ui.set_min_width(320.0);
+                    ui.vertical_centered(|ui| {
+                        if let Some(texture) = &avatar {
+                            ui.add(egui::Image::new(texture).fit_to_exact_size(vec2(72.0, 72.0)).corner_radius(36.0));
+                        }
+                        ui.heading(&title);
+                        ui.label(format!("{members} {}", if channel { "inscritos" } else { "membros" }));
+                        if let Some(about) = &about { ui.label(about); }
+                        let label = match (request_needed, channel) {
+                            (true, _) => "Pedir para entrar",
+                            (false, true) => "Entrar no canal",
+                            (false, false) => "Entrar no grupo",
+                        };
+                        join = ui.add_enabled(!joining, egui::Button::new(label)).clicked();
+                        cancel = ui.add_enabled(!joining, egui::Button::new("Cancelar")).clicked();
+                    });
+                });
+                if join && self.request.send(Request::ImportInvite(hash)).is_ok() {
+                    if let Some(prompt) = &mut self.invite_prompt { prompt.2 = true; }
+                } else if cancel || (!joining && modal.should_close()) {
+                    self.invite_prompt = None;
                 }
             }
             if let Some(key) = cancel_document_download
@@ -45120,6 +45326,22 @@ mod tests {
     }
 
     #[test]
+    fn telegram_links_parse_invites_and_tg_scheme() {
+        let invite = |hash: &str| Some(TelegramLink::Invite { hash: hash.into() });
+        assert_eq!(parse_telegram_link("https://t.me/+AbC_d-1"), invite("AbC_d-1"));
+        assert_eq!(parse_telegram_link("https://t.me/joinchat/AbCd"), invite("AbCd"));
+        assert_eq!(parse_telegram_link("tg://join?invite=AbCd"), invite("AbCd"));
+        assert_eq!(parse_telegram_link("tg://resolve?domain=durov&post=7"), Some(TelegramLink::Username { username: "durov".into(), message: Some(7) }));
+        assert_eq!(parse_telegram_link("tg://resolve?domain=durov"), Some(TelegramLink::Username { username: "durov".into(), message: None }));
+        assert_eq!(parse_telegram_link("https://t.me/durov"), Some(TelegramLink::Username { username: "durov".into(), message: None }));
+        assert_eq!(parse_telegram_link("https://t.me/+15551234"), None);
+        assert_eq!(parse_telegram_link("https://t.me/joinchat/"), None);
+        assert_eq!(parse_telegram_link("https://t.me/+abc/5"), None);
+        assert_eq!(parse_telegram_link("tg://resolve?domain=bot&start=x"), None);
+        assert_eq!(parse_telegram_link("tg://resolve?post=7"), None);
+    }
+
+    #[test]
     fn preview_menu_confirms_masked_links_and_respects_copy_protection() {
         use super::photo_menu::Action;
         let ctx = egui::Context::default();
@@ -47738,6 +47960,122 @@ mod attachment_caption_tests {
             d.type_text("?");
             assert_eq!(d.draft(), "texto!?", "v2={visual_v2}");
         }
+    }
+
+    #[test]
+    fn unknown_username_link_resolves_instead_of_browser() {
+        let mut d = BoxDriver::new(false, true);
+        d.app.follow_message_link(&d.ctx, "https://t.me/someunknownchan/5".into(), false);
+        assert!(d.requests.try_iter().any(|request| matches!(request,
+            Request::ResolveUsername { ref username, message: Some(5) } if username == "someunknownchan"
+        )));
+        assert!(d.ctx.output(|output| output.commands.is_empty()));
+
+        let mut disconnected = BoxDriver::new(false, true);
+        disconnected.app.connected = false;
+        disconnected.app.follow_message_link(&disconnected.ctx, "https://t.me/someunknownchan/5".into(), false);
+        assert!(!disconnected.requests.try_iter().any(|request| matches!(request, Request::ResolveUsername { .. })));
+    }
+
+    #[test]
+    fn join_bar_replaces_composer_and_sends_join_channel() {
+        for visual_v2 in [false, true] {
+            let mut d = BoxDriver::new(visual_v2, true);
+            let (tx, rx) = mpsc::channel();
+            d.app.updates = rx;
+            tx.send(Update::Resolved { message: None, result: Ok(actions::FoundChat {
+                id: -1_009_999,
+                kind: "channel".into(),
+                title: "Canal Público".into(),
+                photo_id: None,
+                username: Some("canalpublico".into()),
+                members: Some(10),
+                joinable: true,
+            }) }).unwrap();
+            d.app.receive(&d.ctx);
+            d.frames(3);
+            assert_eq!(d.app.peer, Some(-1_009_999), "v2={visual_v2}");
+            d.click_label("ENTRAR");
+            assert!(d.requests.try_iter().any(|request| matches!(request, Request::JoinChannel(-1_009_999))), "v2={visual_v2}");
+
+            tx.send(Update::Joined(-1_009_999, Ok(()))).unwrap();
+            d.app.receive(&d.ctx);
+            assert!(!d.app.join_preview.contains(&-1_009_999), "v2={visual_v2}");
+            assert!(d.requests.try_iter().any(|request| matches!(request, Request::Dialogs)), "v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn resolved_user_gets_composer_and_resolve_error_is_a_toast() {
+        let mut d = BoxDriver::new(false, true);
+        let (tx, rx) = mpsc::channel();
+        d.app.updates = rx;
+        tx.send(Update::Resolved { message: None, result: Ok(actions::FoundChat {
+            id: 991_234,
+            kind: "user".into(),
+            title: "Pessoa".into(),
+            photo_id: None,
+            username: Some("pessoa".into()),
+            members: None,
+            joinable: false,
+        }) }).unwrap();
+        d.app.receive(&d.ctx);
+        assert!(d.app.dialogs.iter().find(|dialog| dialog.id == 991_234).unwrap().can_send_text);
+
+        tx.send(Update::Resolved { message: None, result: Err("Usuário não encontrado".into()) }).unwrap();
+        d.app.receive(&d.ctx);
+        assert_eq!(d.app.notice.as_ref().unwrap().0, "Usuário não encontrado");
+    }
+
+    #[test]
+    fn invite_modal_flow() {
+        let mut d = BoxDriver::new(false, true);
+        let (tx, rx) = mpsc::channel();
+        d.app.updates = rx;
+        d.app.follow_message_link(&d.ctx, "https://t.me/+AbCd".into(), false);
+        assert!(d.requests.try_iter().any(|request| matches!(request, Request::CheckInvite(hash) if hash == "AbCd")));
+        tx.send(Update::Invite { hash: "AbCd".into(), result: Ok(actions::InviteCheck::Preview(actions::InviteInfo {
+            title: "Grupo Secreto".into(),
+            channel: false,
+            members: 12,
+            about: None,
+            request_needed: false,
+            photo: None,
+        })) }).unwrap();
+        d.app.receive(&d.ctx);
+        d.frames(3);
+        d.click_label("Entrar no grupo");
+        assert!(d.requests.try_iter().any(|request| matches!(request, Request::ImportInvite(hash) if hash == "AbCd")));
+
+        tx.send(Update::InviteJoined(Ok(actions::FoundChat {
+            id: -1_008_888,
+            kind: "group".into(),
+            title: "Grupo Secreto".into(),
+            photo_id: None,
+            username: None,
+            members: Some(12),
+            joinable: false,
+        }))).unwrap();
+        d.app.receive(&d.ctx);
+        assert!(d.app.invite_prompt.is_none());
+        assert_eq!(d.app.peer, Some(-1_008_888));
+
+        tx.send(Update::Invite { hash: "old".into(), result: Err("Link de convite expirado".into()) }).unwrap();
+        d.app.receive(&d.ctx);
+        assert_eq!(d.app.notice.as_ref().unwrap().0, "Link de convite expirado");
+
+        tx.send(Update::Invite { hash: "already".into(), result: Ok(actions::InviteCheck::Already(actions::FoundChat {
+            id: -1_008_887,
+            kind: "group".into(),
+            title: "Já participante".into(),
+            photo_id: None,
+            username: None,
+            members: Some(3),
+            joinable: false,
+        })) }).unwrap();
+        d.app.receive(&d.ctx);
+        assert_eq!(d.app.peer, Some(-1_008_887));
+        assert!(d.app.invite_prompt.is_none());
     }
 }
 
