@@ -91,6 +91,8 @@ objc2-core-foundation = "0.3"
 [target.'cfg(target_os = "linux")'.dependencies]
 # tray-icon on Linux needs a GTK main loop, run on a thread of its own.
 gtk = "0.18"
+# Checking that the AppIndicator library loads before tray-icon asks for it.
+libc = "0.2"
 gstreamer = { version = "0.25", optional = true }
 gstreamer-app = { version = "0.25", optional = true }
 gstreamer-video = { version = "0.25", optional = true }

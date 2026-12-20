@@ -5587,6 +5587,7 @@ dependencies = [
  "gstreamer-video",
  "gtk",
  "image",
+ "libc",
  "notify-rust",
  "objc2 0.6.5",
  "objc2-av-foundation",

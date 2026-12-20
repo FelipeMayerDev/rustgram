@@ -3,9 +3,10 @@
 //! Tauri build does); without a tray icon, closing quits.
 //!
 //! Windows and macOS: the icon lives on the UI thread. Linux: tray-icon needs
-//! a GTK main loop, which runs on its own thread; if GTK cannot start there is
-//! no tray and the app behaves like a plain window. Menu and click events are
-//! polled from a slint timer on every platform.
+//! a GTK main loop, which runs on its own thread; if GTK cannot start, or the
+//! AppIndicator library is missing or does not load, there is no tray and the
+//! app behaves like a plain window. Menu and click events are polled from a
+//! slint timer on every platform.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,6 +96,42 @@ thread_local! {
     static TRAY: std::cell::RefCell<Option<Tray>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The libraries `libappindicator-sys` accepts, in the order it tries them.
+#[cfg(target_os = "linux")]
+const APPINDICATOR_LIBS: [&str; 2] = ["libayatana-appindicator3.so.1", "libappindicator3.so.1"];
+
+/// Whether a shared library can actually be loaded.
+#[cfg(target_os = "linux")]
+fn library_loads(name: &str) -> bool {
+    use std::ffi::CString;
+    let Ok(name) = CString::new(name) else { return false };
+    // SAFETY: `name` is a valid NUL-terminated string. The handle is closed
+    // again at once: only the answer to "does it load" matters here, and the
+    // caller opens it for real afterwards. RTLD_LAZY mirrors libloading, which
+    // libappindicator-sys uses.
+    unsafe {
+        let handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY);
+        if handle.is_null() {
+            false
+        } else {
+            libc::dlclose(handle);
+            true
+        }
+    }
+}
+
+/// Whether tray-icon can bring up the AppIndicator backend at all.
+///
+/// `libappindicator-sys` loads the library lazily and *panics* when neither
+/// name opens (missing package, or a bundled library whose own dependencies do
+/// not resolve). The release profile is `panic = "abort"`, so that panic kills
+/// the process before the window is drawn. Asking first turns it into what the
+/// module documents: no tray, plain window.
+#[cfg(target_os = "linux")]
+fn appindicator_loads() -> bool {
+    APPINDICATOR_LIBS.iter().any(|name| library_loads(name))
+}
+
 fn start_icon() {
     #[cfg(not(target_os = "linux"))]
     if let Some(tray) = Tray::new() {
@@ -103,6 +140,9 @@ fn start_icon() {
     }
     #[cfg(target_os = "linux")]
     {
+        if !appindicator_loads() {
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("tray".into()).stack_size(512 * 1024).spawn(move || {
             if gtk::init().is_err() {
@@ -287,5 +327,18 @@ mod tests {
     #[test]
     fn icon_decodes() {
         assert!(image::load_from_memory(ICON).is_ok());
+    }
+
+    /// A missing library must read as "no tray", not as a panic.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_library_does_not_load() {
+        assert!(!library_loads("liboxigram-no-such-library.so.0"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn libc_loads() {
+        assert!(library_loads("libc.so.6"));
     }
 }
