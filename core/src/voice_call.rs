@@ -1539,4 +1539,25 @@ mod tests {
         assert!(validate_public(&[0; 256], &p).is_err());
         assert!(validate_public(&[0; 255], &p).is_err());
     }
+
+    #[cfg(feature = "voip-engine-api")]
+    #[test]
+    fn advertises_only_versions_reported_by_the_pinned_tgcalls_engine() {
+        assert_eq!(
+            local_protocol().library_versions,
+            voip_engine::SUPPORTED_PROTOCOL_VERSIONS
+                .iter()
+                .map(|version| (*version).to_owned())
+                .collect::<Vec<_>>()
+        );
+        assert!(protocol_compatible(&local_protocol()));
+        let incompatible = tl::types::PhoneCallProtocol {
+            udp_p2p: true,
+            udp_reflector: true,
+            min_layer: 65,
+            max_layer: 92,
+            library_versions: vec!["legacy-lib-voice".into()],
+        };
+        assert!(!protocol_compatible(&incompatible));
+    }
 }
