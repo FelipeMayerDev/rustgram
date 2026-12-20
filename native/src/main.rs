@@ -1803,6 +1803,7 @@ impl App {
                                 last_sticker_emoji: String::new(),
                                 last_stripped_thumb: Vec::new(),
                                 last_album: Vec::new(),
+                                draft: None,
                             },
                             id: message.peer_id,
                             can_post: peer.kind != "channel",

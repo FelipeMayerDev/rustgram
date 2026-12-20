@@ -932,7 +932,8 @@ pub async fn send_message(
             .fmt_entities(entities)
             .reply_to(reply_to)
             .schedule_date(schedule_time)
-            .silent(silent);
+            .silent(silent)
+            .clear_draft(true);
         let sent = handles.client.send_message(peer, message).await?;
         let mut row = message_row(&sent, peer_id);
         if row.reply_to_id.is_none() {
@@ -955,7 +956,7 @@ pub async fn send_message(
             no_webpage: false,
             silent,
             background: false,
-            clear_draft: false,
+            clear_draft: true,
             noforwards: false,
             update_stickersets_order: false,
             invert_media: false,
@@ -997,6 +998,47 @@ pub async fn send_message(
         .flatten()
         .ok_or_else(|| UiError::new("SEND_FAILED", "Telegram did not return the sent message"))?;
     save_sent_message(&handles, peer_id, reply_to, sent)
+}
+
+/// Telegram Desktop's cloud draft: `text` uses the composer's typing markers. Empty clears it.
+pub async fn save_draft(
+    tg: &Telegram,
+    peer_id: i64,
+    text: &str,
+    reply_to: Option<i32>,
+) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let (plain, entities) = crate::markup::parse(text);
+    let entities = resolve_input_mention_entities(&handles.session, entities).await?;
+    handles.client.invoke(&tl::functions::messages::SaveDraft {
+        no_webpage: false,
+        invert_media: false,
+        reply_to: reply_to.map(input_reply_to),
+        peer: (&peer).into(),
+        message: plain,
+        entities: (!entities.is_empty()).then_some(entities),
+        media: None,
+        effect: None,
+        suggested_post: None,
+        rich_message: None,
+    })
+    .await?;
+    Ok(())
+}
+
+pub fn cloud_draft(draft: &tl::enums::DraftMessage) -> cache::CloudDraft {
+    let tl::enums::DraftMessage::Message(draft) = draft else {
+        return cache::CloudDraft::default();
+    };
+    cache::CloudDraft {
+        text: draft.message.clone(),
+        entities: draft.entities.as_deref().map(entities).unwrap_or_default(),
+        reply_to: match &draft.reply_to {
+            Some(tl::enums::InputReplyTo::Message(reply)) => Some(reply.reply_to_msg_id),
+            _ => None,
+        },
+    }
 }
 
 /// The regular `Client::send_message` resolves `MentionName` to an
@@ -2759,6 +2801,10 @@ async fn last_album(client: &Client, peer: PeerRef, last: &Message) -> Vec<cache
 }
 
 fn dialog_row(dialog: &Dialog) -> DialogRow {
+    let draft = match &dialog.raw {
+        tl::enums::Dialog::Dialog(raw) => raw.draft.as_ref().map(cloud_draft),
+        _ => None,
+    };
     let (unread, read_inbox, pinned, archived, read_outbox, unread_reactions, unread_mentions, muted) = match &dialog.raw {
         tl::enums::Dialog::Dialog(raw) => (
             // A manual "unread" mark shows as a count of one, like the live update does.
@@ -2806,6 +2852,7 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
             .unwrap_or_default(),
         last_stripped_thumb: last.map(media::stripped_thumb).unwrap_or_default(),
         last_album: Vec::new(),
+        draft,
     };
     DialogRow {
         id: dialog_id(dialog.peer_id()),

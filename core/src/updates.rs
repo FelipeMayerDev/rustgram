@@ -128,6 +128,8 @@ pub enum UiEvent {
         peer_id: i64,
         unread: bool,
     },
+    /// The chat's cloud draft changed (another device). Empty text = cleared.
+    Draft { peer_id: i64, draft: cache::CloudDraft },
     /// The reactions under a message changed.
     Reactions {
         peer_id: i64,
@@ -674,6 +676,13 @@ fn raw_event(db: &Db, ui: &UiSink, update: tl::enums::Update) -> Option<UiEvent>
             let peer_id = chats::dialog_id(PeerId::from(dialog.peer));
             store(db, |conn| cache::set_unread_mark(conn, peer_id, mark.unread));
             Some(UiEvent::UnreadMark { peer_id, unread: mark.unread })
+        }
+        // Forum topics and Saved Messages sub-chats keep their own drafts; not shown.
+        U::DraftMessage(update) if update.top_msg_id.is_none() && update.saved_peer_id.is_none() => {
+            Some(UiEvent::Draft {
+                peer_id: chats::dialog_id(PeerId::from(update.peer)),
+                draft: chats::cloud_draft(&update.draft),
+            })
         }
         U::MessageReactions(update) => {
             // Threads of forums and Saved Messages tags are not shown.

@@ -67,6 +67,7 @@ const PICTURE_RETRY_DELAY: Duration = Duration::from_secs(5);
 const TOAST_FOR: Duration = Duration::from_millis(2_500);
 const REPLY_JUMP_HIGHLIGHT_FOR: Duration = Duration::from_millis(1_500);
 const GLOBAL_SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
+const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(1_500);
 const DIALOG_TYPING_TTL: Duration = Duration::from_secs(6);
 const PINNED_LIMIT: usize = 100;
 
@@ -3022,6 +3023,13 @@ pub(crate) enum Request {
         peer: i64,
         id: i32,
         text: String,
+    },
+    // Cloud draft sync feature: messages.saveDraft request.
+    /// `text` in composer markers; empty clears the server draft.
+    SaveDraft {
+        peer: i64,
+        text: String,
+        reply: Option<i32>,
     },
     Read(i64),
     Unread(i64),
@@ -7198,6 +7206,7 @@ fn worker(
                 | Request::PrepareVoice { .. }
                 | Request::SendVoice { .. }
                 | Request::Edit { .. }
+                | Request::SaveDraft { .. }
                 | Request::Read(_)
                 | Request::Unread(_)
                 | Request::NextMention(_)
@@ -8035,6 +8044,10 @@ fn online_worker(
                 runtime.spawn(async move {
                     let _ = actions::stories_read(&telegram, peer, max_id).await;
                 });
+            }
+            // Cloud draft sync feature: serialize saves so server order matches typing order.
+            Request::SaveDraft { peer, text, reply } => {
+                let _ = runtime.block_on(online::save_draft(&telegram, peer, &text, reply));
             }
             Request::Contacts => {
                 let contacts = runtime
@@ -13356,6 +13369,10 @@ pub struct CacheChat {
     editing_draft: ComposerDraft,
     closed_edit_drafts: HashMap<i64, ComposerDraft>,
     paused_edit_drafts: HashMap<i64, (i32, ComposerDraft)>,
+    /// Last (markdown, reply) sent to or received from the cloud, per peer.
+    synced_drafts: HashMap<i64, (String, Option<i32>)>,
+    /// Open chat's unsynced snapshot and when it last changed (debounce).
+    draft_pending: Option<(i64, (String, Option<i32>), Instant)>,
     sending: Option<i64>,
     /// Sends the session refused, kept per peer for the failed "!" retry
     /// click, as tdesktop keeps failed messages until retried or deleted.
@@ -14504,6 +14521,8 @@ impl CacheChat {
             editing_draft: ComposerDraft::default(),
             closed_edit_drafts: HashMap::new(),
             paused_edit_drafts: HashMap::new(),
+            synced_drafts: HashMap::new(),
+            draft_pending: None,
             sending: None,
             failed_sends: HashMap::new(),
             poll_composer: None,
@@ -16481,6 +16500,9 @@ impl CacheChat {
     }
 
     fn open(&mut self, peer: i64) {
+        if let Some(previous) = self.peer.filter(|p| *p != peer) {
+            self.flush_draft(previous);
+        }
         // Read before `self.peer` moves on: the stash below keys the
         // outgoing chat's page by it.
         let previous = self.peer;
@@ -18401,6 +18423,8 @@ impl CacheChat {
         self.connected = false;
         self.connection_activity = None;
         self.drafts.clear();
+        self.synced_drafts.clear();
+        self.draft_pending = None;
         self.draft_stashes.clear();
         self.composing = None;
         self.editing_draft = ComposerDraft::default();
@@ -18779,6 +18803,9 @@ impl CacheChat {
                     self.filter();
                 }
                 Update::Dialogs(Ok(mut dialogs)) => {
+                    let cloud: Vec<_> = dialogs.iter_mut()
+                        .filter_map(|row| Some((row.id, row.details.draft.take()?))).collect();
+                    for (peer, draft) in cloud { self.apply_cloud_draft(peer, draft); }
                     self.connection_activity = None;
                     keep_fresh_details(&self.dialogs, &mut dialogs);
                     DialogRow::keep_read_outbox(&self.dialogs, &mut dialogs);
@@ -20631,6 +20658,7 @@ impl CacheChat {
                     self.layout.clear();
                 }
             }
+            UiEvent::Draft { peer_id, draft } => self.apply_cloud_draft(peer_id, draft),
             _ => {}
         }
     }
@@ -23155,6 +23183,7 @@ impl CacheChat {
                 draft.text.clear();
                 draft.selection = (0, 0);
             }
+            self.draft_sent(peer);
         }
         if let Some((paths, caption, reply)) = pending_attachments {
             self.begin_pending_attachments(peer, &paths, caption, reply, ui.ctx());
@@ -24513,6 +24542,7 @@ impl CacheChat {
                 draft.text.clear();
                 draft.selection = (0, 0);
             }
+            self.draft_sent(peer);
         }
         if let Some((paths, caption, reply)) = pending_attachments {
             self.begin_pending_attachments(peer, &paths, caption, reply, ui.ctx());
@@ -35702,6 +35732,7 @@ impl CacheChat {
             );
             if back.clicked() {
                 self.cancel_voice();
+                if let Some(peer) = self.peer { self.flush_draft(peer); }
                 self.peer = None;
                 let _ = self.request.send(Request::ActiveChat(None));
                 self.composing = None;
@@ -37733,6 +37764,7 @@ impl CacheChat {
             );
             if back.clicked() {
                 self.cancel_voice();
+                if let Some(peer) = self.peer { self.flush_draft(peer); }
                 self.peer = None;
                 let _ = self.request.send(Request::ActiveChat(None));
                 self.composing = None;
@@ -41116,12 +41148,111 @@ impl CacheChat {
                     text,
                     ..Default::default()
                 });
+            self.synced_drafts
+                .insert(peer, (self.drafts[&peer].markdown_text(), None));
         }
+    }
+
+    fn draft_snapshot(&self, peer: i64) -> (String, Option<i32>) {
+        let text = self
+            .drafts
+            .get(&peer)
+            .map(ComposerDraft::markdown_text)
+            .unwrap_or_default();
+        let reply = if text.is_empty() {
+            None
+        } else if self.peer == Some(peer) {
+            self.composing
+                .and_then(|(id, editing)| (!editing).then_some(id))
+        } else {
+            self.pending_replies.get(&peer).copied()
+        };
+        (text, reply)
+    }
+
+    fn flush_draft(&mut self, peer: i64) {
+        self.draft_pending = None;
+        let current = self.draft_snapshot(peer);
+        if self.synced_drafts.get(&peer).cloned().unwrap_or_default() == current {
+            return;
+        }
+        let _ = self.request.send(Request::SaveDraft {
+            peer,
+            text: current.0.clone(),
+            reply: current.1,
+        });
+        self.synced_drafts.insert(peer, current);
+    }
+
+    /// Debounced cloud save of the open chat's draft; returns the wait left.
+    fn sync_draft(&mut self, now: Instant) -> Option<Duration> {
+        let peer = self.peer?;
+        if self.composing.is_some_and(|(_, editing)| editing) { return None; }
+        let current = self.draft_snapshot(peer);
+        if self.synced_drafts.get(&peer).cloned().unwrap_or_default() == current {
+            self.draft_pending = None;
+            return None;
+        }
+        if !matches!(&self.draft_pending, Some((p, s, _)) if *p == peer && *s == current) {
+            self.draft_pending = Some((peer, current, now));
+        }
+        let due = self.draft_pending.as_ref()?.2 + DRAFT_SAVE_DEBOUNCE;
+        if now < due { return Some(due - now); }
+        self.flush_draft(peer);
+        None
+    }
+
+    /// The composer sent its text: sendMessage(clear_draft) already cleared the cloud copy.
+    fn draft_sent(&mut self, peer: i64) {
+        self.synced_drafts.insert(peer, Default::default());
+        self.draft_pending = None;
+    }
+
+    /// A cloud draft (dialogs load or another device). Never clobbers what the user is typing.
+    fn apply_cloud_draft(&mut self, peer: i64, cloud: chats::CloudDraft) {
+        let end = cloud.text.chars().count();
+        let incoming = ComposerDraft {
+            text: cloud.text,
+            entities: cloud.entities,
+            selection: (end, end),
+            ..Default::default()
+        };
+        let text = incoming.markdown_text();
+        let snapshot = (text.clone(), if text.is_empty() { None } else { cloud.reply_to });
+        let local = self.draft_snapshot(peer);
+        if local.0 != snapshot.0 {
+            let clean = local.0.is_empty()
+                || self.synced_drafts.get(&peer).cloned().unwrap_or_default() == local;
+            if !clean { return; }
+            if incoming.has_content() {
+                self.drafts.insert(peer, incoming);
+            } else {
+                self.drafts.remove(&peer);
+            }
+            if self.peer == Some(peer) {
+                if !self.composing.is_some_and(|(_, editing)| editing) {
+                    self.composing = snapshot.1.map(|id| (id, false));
+                }
+            } else if let Some(id) = snapshot.1 {
+                self.pending_replies.insert(peer, id);
+            } else {
+                self.pending_replies.remove(&peer);
+            }
+        }
+        if self
+            .draft_pending
+            .as_ref()
+            .is_some_and(|(p, _, _)| *p == peer)
+        {
+            self.draft_pending = None;
+        }
+        self.synced_drafts.insert(peer, snapshot);
     }
 }
 
 impl eframe::App for CacheChat {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(wait) = self.sync_draft(Instant::now()) { ctx.request_repaint_after(wait); }
         if let Some((peer, at, landed)) = self.open_probe
             && at.elapsed() > Duration::from_millis(50)
             && self.pictures.pending.is_empty()
@@ -41359,6 +41490,7 @@ impl eframe::App for CacheChat {
             && self.peer.is_some()
             && self.consume_shortcut(ui.ctx(), crate::shortcuts::ShortcutAction::CloseChat);
         if close_chat {
+            if let Some(peer) = self.peer { self.flush_draft(peer); }
             self.peer = None;
             self.info_open = false;
             self.info_modal = false;
@@ -42092,6 +42224,7 @@ impl eframe::App for CacheChat {
         {
             return;
         }
+        if let Some(peer) = self.peer { self.flush_draft(peer); }
         let preferences = crate::layout::Preferences {
                 language: self.language.clone(),
                 info_open: self.info_open,
@@ -42125,9 +42258,7 @@ impl eframe::App for CacheChat {
         }
         eframe::set_value(storage, crate::layout::PREFERENCES_KEY, &preferences);
         eframe::set_value(storage, SEARCH_RECENTS_KEY, &self.global_recents);
-        // ponytail: drafts persist as text-only (entities/formatting are lost on
-        // restart) and the 50-entry cap has no recency order (HashMap is
-        // unordered); server SaveDraft RPC sync is a later round.
+        // ponytail: local copy is text-only, unordered 50 cap; formatting/reply come back from the cloud draft on the next dialogs load. Flush on exit is best-effort (worker may stop first).
         let mut drafts: Vec<(i64, String)> = self
             .drafts
             .iter()
@@ -42471,7 +42602,7 @@ mod tests {
     };
     use std::collections::{BTreeSet, HashMap};
     use std::path::PathBuf;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     #[test]
     fn row_at_content_y_maps_scroll_position_to_row() {
         // Row spans: 0-40, 40-90, 90-90 (zero-span, e.g. hidden), 90-120, 120-160.
@@ -45175,6 +45306,68 @@ mod tests {
         let saved: Vec<(i64, String)> =
             eframe::get_value(&storage, DRAFTS_KEY).unwrap();
         assert_eq!(saved, vec![(7, "tchau".into())]);
+    }
+
+    fn draft_test_app() -> (egui::Context, CacheChat, mpsc::Receiver<Request>, Instant) {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (tx, rx) = mpsc::channel();
+        app.request = tx;
+        app.peer = Some(7);
+        (ctx, app, rx, Instant::now())
+    }
+
+    fn saves(rx: &mpsc::Receiver<Request>) -> Vec<(i64, String, Option<i32>)> {
+        rx.try_iter().filter_map(|r| match r {
+            Request::SaveDraft { peer, text, reply } => Some((peer, text, reply)),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn cloud_draft_debounce_sends_one_save() {
+        let (_ctx, mut app, rx, t0) = draft_test_app();
+        app.drafts.insert(7, ComposerDraft { text: "o".into(), ..Default::default() });
+        app.sync_draft(t0);
+        app.drafts.get_mut(&7).unwrap().text = "oi".into();
+        app.sync_draft(t0 + Duration::from_millis(500));
+        app.sync_draft(t0 + Duration::from_millis(1900));
+        assert!(saves(&rx).is_empty());
+        app.sync_draft(t0 + Duration::from_millis(2100));
+        app.sync_draft(t0 + Duration::from_secs(5));
+        assert_eq!(saves(&rx), vec![(7, "oi".into(), None)]);
+    }
+
+    #[test]
+    fn switching_chat_flushes_the_pending_cloud_draft() {
+        let (_ctx, mut app, rx, t0) = draft_test_app();
+        app.drafts.insert(7, ComposerDraft { text: "oi".into(), ..Default::default() });
+        app.sync_draft(t0);
+        app.open(8);
+        assert_eq!(saves(&rx), vec![(7, "oi".into(), None)]);
+    }
+
+    #[test]
+    fn cloud_draft_fills_an_empty_composer_but_not_a_dirty_one() {
+        let (_ctx, mut app, rx, t0) = draft_test_app();
+        app.event(UiEvent::Draft { peer_id: 7, draft: chats::CloudDraft { text: "do celular".into(), ..Default::default() } });
+        assert_eq!(app.drafts[&7].text, "do celular");
+        app.sync_draft(t0 + Duration::from_secs(2));
+        assert!(saves(&rx).is_empty());
+        app.drafts.get_mut(&7).unwrap().text = "digitando".into();
+        app.event(UiEvent::Draft { peer_id: 7, draft: chats::CloudDraft { text: "outro".into(), ..Default::default() } });
+        assert_eq!(app.drafts[&7].text, "digitando");
+    }
+
+    #[test]
+    fn sending_clears_the_cloud_draft_without_a_second_save() {
+        let (_ctx, mut app, rx, t0) = draft_test_app();
+        app.drafts.insert(7, ComposerDraft { text: "oi".into(), ..Default::default() });
+        app.synced_drafts.insert(7, ("oi".into(), None));
+        app.drafts.get_mut(&7).unwrap().text.clear();
+        app.draft_sent(7);
+        app.sync_draft(t0 + Duration::from_secs(2));
+        assert!(saves(&rx).is_empty());
     }
 
     #[derive(Default)]

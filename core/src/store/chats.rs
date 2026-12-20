@@ -96,6 +96,18 @@ pub struct DialogDetails {
     /// when it is not part of one. Not cached nor serialized.
     #[serde(skip)]
     pub last_album: Vec<AlbumItem>,
+    /// The cloud draft from a network dialogs load. Not cached nor serialized.
+    #[serde(skip)]
+    pub draft: Option<CloudDraft>,
+}
+
+/// A chat's cloud draft (Dialog.draft / updateDraftMessage). Empty text = no draft.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudDraft {
+    pub text: String,
+    pub entities: Vec<Entity>,
+    pub reply_to: Option<i32>,
 }
 
 /// One message of an album that is a chat's last message.
