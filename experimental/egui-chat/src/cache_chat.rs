@@ -35356,17 +35356,18 @@ impl CacheChat {
                             .layout_no_wrap(
                                 tab.label().to_string(),
                                 egui::FontId::proportional(theme.typography.small),
-                                Color32::WHITE,
+                                // PLACEHOLDER so `galley()` below applies the
+                                // state color; a baked-in color would win.
+                                Color32::PLACEHOLDER,
                             );
                         let pad_x = 10.0;
                         let size = vec2(galley.size().x + 2.0 * pad_x, 34.0);
                         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-                        let text_color = if selected {
-                            colors.window_active_text_fg
-                        } else if response.hovered() {
+                        // tdesktop: windowSubTextFg idle, windowActiveTextFg active.
+                        let text_color = if selected || response.hovered() {
                             colors.window_active_text_fg
                         } else {
-                            colors.window_fg
+                            colors.window_sub_text_fg
                         };
                         ui.painter().galley(
                             pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
@@ -35542,6 +35543,26 @@ impl CacheChat {
         let theme = crate::theme::current(ui.ctx());
         let colors = theme.colors;
         let mut selected = None;
+        // The chat list's photo (same texture cache) when the chat is known;
+        // a global hit carries its own photo id for the avatar loader.
+        let photos: Vec<_> = self
+            .global_chats
+            .iter()
+            .map(|chat| {
+                let photo = self
+                    .dialogs
+                    .iter()
+                    .find(|row| row.id == chat.id)
+                    .and_then(|row| row.photo_id.as_deref())
+                    .or(chat.photo_id.as_deref())
+                    .and_then(|id| id.parse::<i64>().ok());
+                (chat.id, photo)
+            })
+            .collect();
+        let avatars: Vec<_> = photos
+            .into_iter()
+            .map(|(peer, photo)| photo.and_then(|photo| self.request_avatar_photo(peer, photo)))
+            .collect();
         for (index, chat) in self.global_chats.iter().enumerate() {
             let (rect, response) = ui.allocate_exact_size(
                 vec2(ui.available_width(), theme.metrics.dialog_row_height),
@@ -35555,13 +35576,20 @@ impl CacheChat {
                     theme.metrics.dialog_avatar_left + theme.metrics.dialog_avatar * 0.5,
                     theme.metrics.dialog_avatar_top + theme.metrics.dialog_avatar * 0.5,
                 );
-            appearance::draw_initials_avatar(
-                ui.painter(),
-                avatar,
-                theme.metrics.dialog_avatar * 0.5,
-                chat.id,
-                &chat.title,
-            );
+            if let Some(texture) = &avatars[index] {
+                let size = theme.metrics.dialog_avatar;
+                egui::Image::new((texture.id(), vec2(size, size)))
+                    .corner_radius((size * 0.5).round() as u8)
+                    .paint_at(ui, Rect::from_center_size(avatar, vec2(size, size)));
+            } else {
+                appearance::draw_initials_avatar(
+                    ui.painter(),
+                    avatar,
+                    theme.metrics.dialog_avatar * 0.5,
+                    chat.id,
+                    &chat.title,
+                );
+            }
             let left = rect.left() + theme.metrics.dialog_name_left;
             let text_width = rect.right() - left - 12.0;
             // Same glyph as the chat list; a local chat answers for itself.
@@ -40419,81 +40447,7 @@ impl CacheChat {
                         colors.window_fg,
                     );
                     for member in &members {
-                        let (row, response) = ui.allocate_exact_size(vec2(width, 57.0), egui::Sense::click());
-                        if !ui.is_rect_visible(row) {
-                            continue;
-                        }
-                        let avatar = member.photo_id.as_deref()
-                            .and_then(|id| id.parse::<i64>().ok())
-                            .and_then(|photo| self.request_avatar_photo(member.id, photo));
-                        let p = ui.painter();
-                        if response.hovered() {
-                            p.rect_filled(row, 0, colors.window_bg_over);
-                        }
-                        let center = pos2(row.left() + 39.0, row.center().y);
-                        if let Some(texture) = avatar {
-                            egui::Image::new((texture.id(), vec2(46.0, 46.0)))
-                                .corner_radius(23)
-                                .paint_at(ui, Rect::from_center_size(center, vec2(46.0, 46.0)));
-                        } else {
-                            appearance::draw_initials_avatar(p, center, 23.0, member.id, &member.name);
-                        }
-                        // Rank on the right: admin/owner titles in a pill,
-                        // member tags in plain gray.
-                        let rank = if !member.rank.is_empty() {
-                            member.rank.clone()
-                        } else if member.creator {
-                            "proprietário".to_owned()
-                        } else if member.administrator {
-                            "admin".to_owned()
-                        } else {
-                            String::new()
-                        };
-                        let mut text_right = row.right() - 16.0;
-                        if !rank.is_empty() {
-                            let staff = member.creator || member.administrator;
-                            // tdesktop MemberListRow::paintTag: rankOwnerFg /
-                            // rankAdminFg pills, member tags as plain text.
-                            let rank_color = if member.creator {
-                                Color32::from_rgb(0x95, 0x6A, 0xC8)
-                            } else if member.administrator {
-                                Color32::from_rgb(0x49, 0xA3, 0x55)
-                            } else {
-                                colors.dialogs_text_fg
-                            };
-                            let galley = p.layout_no_wrap(rank, font(appearance::STYLE_CAPTION), rank_color);
-                            let pos = pos2(row.right() - 20.0 - galley.size().x, row.center().y - galley.size().y * 0.5);
-                            if staff {
-                                p.rect_filled(
-                                    Rect::from_min_size(pos - vec2(6.0, 2.0), galley.size() + vec2(12.0, 5.0)),
-                                    4.0,
-                                    rank_color.gamma_multiply(0.14),
-                                );
-                            }
-                            text_right = pos.x - 12.0;
-                            p.galley(pos, galley, rank_color);
-                        }
-                        let text_width = (text_right - row.left() - 78.0).max(20.0);
-                        let name = p.layout(
-                            member.name.clone(),
-                            font(appearance::STYLE_DIALOG_NAME),
-                            colors.window_fg,
-                            text_width,
-                        );
-                        p.galley(pos2(row.left() + 78.0, row.top() + 9.0), name, colors.window_fg);
-                        let (status, online) = if member.is_self {
-                            ("online".to_owned(), true)
-                        } else {
-                            crate::rich_text::format_presence(&member.presence)
-                        };
-                        p.text(
-                            pos2(row.left() + 78.0, row.top() + 31.0),
-                            Align2::LEFT_TOP,
-                            status,
-                            font(appearance::STYLE_DIALOG_PREVIEW),
-                            if online { colors.window_active_text_fg } else { colors.dialogs_text_fg },
-                        );
-                        if response.clicked() && !member.is_self {
+                        if self.info_member_row(ui, member, width, colors) {
                             open_member = Some(member.id);
                         }
                     }
@@ -40589,6 +40543,95 @@ impl CacheChat {
         }
     }
 
+    /// tdesktop's member row (profile_members): round avatar, name over the
+    /// presence line, rank tag on the right. Shared by V1 and V2 info panels.
+    /// Returns whether another member's row was clicked.
+    fn info_member_row(
+        &mut self,
+        ui: &mut Ui,
+        member: &online::GroupMember,
+        width: f32,
+        colors: crate::theme::Palette,
+    ) -> bool {
+        let ctx = ui.ctx().clone();
+        let font = |style| appearance::themed_font(&ctx, style);
+        let (row, response) = ui.allocate_exact_size(vec2(width, 57.0), egui::Sense::click());
+        if !ui.is_rect_visible(row) {
+            return false;
+        }
+        let avatar = member.photo_id.as_deref()
+            .and_then(|id| id.parse::<i64>().ok())
+            .and_then(|photo| self.request_avatar_photo(member.id, photo));
+        let p = ui.painter();
+        if response.hovered() {
+            p.rect_filled(row, 0, colors.window_bg_over);
+        }
+        let center = pos2(row.left() + 39.0, row.center().y);
+        if let Some(texture) = avatar {
+            egui::Image::new((texture.id(), vec2(46.0, 46.0)))
+                .corner_radius(23)
+                .paint_at(ui, Rect::from_center_size(center, vec2(46.0, 46.0)));
+        } else {
+            appearance::draw_initials_avatar(p, center, 23.0, member.id, &member.name);
+        }
+        // Rank on the right: admin/owner titles in a pill,
+        // member tags in plain gray.
+        let rank = if !member.rank.is_empty() {
+            member.rank.clone()
+        } else if member.creator {
+            "proprietário".to_owned()
+        } else if member.administrator {
+            "admin".to_owned()
+        } else {
+            String::new()
+        };
+        let mut text_right = row.right() - 16.0;
+        if !rank.is_empty() {
+            let staff = member.creator || member.administrator;
+            // tdesktop MemberListRow::paintTag: rankOwnerFg /
+            // rankAdminFg pills, member tags as plain text.
+            let rank_color = if member.creator {
+                Color32::from_rgb(0x95, 0x6A, 0xC8)
+            } else if member.administrator {
+                Color32::from_rgb(0x49, 0xA3, 0x55)
+            } else {
+                colors.dialogs_text_fg
+            };
+            let galley = p.layout_no_wrap(rank, font(appearance::STYLE_CAPTION), rank_color);
+            let pos = pos2(row.right() - 20.0 - galley.size().x, row.center().y - galley.size().y * 0.5);
+            if staff {
+                p.rect_filled(
+                    Rect::from_min_size(pos - vec2(6.0, 2.0), galley.size() + vec2(12.0, 5.0)),
+                    4.0,
+                    rank_color.gamma_multiply(0.14),
+                );
+            }
+            text_right = pos.x - 12.0;
+            p.galley(pos, galley, rank_color);
+        }
+        let text_width = (text_right - row.left() - 78.0).max(20.0);
+        let name = p.layout(
+            member.name.clone(),
+            font(appearance::STYLE_DIALOG_NAME),
+            colors.window_fg,
+            text_width,
+        );
+        p.galley(pos2(row.left() + 78.0, row.top() + 9.0), name, colors.window_fg);
+        let (status, online) = if member.is_self {
+            ("online".to_owned(), true)
+        } else {
+            crate::rich_text::format_presence(&member.presence)
+        };
+        p.text(
+            pos2(row.left() + 78.0, row.top() + 31.0),
+            Align2::LEFT_TOP,
+            status,
+            font(appearance::STYLE_DIALOG_PREVIEW),
+            if online { colors.window_active_text_fg } else { colors.dialogs_text_fg },
+        );
+        response.clicked() && !member.is_self
+    }
+
     /// Visual v2 (Telegram Web K `#column-right`) floating right info panel:
     /// `border-radius: 24px`, `#181818` base, large centered avatar, 3 horizontal
     /// action cards (`border-radius: 16px`), pill tab bar (`height: 48px`,
@@ -40600,6 +40643,7 @@ impl CacheChat {
             .peer
             .and_then(|peer| self.dialogs.iter().find(|row| row.id == peer))
             .cloned();
+        let mut open_member = None;
 
         egui::Frame::new()
             .fill(colors.filter_input_inactive_bg)
@@ -40892,37 +40936,14 @@ impl CacheChat {
                             ui.add_space(12.0);
                             crate::visual_v2::section_card_frame(&colors, 24).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                for online::GroupMember { name, rank, creator, administrator: admin, .. } in members {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(name)
-                                                .color(colors.window_fg),
-                                        );
-                                        if *creator || *admin || !rank.is_empty() {
-                                            let badge = if !rank.is_empty() {
-                                                rank.as_str()
-                                            } else if *creator {
-                                                "dono"
-                                            } else {
-                                                "admin"
-                                            };
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(
-                                                    egui::Align::Center,
-                                                ),
-                                                |ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(badge)
-                                                            .size(12.0)
-                                                            .color(
-                                                                colors.window_active_text_fg,
-                                                            ),
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    });
-                                    ui.add_space(4.0);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let width = ui.available_width();
+                                for member in members {
+                                    if self.info_member_row(ui, member, width, colors)
+                                        && self.dialogs.iter().any(|row| row.id == member.id)
+                                    {
+                                        open_member = Some(member.id);
+                                    }
                                 }
                             });
                         }
@@ -40931,6 +40952,9 @@ impl CacheChat {
                     self.group_members.insert(dialog.id, members);
                 }
             });
+        if let Some(member) = open_member {
+            self.open(member);
+        }
     }
 
     fn conversation(&mut self, ui: &mut Ui, show_back: bool, can_open_info: bool) {
@@ -52380,6 +52404,132 @@ mod info_media_page_tests {
                 frame(&mut app, key());
                 assert!(!app.info_modal, "{label}: second Esc must close the profile");
             }
+        }
+    }
+
+    /// The search tabs paint idle labels in windowSubTextFg and the active one
+    /// in windowActiveTextFg (the galley used to bake in white).
+    #[test]
+    fn global_search_tabs_use_sub_text_and_active_colors() {
+        for v2 in [false, true] {
+            for night in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.global_style_mut(|style| style.animation_time = 0.0);
+                let mut app = crate::cache_chat::tests::make_visual_v2_test_app(&ctx, v2, night);
+                app.enter_global_search();
+                app.global_tab = GlobalSearchTab::Chats;
+                let mut colors = None;
+                let mut shapes = Vec::new();
+                for _ in 0..3 {
+                    let output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0))),
+                        ..Default::default()
+                    }, |ui| {
+                        colors = Some(crate::theme::current(ui.ctx()).colors);
+                        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| app.global_search_surface(ui));
+                    });
+                    shapes = output.shapes;
+                }
+                let colors = colors.unwrap();
+                let color_of = |label: &str| shapes.iter().find_map(|shape| match &shape.shape {
+                    // A vertex color baked into the galley beats the fallback.
+                    egui::Shape::Text(text) if text.galley.text() == label => Some(
+                        text.galley.rows[0].visuals.mesh.vertices.first().map(|vertex| vertex.color)
+                            .filter(|color| *color != Color32::PLACEHOLDER)
+                            .unwrap_or(text.fallback_color),
+                    ),
+                    _ => None,
+                });
+                let label = format!("v2={v2} night={night}");
+                assert_eq!(color_of("Mensagens"), Some(colors.window_sub_text_fg), "{label}: idle tab");
+                assert_eq!(color_of("Conversas"), Some(colors.window_active_text_fg), "{label}: active tab");
+            }
+        }
+    }
+
+    /// A search hit for a chat already in the list paints the list's photo
+    /// texture instead of colored initials.
+    #[test]
+    fn global_search_chat_results_reuse_the_chat_list_photo() {
+        for v2 in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = crate::cache_chat::tests::make_visual_v2_test_app(&ctx, v2, false);
+            let mut dialog = super::folder_fixture_dialog(-1, "channel", "PC Torrent Library", 0, false, false, false, 0);
+            dialog.photo_id = Some("77".into());
+            app.dialogs = vec![dialog];
+            let texture = ctx.load_texture("foto", egui::ColorImage::new([2, 2], vec![Color32::RED; 4]), egui::TextureOptions::LINEAR);
+            app.avatars.insert((-1, 77), Some(texture.clone()));
+            app.global_chats = vec![GlobalChatResult {
+                id: -1,
+                kind: "channel".into(),
+                title: "PC Torrent Library".into(),
+                photo_id: None,
+                username: None,
+                members: None,
+                preview: None,
+                bot: false,
+            }];
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 720.0))),
+                ..Default::default()
+            }, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| app.global_chat_rows(ui));
+            });
+            assert!(
+                output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill_texture_id() == texture.id())),
+                "v2={v2}: the chat list photo is not painted"
+            );
+        }
+    }
+
+    /// Profile member rows, V1 and V2: avatar photo, name, presence below.
+    #[test]
+    fn group_profile_member_rows_show_avatar_and_status() {
+        for visual_v2 in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, visual_v2, false);
+            app.connected = false;
+            app.dialogs = vec![folder_fixture_dialog(7, "group", "Grupo", 0, false, false, true, 0)];
+            app.peer = Some(7);
+            app.info_modal = true;
+            let texture = ctx.load_texture("membro", egui::ColorImage::new([2, 2], vec![Color32::RED; 4]), egui::TextureOptions::LINEAR);
+            app.avatars.insert((-9101, 55), Some(texture.clone()));
+            app.group_members.insert(7, vec![online::GroupMember {
+                id: -9101,
+                name: "Membro Um".into(),
+                username: String::new(),
+                rank: "Chucro".into(),
+                administrator: false,
+                creator: false,
+                is_self: false,
+                photo_id: Some("55".into()),
+                presence: rustgram_core::store::chats::Presence { kind: "recently", at: 0 },
+            }]);
+            let mut shapes = Vec::new();
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 1400.0))),
+                    ..Default::default()
+                }, |ui| app.info_modal_layer(ui.ctx()));
+                out.textures_delta.clear();
+                shapes = out.shapes;
+            }
+            let at = |label: &str| shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+                _ => None,
+            });
+            let name = at("Membro Um").unwrap_or_else(|| panic!("v2={visual_v2}: member name"));
+            let status = at("visto recentemente").unwrap_or_else(|| panic!("v2={visual_v2}: member status"));
+            let rank = at("Chucro").unwrap_or_else(|| panic!("v2={visual_v2}: member rank"));
+            assert!(status.y > name.y && (status.x - name.x).abs() < 1.0, "v2={visual_v2}: status under the name");
+            assert!(rank.x > name.x, "v2={visual_v2}: rank on the right");
+            let avatar = shapes.iter().find_map(|shape| match &shape.shape {
+                // A rounded image paints as a textured rect.
+                egui::Shape::Rect(rect) if rect.fill_texture_id() == texture.id() => Some(rect.rect),
+                _ => None,
+            }).unwrap_or_else(|| panic!("v2={visual_v2}: member avatar"));
+            assert!(avatar.right() < name.x, "v2={visual_v2}: avatar left of the name");
         }
     }
 
