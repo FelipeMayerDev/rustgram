@@ -64,6 +64,9 @@ const MESSAGE_HISTORY_WHEEL_SCROLL_MULTIPLIER: f32 = 3.3;
 /// Same speed for the chat lists; the default wheel step felt slow there.
 const DIALOG_LIST_WHEEL_MULTIPLIER: f32 = 3.3;
 const MESSAGE_HISTORY_TRACKPAD_SCROLL_MULTIPLIER: f32 = 1.35;
+/// Menu wheels cover more content per notch; continuous trackpad deltas keep
+/// their native precision. History has its own independently tuned path.
+const MENU_WHEEL_SCROLL_MULTIPLIER: f32 = 3.0;
 const PICTURE_RETRY_DELAY: Duration = Duration::from_secs(5);
 const TOAST_FOR: Duration = Duration::from_millis(2_500);
 const REPLY_JUMP_HIGHLIGHT_FOR: Duration = Duration::from_millis(1_500);
@@ -1951,6 +1954,45 @@ fn message_history_scroll_area(peer: Option<i64>, multiplier: f32) -> egui::Scro
         .id_salt(peer)
         .auto_shrink([false; 2])
         .wheel_scroll_multiplier(vec2(1.0, multiplier))
+}
+
+fn menu_scroll_multiplier(events: &[egui::Event]) -> f32 {
+    match events.iter().rev().find_map(|event| match event {
+        egui::Event::MouseWheel { source, .. } => Some(*source),
+        _ => None,
+    }) {
+        Some(egui::MouseWheelSource::Wheel) => MENU_WHEEL_SCROLL_MULTIPLIER,
+        // Trackpads and synthetic smooth deltas should stay at 1x.
+        _ => 1.0,
+    }
+}
+
+fn menu_scroll_area(ui: &Ui) -> egui::ScrollArea {
+    let multiplier = ui.input(|input| menu_scroll_multiplier(&input.events));
+    egui::ScrollArea::vertical().wheel_scroll_multiplier(vec2(1.0, multiplier))
+}
+
+fn shared_media_detail_width(row_width: f32, has_size: bool) -> (f32, f32) {
+    let content = (row_width - 66.0).max(0.0);
+    if !has_size || content == 0.0 {
+        return (content, 0.0);
+    }
+    // Reserve a responsive trailing column so long sender names are clipped
+    // before they can collide with the size on narrow info panels.
+    let size = if content >= 56.0 {
+        (content * 0.38).clamp(48.0, 90.0)
+    } else {
+        content
+    };
+    ((content - size - 8.0).max(0.0), size)
+}
+
+fn shared_media_title(row: &MessageRow) -> String {
+    if row.kind == "voice" {
+        format!("Mensagem de voz · {}", media_grid::duration_label(row.duration))
+    } else {
+        pinned_preview(row)
+    }
 }
 
 fn begin_composer_reply(
@@ -31431,7 +31473,7 @@ impl CacheChat {
                     let live = self.live;
                     let connected = self.connected;
                     let fixture = self.my_account_fixture;
-                    egui::ScrollArea::vertical()
+                    menu_scroll_area(ui)
                         .id_salt("settings-account-scroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -32220,14 +32262,14 @@ impl CacheChat {
                         } else if self.settings_shortcuts {
                             self.shortcut_settings_panel(ui);
                         } else if self.settings_power_saving {
-                            egui::ScrollArea::vertical()
+                            menu_scroll_area(ui)
                                 .id_salt("power-saving-settings-scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| self.power_saving_settings_contents(ui, &theme));
                         } else if self.settings_language {
                             self.language_settings_contents(ui, &theme);
                         } else if self.settings_advanced {
-                            egui::ScrollArea::vertical()
+                            menu_scroll_area(ui)
                                 .id_salt("advanced-settings-scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| self.advanced_settings_contents(ui, &theme));
@@ -32237,7 +32279,7 @@ impl CacheChat {
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| self.rustgram_settings_contents(ui, ctx, &theme));
                         } else {
-                            egui::ScrollArea::vertical()
+                            menu_scroll_area(ui)
                                 .id_salt("chat-settings-scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
@@ -40175,7 +40217,7 @@ impl CacheChat {
                     colors.window_active_text_fg,
                 );
             }
-            let title = pinned_preview(row);
+            let title = shared_media_title(row);
             let detail = if row.sender_name.is_empty() {
                 dialog_date(row.date)
             } else {
@@ -40193,12 +40235,13 @@ impl CacheChat {
                 colors.window_fg,
             );
             // Trailing file size, right-aligned like tdesktop's Files rows;
-            // the detail line stops short of a fixed 90px size column.
-            let size_width = size_label.is_some().then_some(90.0).unwrap_or(0.0);
+            // the detail line leaves a responsive gap before the size.
+            let (detail_width, _) =
+                shared_media_detail_width(rect.width(), size_label.is_some());
             list_line(
                 ui,
                 rect.left_top() + vec2(58.0, 28.0),
-                rect.width() - 66.0 - size_width,
+                detail_width,
                 &detail,
                 appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL),
                 colors.dialogs_text_fg,
@@ -40475,7 +40518,7 @@ impl CacheChat {
             self.info_media_page = None;
         }
         self.info_media_tab = tab;
-        egui::ScrollArea::vertical()
+        menu_scroll_area(ui)
             .id_salt(("info-media-page", peer, tab))
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -41057,6 +41100,9 @@ impl CacheChat {
     fn info_panel_v2(&mut self, ui: &mut Ui) {
         let theme = crate::theme::current(ui.ctx());
         let colors = theme.colors;
+        // Paint the full panel viewport so the column shell never peeks
+        // through below the content when the member list is shorter.
+        ui.painter().rect_filled(ui.max_rect(), 24, colors.filter_input_inactive_bg);
         let dialog = self
             .peer
             .and_then(|peer| self.dialogs.iter().find(|row| row.id == peer))
@@ -41150,7 +41196,7 @@ impl CacheChat {
                     prepare_member_list(ui.ctx(), members);
                 }
 
-                egui::ScrollArea::vertical()
+                menu_scroll_area(ui)
                     .id_salt(("info-panel-v2-scroll", dialog.id))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -48376,6 +48422,34 @@ mod tests {
             super::message_history_scroll_multiplier(&trackpad, vec2(0.0, -10.0), wheel_multiplier),
             trackpad_multiplier,
         );
+    }
+
+    #[test]
+    fn media_and_settings_menu_wheels_speed_up_without_changing_trackpad_precision() {
+        let event = |source| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -40.0),
+            phase: egui::TouchPhase::Move,
+            source,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(super::menu_scroll_multiplier(&[event(egui::MouseWheelSource::Wheel)]), 3.0);
+        assert_eq!(super::menu_scroll_multiplier(&[event(egui::MouseWheelSource::Trackpad)]), 1.0);
+        assert_eq!(super::menu_scroll_multiplier(&[event(egui::MouseWheelSource::Unknown)]), 1.0);
+
+        for width in [140.0, 220.0, 392.0] {
+            let (detail, size) = super::shared_media_detail_width(width, true);
+            assert!(detail >= 0.0 && size > 0.0);
+            assert!(detail + size + 8.0 <= width - 66.0 + 0.01,
+                "voice metadata columns must not overlap at width {width}");
+        }
+
+        let mut voice = super::fixture_message(3, 21, "a sender caption that should not crowd metadata", 0);
+        voice.kind = "voice".into();
+        voice.duration = 40;
+        voice.file_size = 204 * 1024;
+        voice.sender_name = "A sender with a long display name".into();
+        assert_eq!(super::shared_media_title(&voice), "Mensagem de voz · 0:40");
     }
 
     #[test]
