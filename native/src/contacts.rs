@@ -150,6 +150,7 @@ fn pick(index: usize) {
                     read_outbox: 0,
                     unread_reactions: 0,
                     muted: false,
+                    silent: false,
                     contact: true,
                     bot: false,
                     presence,

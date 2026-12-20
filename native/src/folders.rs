@@ -189,6 +189,7 @@ mod tests {
             read_outbox: 0,
             unread_reactions: 0,
             muted: false,
+            silent: false,
             contact: false,
             bot: false,
             presence: None,
