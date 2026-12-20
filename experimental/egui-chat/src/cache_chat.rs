@@ -11527,6 +11527,29 @@ fn drawer_row(
     }
 }
 
+/// A [`drawer_row`] with tdesktop's submenu arrow, opening icon-less
+/// [`crate::widgets::Menu`] choices beside it (hover, click, Enter or Right).
+fn drawer_submenu(
+    ui: &mut Ui,
+    id: &'static str,
+    icon: Icon,
+    label: &str,
+    add: impl FnOnce(&mut crate::widgets::Menu),
+) {
+    use egui::containers::menu::{SubMenu, SubMenuButton};
+    let response = drawer_row(ui, id, icon, label, true, None, false, 1.0, None);
+    let arrow = egui::Rect::from_center_size(pos2(response.rect.right() - 16.0, response.rect.center().y), vec2(12.0, 12.0));
+    ui.painter().add(SubMenuButton::arrow_shape(arrow, crate::theme::current(ui.ctx()).colors.menu_icon_fg));
+    SubMenu::new().show(ui, &response, |ui| {
+        ui.set_width(190.0);
+        ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+        // Long lists (wallpapers, many folders) scroll instead of leaving a short window.
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().content_rect().height() * 0.48).min(320.0))
+            .show(ui, |ui| add(&mut crate::widgets::Menu::new(ui)));
+    });
+}
+
 /// Row specifically for the left main-menu drawer (`navigation_drawer`), keeping
 /// tdesktop's `st::mainMenu` icon/label columns without altering popup menus
 /// that share [`drawer_row`].
@@ -14149,6 +14172,9 @@ pub struct CacheChat {
     wallpaper_pattern: bool,
     wallpaper_index: u8,
     wallpaper_menu_open: bool,
+    /// Set by a preference change that must survive a kill: eframe then
+    /// saves on the next frame instead of waiting for its 30 s autosave.
+    save_now: bool,
     live: bool,
     info_open: bool,
     topics_open: bool,
@@ -15447,6 +15473,7 @@ impl CacheChat {
             wallpaper_pattern: preferences.wallpaper_pattern,
             wallpaper_index: preferences.wallpaper_index,
             wallpaper_menu_open: false,
+            save_now: false,
             live,
             info_open: preferences.info_open
                 || info_notifications_fixture
@@ -22786,8 +22813,7 @@ impl CacheChat {
         let _ = self.request.send(Request::NextMention(peer));
     }
 
-    /// Web A: 48px round "@" button with a count badge, at the bottom of the right-hand
-    /// button stack above the composer (the go-down arrow stacks above it).
+    /// Stack mentions above the go-down arrow when both are visible.
     fn mention_button_v2(&mut self, ctx: &egui::Context, history_rect: Rect) {
         let theme = crate::theme::current(ctx);
         let colors = theme.colors;
@@ -22800,6 +22826,8 @@ impl CacheChat {
             .map_or(history_rect.bottom() - v2.page_padding, |rect| {
                 rect.top() - crate::visual_v2::WebV2Metrics::GO_DOWN_GAP
             });
+        let bottom_edge = ctx.data(|data| data.get_temp::<Rect>(v2_go_down_rect_id(self.peer)))
+            .map_or(bottom_edge, |arrow| arrow.top() - crate::visual_v2::WebV2Metrics::GO_DOWN_GAP);
         let position = pos2(
             (col.right() - diameter).max(history_rect.left() + 8.0),
             (bottom_edge - diameter).max(history_rect.top() + 8.0),
@@ -30726,7 +30754,7 @@ impl CacheChat {
                                     vec2(ui.available_width(), 24.0),
                                     egui::TextEdit::singleline(&mut self.settings_search)
                                         .frame(egui::Frame::NONE)
-                                        .hint_text("Search settings"),
+                                        .hint_text(settings_text("Search settings", &self.language)),
                                 );
                             });
                         ui.add_space(12.0);
@@ -30739,7 +30767,7 @@ impl CacheChat {
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.label(
-                                            egui::RichText::new("Settings")
+                                            egui::RichText::new(settings_text("Settings", &self.language))
                                                 .size(13.0)
                                                 .strong()
                                                 .color(theme.colors.window_active_text_fg),
@@ -33280,6 +33308,7 @@ impl CacheChat {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if enabled && response.has_focus() {
+                response.scroll_to_me(None);
                 painter.rect_stroke(rect.shrink(1.0), row_radius, egui::Stroke::new(1.5, colors.window_active_text_fg), egui::StrokeKind::Inside);
             }
             let text_color = if !enabled {
@@ -33358,6 +33387,13 @@ impl CacheChat {
                         ui.set_width(menu_width - 8.0);
                         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
 
+                        // Keep the dropdown anchored below the hamburger, including
+                        // on small screens and at high interface zoom.
+                        egui::ScrollArea::vertical()
+                            .id_salt("navigation-v2-scroll")
+                            .max_height((viewport.bottom() - dropdown_pos.y - 20.0).max(row_height))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
                         // Compact account profile row (opens My Account).
                         let account = self.my_account.clone();
                         let profile_enabled = account.is_some();
@@ -33658,6 +33694,7 @@ impl CacheChat {
                             self.drawer_open = false;
                             self.confirm_logout = true;
                         }
+                            });
                     });
             });
 
@@ -36227,21 +36264,6 @@ impl CacheChat {
                             let preview_context_menu = open_fixture_context_menu
                                 && if mute_preview { self.peer == Some(row.id) } else { row.id == 901 };
                             crate::widgets::menu(ui, &response, preview_context_menu, |items| {
-                                if show_actions || self.read_state_menu_fixture {
-                                    let (icon, label) = if row.unread > 0 {
-                                        (Icon::Read, "Marcar como lida")
-                                    } else {
-                                        (Icon::Unread, "Marcar como não lida")
-                                    };
-                                    if items.item_enabled(icon, label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
-                                        let request = if row.unread > 0 {
-                                            Request::Read(row.id)
-                                        } else {
-                                            Request::Unread(row.id)
-                                        };
-                                        let _ = self.request.send(request);
-                                    }
-                                }
                                 if show_actions {
                                     let archive_label = if row.archived {
                                         "Desarquivar"
@@ -36275,6 +36297,21 @@ impl CacheChat {
                                 }
                                 if show_actions || mute_preview {
                                     dialog_notification_menu(items, row, connected, &self.request);
+                                }
+                                if show_actions || self.read_state_menu_fixture {
+                                    let (icon, label) = if row.unread > 0 {
+                                        (Icon::Read, "Marcar como lida")
+                                    } else {
+                                        (Icon::Unread, "Marcar como não lida")
+                                    };
+                                    if items.item_enabled(icon, label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
+                                        let request = if row.unread > 0 {
+                                            Request::Read(row.id)
+                                        } else {
+                                            Request::Unread(row.id)
+                                        };
+                                        let _ = self.request.send(request);
+                                    }
                                 }
                                 if show_actions && let Some(pick) = dialog_parity_menu(items, row, &self.folders, context_blocked, connected) {
                                     chat_menu_pick = Some((context_peer, pick));
@@ -37601,21 +37638,6 @@ impl CacheChat {
                         let preview_context_menu = open_fixture_context_menu
                             && if mute_preview { self.peer == Some(row.id) } else { row.id == 901 };
                         crate::widgets::menu(ui, &response, preview_context_menu, |items| {
-                            if show_actions || self.read_state_menu_fixture {
-                                let (icon, label) = if row.unread > 0 {
-                                    (Icon::Read, "Marcar como lida")
-                                } else {
-                                    (Icon::Unread, "Marcar como não lida")
-                                };
-                                if items.item_enabled(icon, label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
-                                    let request = if row.unread > 0 {
-                                        Request::Read(row.id)
-                                    } else {
-                                        Request::Unread(row.id)
-                                    };
-                                    let _ = self.request.send(request);
-                                }
-                            }
                             if show_actions {
                                 let archive_label = if row.archived {
                                     "Desarquivar"
@@ -37649,6 +37671,21 @@ impl CacheChat {
                             }
                             if show_actions || mute_preview {
                                 dialog_notification_menu(items, row, connected, &self.request);
+                            }
+                            if show_actions || self.read_state_menu_fixture {
+                                let (icon, label) = if row.unread > 0 {
+                                    (Icon::Read, "Marcar como lida")
+                                } else {
+                                    (Icon::Unread, "Marcar como não lida")
+                                };
+                                if items.item_enabled(icon, label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
+                                    let request = if row.unread > 0 {
+                                        Request::Read(row.id)
+                                    } else {
+                                        Request::Unread(row.id)
+                                    };
+                                    let _ = self.request.send(request);
+                                }
                             }
                             if show_actions && let Some(pick) = dialog_parity_menu(items, row, &self.folders, context_blocked, connected) {
                                 chat_menu_pick = Some((context_peer, pick));
@@ -37742,7 +37779,7 @@ impl CacheChat {
         let margin = egui::Frame::menu(&menu.ctx.global_style()).total_margin().sum().x;
         egui::Popup::menu(menu)
             .align(egui::RectAlign::BOTTOM_END)
-            .width(210.0 + margin)
+            .width(240.0 + margin)
             .open_bool(&mut open)
             .frame(egui::Frame::NONE)
             .show(|ui| {
@@ -37772,7 +37809,7 @@ impl CacheChat {
         dialog: &DialogRow,
         header_info: Option<bool>,
     ) -> Option<ChatActionConfirmation> {
-        ui.set_min_width(210.0);
+        ui.set_min_width(240.0);
         let connected = self.connected;
         let mut confirmation = None;
         if dialog.kind != "saved" && dialog.muted {
@@ -37797,37 +37834,20 @@ impl CacheChat {
             }
         } else if dialog.kind != "saved" {
             let mut mute_until = None;
-            ui.menu_button("Silenciar por", |ui| {
-                for (id, icon, label, until) in [
-                    ("cm-mute-1h", Icon::Mute, "1 hora", mute_until_after(60 * 60)),
-                    (
-                        "cm-mute-8h",
-                        Icon::Mute,
-                        "8 horas",
-                        mute_until_after(8 * 60 * 60),
-                    ),
-                    (
-                        "cm-mute-2d",
-                        Icon::Mute,
-                        "2 dias",
-                        mute_until_after(2 * 24 * 60 * 60),
-                    ),
-                    (
-                        "cm-mute-forever",
-                        Icon::Mute,
-                        "Para sempre",
-                        i32::MAX,
-                    ),
+            drawer_submenu(ui, "cm-mute", Icon::Mute, "Silenciar por", |choices| {
+                for (label, until) in [
+                    ("1 hora", mute_until_after(60 * 60)),
+                    ("8 horas", mute_until_after(8 * 60 * 60)),
+                    ("2 dias", mute_until_after(2 * 24 * 60 * 60)),
+                    ("Para sempre", i32::MAX),
                 ] {
-                    if drawer_row(ui, id, icon, label, connected, None, false, 1.0, None)
-                        .clicked()
-                    {
+                    if choices.choice_enabled(label, connected, OFFLINE_NOTIFICATIONS_HINT) {
                         mute_until = Some(until);
-                        ui.close();
                     }
                 }
                 if !connected {
-                    ui.weak("Conecte-se para alterar notificações");
+                    choices.separator();
+                    choices.note(OFFLINE_NOTIFICATIONS_HINT);
                 }
             });
             if let Some(mute_until) = mute_until {
@@ -37838,10 +37858,15 @@ impl CacheChat {
                 ui.close();
             }
         }
+        if dialog.kind != "saved" {
+            // tdesktop splits notifications from the chat actions.
+            ui.separator();
+        }
         if let Some(can_open_info) = header_info {
             let label = match dialog.kind.as_str() {
                 "group" | "supergroup" => "Ver informações do grupo",
                 "channel" => "Ver informações do canal",
+                "user" => "Ver perfil",
                 _ => "Ver informações",
             };
             if drawer_row(ui, "cm-info", Icon::Info, label, true, None, false, 1.0, None).clicked() {
@@ -37857,59 +37882,41 @@ impl CacheChat {
             }
         }
         // tdesktop keeps the wallpaper picker in the chat menu, not the header.
-        ui.menu_button("Papel de parede", |ui| {
-            if drawer_row(
-                ui,
-                "cm-wp-solid",
-                Icon::Wallpaper,
-                "Sólido",
-                true,
-                (!self.wallpaper_pattern).then_some("✓"),
-                false,
-                1.0,
-                None,
-            )
-            .clicked()
-            {
-                self.set_wallpaper_pattern(ui.ctx(), false);
-                ui.close();
+        let mut wallpaper = None;
+        drawer_submenu(ui, "cm-wallpaper", Icon::Wallpaper, "Papel de parede", |choices| {
+            let solid = if self.wallpaper_pattern { "Sólido".to_owned() } else { "✓ Sólido".to_owned() };
+            if choices.choice_enabled(&solid, true, "") {
+                wallpaper = Some(None);
             }
             for (index, name) in crate::appearance::wallpaper_names().enumerate() {
                 let index = index as u8;
-                let selected = self.wallpaper_index == index
-                    && (index > 0 || self.wallpaper_pattern);
-                let response = ui
-                    .push_id(index, |ui| {
-                        drawer_row(
-                            ui,
-                            "cm-wp-pattern",
-                            Icon::Wallpaper,
-                            name,
-                            true,
-                            selected.then_some("✓"),
-                            false,
-                            1.0,
-                            None,
-                        )
-                    })
-                    .inner;
-                if response.clicked() {
-                    self.set_wallpaper_index(ui.ctx(), index);
-                    ui.close();
+                let selected = self.wallpaper_index == index && (index > 0 || self.wallpaper_pattern);
+                let label = if selected { format!("✓ {name}") } else { name.to_owned() };
+                if choices.choice_enabled(&label, true, "") {
+                    wallpaper = Some(Some(index));
                 }
             }
         });
+        match wallpaper {
+            Some(None) => self.set_wallpaper_pattern(ui.ctx(), false),
+            Some(Some(index)) => self.set_wallpaper_index(ui.ctx(), index),
+            None => {}
+        }
         let mut pick = None;
         if dialog.kind != "saved" {
-            ui.menu_button("Adicionar à pasta", |ui| {
+            drawer_submenu(ui, "cm-folder", Icon::Folder, "Adicionar à pasta", |choices| {
                 for folder in self.folders.iter().filter(|f| f.editable) {
-                    let checked = folder.include.contains(&dialog.id);
-                    let row = ui.push_id(folder.id, |ui| drawer_row(ui, "cm-folder", Icon::Folder, &folder.title,
-                        connected, checked.then_some("✓"), false, 1.0, None)).inner;
-                    if row.clicked() { pick = Some(ChatMenuPick::ToggleFolder(folder.id)); ui.close(); }
+                    let label = if folder.include.contains(&dialog.id) {
+                        format!("✓ {}", folder.title)
+                    } else {
+                        folder.title.clone()
+                    };
+                    if choices.choice_enabled(&label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
+                        pick = Some(ChatMenuPick::ToggleFolder(folder.id));
+                    }
                 }
-                if drawer_row(ui, "cm-folder-new", Icon::Folder, "Nova pasta", true, None, false, 1.0, None).clicked() {
-                    pick = Some(ChatMenuPick::NewFolder); ui.close();
+                if choices.choice_enabled("Nova pasta", true, "") {
+                    pick = Some(ChatMenuPick::NewFolder);
                 }
             });
             if drawer_row(ui, "cm-report", Icon::Report, "Denunciar", connected, None, false, 1.0, None).clicked() {
@@ -37955,7 +37962,7 @@ impl CacheChat {
             let leave = drawer_row(
                 ui,
                 "cm-leave",
-                Icon::Leave,
+                if matches!(dialog.kind.as_str(), "group" | "supergroup" | "channel") { Icon::Leave } else { Icon::Delete },
                 label,
                 connected,
                 None,
@@ -38068,6 +38075,10 @@ impl CacheChat {
         let Some(texture) = self.wallpaper.as_ref() else {
             return;
         };
+        // "Sólido" keeps the plain history colour, as `appearance::wallpaper` does in V1.
+        if !self.wallpaper_pattern && texture.size_vec2() != vec2(1.0, 1.0) {
+            return;
+        }
         if texture.size_vec2() == vec2(1.0, 1.0) {
             painter.image(
                 texture.id(),
@@ -38271,22 +38282,11 @@ impl CacheChat {
         let composer_rect = self
             .peer
             .and_then(|peer| ctx.data(|data| data.get_temp::<Rect>(v2_composer_rect_id(peer))));
-        // Web A keeps the button outside the message column when there is room,
-        // so it never covers a bubble's time; otherwise it hugs the history edge.
-        let gap = crate::visual_v2::WebV2Metrics::GO_DOWN_GAP;
-        let outside = col.right() + gap + diameter;
-        let right_edge = if outside <= history_rect.right() - gap {
-            outside
-        } else {
-            history_rect.right() - gap
-        };
-        let mut bottom_edge = composer_rect.map_or(
+        let right_edge = col.right();
+        let bottom_edge = composer_rect.map_or(
             history_rect.bottom() - v2.page_padding,
             |rect| rect.top() - crate::visual_v2::WebV2Metrics::GO_DOWN_GAP,
         );
-        if self.open_chat_unread_mentions() > 0 {
-            bottom_edge -= diameter + crate::visual_v2::WebV2Metrics::GO_DOWN_GAP;
-        }
         let position = pos2(
             (right_edge - diameter).max(history_rect.left() + 8.0),
             (bottom_edge - diameter).max(history_rect.top() + 8.0) + (1.0 - anim) * 12.0,
@@ -38370,6 +38370,8 @@ impl CacheChat {
 
     fn set_wallpaper_pattern(&mut self, ctx: &egui::Context, enabled: bool) {
         self.wallpaper_pattern = enabled;
+        self.save_now = true;
+        ctx.request_repaint();
         if enabled {
             self.set_wallpaper_index(ctx, 0);
         }
@@ -38379,6 +38381,8 @@ impl CacheChat {
         self.wallpaper_index = index;
         self.wallpaper_pattern = index == 0;
         self.wallpaper = Some(appearance::wallpaper_texture(ctx, index));
+        self.save_now = true;
+        ctx.request_repaint();
     }
 
     /// Flips the persisted theme; the drawer's Night mode row is the switch.
@@ -39988,7 +39992,7 @@ impl CacheChat {
         ui.painter().rect_filled(ui.max_rect(), if self.info_modal { 10 } else { 0 }, colors.window_bg);
 
         let info = self.peer_info.get(&dialog.id).cloned();
-        let channel = info.as_ref().is_some_and(|info| info.kind == "channel" && !info.is_group);
+        let channel = !has_members && (dialog.kind == "channel" || info.as_ref().is_some_and(|info| info.kind == "channel"));
         let can_manage = info.as_ref().is_some_and(|info| info.can_manage);
         let avatar_photo = self.request_avatar(&dialog);
         // Borrowed out of the map for this frame (put back below) instead of
@@ -40002,6 +40006,7 @@ impl CacheChat {
         let mut close_clicked = false;
         let mut mute_clicked = false;
         let mut middle_clicked = None;
+        let mut more_clicked = false;
         let mut leave_clicked = false;
         let mut avatar_clicked = false;
         let mut open_tab = None;
@@ -40090,28 +40095,34 @@ impl CacheChat {
                         pos2(cover.left() + 12.0 + (index - skip) as f32 * (box_w + gap), cover.top() + 161.0),
                         vec2(box_w, 52.0),
                     );
-                    let response = ui.interact(rect, ui.id().with(("info-action", index)), egui::Sense::click());
-                    let fill = if response.hovered() {
+                    let enabled = actions_enabled || !(index == 0 || (index == 2 && group_like));
+                    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+                    let response = ui.interact(rect, ui.id().with(("info-action", index)), sense);
+                    let fg = if enabled { colors.window_fg } else { colors.window_sub_text_fg };
+                    if !enabled {
+                        response.clone().on_hover_text(OFFLINE_CHAT_ACTIONS_HINT);
+                    }
+                    let fill = if enabled && response.hovered() {
                         colors.window_bg.lerp_to_gamma(colors.window_bg_over, 0.45)
                     } else {
                         colors.window_bg.lerp_to_gamma(colors.window_bg_over, 0.17)
                     };
                     let p = ui.painter();
                     p.rect_filled(rect, 8, fill);
-                    crate::icons::draw(p, pos2(rect.center().x, rect.top() + 19.0), icon, 20.0, colors.window_fg);
+                    crate::icons::draw(p, pos2(rect.center().x, rect.top() + 19.0), icon, 20.0, fg);
                     p.text(
                         pos2(rect.center().x, rect.top() + 40.0),
                         Align2::CENTER_CENTER,
                         label,
                         font(appearance::STYLE_SMALL),
-                        colors.window_fg,
+                        fg,
                     );
-                    if response.clicked() {
+                    if enabled && response.clicked() {
                         match index {
                             0 => mute_clicked = true,
                             1 => middle_clicked = Some(response.clone()),
                             _ if group_like => leave_clicked = true,
-                            _ => middle_clicked = Some(response.clone()),
+                            _ => { more_clicked = true; middle_clicked = Some(response.clone()); }
                         }
                     }
                 }
@@ -40351,7 +40362,7 @@ impl CacheChat {
         if let Some(response) = middle_clicked.as_ref() {
             if group_like && can_manage {
                 self.open_manage_chat(dialog.id);
-            } else if group_like || response.rect.left() < ui.max_rect().center().x {
+            } else if !more_clicked {
                 self.info_open = false;
                 self.info_modal = false;
                 info_menu_open = false;
@@ -40370,7 +40381,7 @@ impl CacheChat {
             egui::Popup::new(ui.id().with("info-more-menu"), ui.ctx().clone(), anchor, ui.layer_id())
                 .kind(egui::PopupKind::Menu)
                 .align(egui::RectAlign::BOTTOM_END)
-                .width(210.0 + margin)
+                .width(240.0 + margin)
                 .layout(egui::Layout::top_down_justified(egui::Align::Min))
                 .open_bool(&mut info_menu_open)
                 .show(|ui| {
@@ -40552,14 +40563,14 @@ impl CacheChat {
                                     .strong()
                                     .color(colors.window_fg),
                             );
-                            let subtitle = if let Some(members) = peer_info_members {
-                                if let Some(online) = peer_info_online {
-                                    format!("{members} membros · {online} online")
-                                } else {
-                                    format!("{members} membros")
-                                }
-                            } else if let Some(online) = peer_info_online {
-                                format!("{online} online")
+                            let subtitle = if dialog_has_group_members(&dialog, self.peer_info.get(&dialog.id)) {
+                                member_subtitle("group", peer_info_members, peer_info_online)
+                            } else if dialog.kind == "channel" {
+                                member_subtitle("channel", peer_info_members, None)
+                            } else if let Some(presence) = dialog.presence.as_ref() {
+                                crate::rich_text::format_presence(presence).0
+                            } else if dialog.bot {
+                                "bot".to_owned()
                             } else if let Some(username) = &peer_info_username {
                                 format!("@{username}")
                             } else {
@@ -40577,18 +40588,22 @@ impl CacheChat {
                         let card_gap = 8.0;
                         let count = if dialog.kind == "saved" { 2.0 } else { 3.0 };
                         let card_width = ((ui.available_width() - (count - 1.0) * card_gap) / count).max(64.0);
-                        let action_card = |ui: &mut Ui, icon: Icon, label: &str| -> bool {
+                        let action_card = |ui: &mut Ui, icon: Icon, label: &str, enabled: bool| -> bool {
                             let (rect, resp) = ui.allocate_exact_size(
                                 vec2(card_width, 58.0),
                                 egui::Sense::click(),
                             );
-                            let fill = if resp.hovered() {
+                            let fg = if enabled { colors.window_fg } else { colors.window_sub_text_fg };
+                            if !enabled {
+                                resp.clone().on_hover_text(OFFLINE_CHAT_ACTIONS_HINT);
+                            }
+                            let fill = if enabled && resp.hovered() {
                                 colors.window_bg_over
                             } else {
                                 colors.window_bg
                             };
                             ui.painter().rect_filled(rect, 16, fill);
-                            if resp.hovered() {
+                            if enabled && resp.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             crate::icons::draw(
@@ -40596,38 +40611,39 @@ impl CacheChat {
                                 pos2(rect.center().x, rect.top() + 21.0),
                                 icon,
                                 18.0,
-                                colors.window_active_text_fg,
+                                if enabled { colors.window_active_text_fg } else { fg },
                             );
                             ui.painter().text(
                                 pos2(rect.center().x, rect.bottom() - 15.0),
                                 Align2::CENTER_CENTER,
                                 label,
                                 appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL),
-                                colors.window_fg,
+                                fg,
                             );
-                            resp.clicked()
+                            enabled && resp.clicked()
                         };
 
+                        let actions_enabled = self.connected && !self.cache_only;
                         let can_manage = self.peer_info.get(&dialog.id).is_some_and(|info| info.can_manage);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = card_gap;
                             let mute_label = if dialog.muted { "Ativar" } else { "Silenciar" };
                             let mute_icon = if dialog.muted { Icon::Unmute } else { Icon::Mute };
-                            if dialog.kind != "saved" && action_card(ui, mute_icon, mute_label) {
+                            if dialog.kind != "saved" && action_card(ui, mute_icon, mute_label, actions_enabled) {
                                 let _ = self.request.send(Request::Mute {
                                     peer: dialog.id,
                                     mute_until: if dialog.muted { 0 } else { i32::MAX },
                                 });
                             }
                             if can_manage {
-                                if action_card(ui, Icon::Settings, "Gerenciar") { self.open_manage_chat(dialog.id); }
-                            } else if action_card(ui, Icon::Search, "Buscar") {
+                                if action_card(ui, Icon::Settings, "Gerenciar", true) { self.open_manage_chat(dialog.id); }
+                            } else if action_card(ui, Icon::Search, "Buscar", true) {
                                 self.info_modal = false;
                                 self.info_open = false;
                                 self.open_message_search();
                             }
                             let pin_label = if dialog.pinned { "Desafixar" } else { "Fixar" };
-                            if action_card(ui, Icon::Pin, pin_label) {
+                            if action_card(ui, Icon::Pin, pin_label, actions_enabled) {
                                 let _ = self.request.send(Request::PinDialog {
                                     peer: dialog.id,
                                     pinned: !dialog.pinned,
@@ -41334,6 +41350,9 @@ impl CacheChat {
         if !is_v2 {
             self.show_music_mini_player(ui);
         }
+        if is_v2 {
+            ui.add_space(10.0);
+        }
         if self.saved_messages_2_surface(ui, is_v2) {
             return;
         }
@@ -41959,6 +41978,47 @@ impl CacheChat {
             let mut clicked_link = None;
             let mut open_add_contact = None;
             let selection_mode = self.selection_active();
+            // Pick one owner before registering any row widgets. Only an already
+            // visible overlay can extend the hit area onto the adjacent message.
+            let emojis = ["❤", "🔥", "🗿", "😎", "👻", "👍"];
+            let clip = ui.clip_rect();
+            let pointer = ui.input(|i| i.pointer.hover_pos())
+                .filter(|p| clip.contains(*p) && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()));
+            let delay = Duration::from_millis(800);
+            let mut overlay = None;
+            if !selection_mode && self.connected && let Some(pos) = pointer {
+                for (index, output, _) in &interaction_targets {
+                    let row = &self.history[*index];
+                    if row.kind == "service" { continue; }
+                    let key = (row.peer_id, row.id);
+                    let bounds = output.bounds;
+                    let bar_width = emojis.len() as f32 * 24.0;
+                    let left = (bounds.right().min(clip.right()) - bar_width).max(clip.left());
+                    let top = if bounds.bottom() + 26.0 <= clip.bottom() {
+                        bounds.bottom() + 2.0
+                    } else {
+                        (bounds.top() - 36.0).max(clip.top())
+                    };
+                    let bar = Rect::from_min_size(pos2(left, top), vec2(bar_width, 24.0));
+                    let chip = Rect::from_min_size(
+                        pos2((bounds.right() - 78.0).max(clip.left()), bounds.top() - 10.0),
+                        vec2(78.0, 24.0),
+                    );
+                    let bridge = Rect::from_two_pos(
+                        pos2(bar.left(), bar.bottom()),
+                        pos2(bar.right(), bounds.top()),
+                    );
+                    let since = self.hover_overlay_since.filter(|(k, _)| *k == key);
+                    let keep = since.is_some_and(|(_, at)| at.elapsed() >= delay)
+                        && (bar.expand(3.0).contains(pos) || chip.expand(2.0).contains(pos)
+                            || (bar.bottom() <= bounds.top() && bridge.contains(pos)));
+                    if keep || bounds.contains(pos) {
+                        overlay = Some((*index, key, bar, chip, since.map_or_else(Instant::now, |(_, at)| at)));
+                        if keep { break; }
+                    }
+                }
+            }
+            self.hover_overlay_since = overlay.map(|(_, key, _, _, at)| (key, at));
             'targets: for (index, output, has_spoiler) in interaction_targets {
                 let row = &self.history[index];
                 let row_id = row.id;
@@ -42062,153 +42122,6 @@ impl CacheChat {
                 );
                 let response = ui.interact(line, ui.scope_id().with(key), egui::Sense::click());
                 let downloading_document = self.document_download.contains_key(&key);
-                // tdesktop's hover overlay: a Reply chip riding the bubble's
-                // top-right corner and quick reactions below it. Created after
-                // the line's interact, so egui hands it the clicks. It
-                // persists while the pointer is on the chip or the bar too,
-                // and eases in with a fade and a small slide.
-                let overlay_hover_area = bounds
-                    .expand2(vec2(0.0, 10.0))
-                    .union(Rect::from_min_size(
-                        pos2(bounds.right() - 180.0, bounds.bottom() + 2.0),
-                        vec2(180.0, 30.0),
-                    ));
-                let line_hovered = ui.input(|input| {
-                    input
-                        .pointer
-                        .interact_pos()
-                        .is_some_and(|pointer| overlay_hover_area.contains(pointer))
-                });
-                // tdesktop shows the reply chip and quick reactions only after
-                // the pointer rests on the message (~1s); instant overlays
-                // flash on pass-through cursor moves. The timer key also
-                // gates the widgets: they cannot appear in the same frame the
-                // pointer arrives, so a click can never race their creation.
-                const HOVER_OVERLAY_DELAY: Duration = Duration::from_millis(800);
-                if line_hovered {
-                    let started = match self.hover_overlay_since {
-                        Some((k, at)) if k == key => at,
-                        _ => Instant::now(),
-                    };
-                    self.hover_overlay_since = Some((key, started));
-                } else if self
-                    .hover_overlay_since
-                    .is_some_and(|(k, _)| k == key)
-                {
-                    self.hover_overlay_since = None;
-                }
-                let line_hovered = self.hover_overlay_since.is_some_and(|(k, at)| {
-                    k == key
-                        && at.elapsed() >= HOVER_OVERLAY_DELAY
-                });
-                if !selection_mode && self.connected {
-                    let progress = if self.power_saving.allows_effects(self.window_state) {
-                        ui.ctx().animate_value_with_time(
-                            ui.scope_id().with((key, "hover-overlay")),
-                            u8::from(line_hovered) as f32,
-                            0.12,
-                        )
-                    } else if line_hovered {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    if progress > 0.005 {
-                        let rise = (1.0 - progress) * 6.0;
-                        let fade = progress;
-                        let chip_size = vec2(78.0, 24.0);
-                        let chip_rect = Rect::from_min_size(
-                            pos2(
-                                bounds.right() - chip_size.x,
-                                bounds.top() - 10.0 + rise,
-                            ),
-                            chip_size,
-                        );
-                        let chip = ui.interact(
-                            chip_rect,
-                            ui.scope_id().with((key, "hover-reply")),
-                            egui::Sense::click(),
-                        );
-                        let chip_fill = if chip.hovered() {
-                            colors.menu_item_bg_over
-                        } else {
-                            colors.menu_bg
-                        };
-                        ui.painter()
-                            .rect_filled(chip_rect, 11, chip_fill.gamma_multiply(fade));
-                        ui.painter().text(
-                            chip_rect.center(),
-                            Align2::CENTER_CENTER,
-                            settings_text("Responder", &self.language),
-                            appearance::themed_font(ui.ctx(), appearance::STYLE_CAPTION),
-                            colors.window_fg.gamma_multiply(fade),
-                        );
-                        if chip.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if chip.clicked() {
-                            begin_composer_reply(
-                                &mut self.composing,
-                                &mut self.composer_focus_pending,
-                                row.id,
-                            );
-                        }
-
-                        let emojis = ["❤", "🔥", "🗿", "😎", "👻", "👍"];
-                        // tdesktop's quick-reaction bar is smaller than our
-                        // first pass: 24px cells, 14pt glyphs.
-                        let bar_size = vec2(emojis.len() as f32 * 24.0, 24.0);
-                        let bar_rect = Rect::from_min_size(
-                            pos2(
-                                bounds.right() - bar_size.x,
-                                bounds.bottom() + 2.0 - rise,
-                            ),
-                            bar_size,
-                        );
-                        ui.painter().rect_filled(
-                            bar_rect,
-                            15,
-                            colors.menu_bg.gamma_multiply(fade),
-                        );
-                        for (emoji_index, emoji) in emojis.iter().enumerate() {
-                            let cell = Rect::from_min_size(
-                                pos2(
-                                    bar_rect.left() + emoji_index as f32 * 30.0,
-                                    bar_rect.top(),
-                                ),
-                                vec2(24.0, 24.0),
-                            );
-                            let cell = ui.interact(
-                                cell,
-                                ui.scope_id().with((key, "hover-react", emoji_index)),
-                                egui::Sense::click(),
-                            );
-                            if cell.hovered() {
-                                ui.painter().rect_filled(
-                                    cell.rect,
-                                    15,
-                                    colors.dialogs_bg_over.gamma_multiply(fade),
-                                );
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            ui.painter().text(
-                                cell.rect.center(),
-                                Align2::CENTER_CENTER,
-                                *emoji,
-                                egui::FontId::proportional(14.0),
-                                colors.window_fg.gamma_multiply(fade),
-                            );
-                            if cell.clicked() {
-                                let _ = self.request.send(Request::React {
-                                    peer: key.0,
-                                    id: key.1,
-                                    emoji: emoji.to_string(),
-                                    current: row.reactions.clone(),
-                                });
-                            }
-                        }
-                    }
-                }
                 if let Some(progress) = self.download_progress.get(&key)
                     && let Some(media_rect) =
                         output.media_rect.or(downloading_document.then_some(bounds))
@@ -42964,6 +42877,95 @@ impl CacheChat {
                     }
                 });
             }
+            // Register last so the next bubble cannot cover the bar or steal clicks.
+            if let Some((index, key, bar_rect, chip_rect, started)) = overlay {
+                let remaining = delay.saturating_sub(started.elapsed());
+                if !remaining.is_zero() {
+                    ui.ctx().request_repaint_after(remaining);
+                } else {
+                    let row = &self.history[index];
+                    let fade = if self.power_saving.allows_effects(self.window_state) {
+                        (started.elapsed().saturating_sub(delay).as_secs_f32() / 0.12).min(1.0)
+                    } else {
+                        1.0
+                    };
+                    if fade < 1.0 {
+                        ui.ctx().request_repaint();
+                    }
+                    let chip = ui.interact(
+                        chip_rect,
+                        ui.scope_id().with((key, "hover-reply")),
+                        egui::Sense::click(),
+                    );
+                    let chip_fill = if chip.hovered() {
+                        colors.menu_item_bg_over
+                    } else {
+                        colors.menu_bg
+                    };
+                    ui.painter()
+                        .rect_filled(chip_rect, 11, chip_fill.gamma_multiply(fade));
+                    ui.painter().text(
+                        chip_rect.center(),
+                        Align2::CENTER_CENTER,
+                        settings_text("Responder", &self.language),
+                        appearance::themed_font(ui.ctx(), appearance::STYLE_CAPTION),
+                        colors.window_fg.gamma_multiply(fade),
+                    );
+                    if chip.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if chip.clicked() {
+                        begin_composer_reply(
+                            &mut self.composing,
+                            &mut self.composer_focus_pending,
+                            row.id,
+                        );
+                    }
+
+                    ui.painter().rect_filled(
+                        bar_rect,
+                        15,
+                        colors.menu_bg.gamma_multiply(fade),
+                    );
+                    for (emoji_index, emoji) in emojis.iter().enumerate() {
+                        let cell = Rect::from_min_size(
+                            pos2(
+                                bar_rect.left() + emoji_index as f32 * 24.0,
+                                bar_rect.top(),
+                            ),
+                            vec2(24.0, 24.0),
+                        );
+                        let cell = ui.interact(
+                            cell,
+                            egui::Id::unique(("hover-react", key, emoji_index)),
+                            egui::Sense::click(),
+                        );
+                        if cell.hovered() {
+                            ui.painter().rect_filled(
+                                cell.rect,
+                                15,
+                                colors.dialogs_bg_over.gamma_multiply(fade),
+                            );
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        ui.painter().text(
+                            cell.rect.center(),
+                            Align2::CENTER_CENTER,
+                            *emoji,
+                            egui::FontId::proportional(14.0),
+                            colors.window_fg.gamma_multiply(fade),
+                        );
+                        if cell.clicked() {
+                            let _ = self.request.send(Request::React {
+                                peer: key.0,
+                                id: key.1,
+                                emoji: emoji.to_string(),
+                                current: row.reactions.clone(),
+                            });
+                        }
+                    }
+                }
+            }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             for (key, toggle, seek) in audio_actions {
                 if toggle {
@@ -43089,6 +43091,7 @@ impl CacheChat {
         }
         ui.set_style(previous_style);
         if self.media_viewer.is_none()
+            && !self.chat_menu_open
             && should_paint_history_date_pill(ui.ctx())
             && let Some(label) = first_visible_date
         {
@@ -44629,6 +44632,10 @@ impl CacheChat {
 }
 
 impl eframe::App for CacheChat {
+    fn auto_save_interval(&self) -> std::time::Duration {
+        if self.save_now { std::time::Duration::ZERO } else { std::time::Duration::from_secs(30) }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_system_theme(ctx);
         if self.applied_chat_theme_peer != self.peer {
@@ -45677,6 +45684,7 @@ impl eframe::App for CacheChat {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.save_now = false;
         if self.about_fixture
             || self.proxy_settings_fixture
             || self.notifications_fixture
@@ -50085,6 +50093,22 @@ mod tests {
     }
 
     #[test]
+    fn v2_solid_wallpaper_drops_the_pattern() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, true, true);
+        let frame = |app: &mut CacheChat| {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+            });
+            ctx.data(|d| d.get_temp::<Rect>(crate::visual_v2::wallpaper_area_id())).is_some()
+        };
+        app.set_wallpaper_index(&ctx, 0);
+        assert!(frame(&mut app), "pattern wallpaper should paint the doodle");
+        app.set_wallpaper_pattern(&ctx, false);
+        assert!(!frame(&mut app), "Sólido must not paint the doodle in V2");
+    }
+
+    #[test]
     fn member_subtitle_uses_pt_br_counts() {
         assert_eq!(member_subtitle("group", Some(13), None), "13 membros");
         assert_eq!(member_subtitle("group", Some(13), Some(3)), "13 membros, 3 online");
@@ -50260,8 +50284,8 @@ mod tests {
         // `egui::Area` snaps `fixed_pos` to the physical pixel grid (`zoom_factor = 0.74`,
         // so 0.5 physical pixel = ~0.68 logical pt).
         assert!(
-            // The button sits outside the message column (column right = composer right + 52).
-            (go_down.left() - composer.right() - 60.0).abs() < 1.0,
+            // Match the right edge of the mention button.
+            (go_down.right() - composer.right() - 52.0).abs() < 1.0,
             "go_down={go_down:?}, composer={composer:?}"
         );
         assert!(
@@ -50592,6 +50616,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hover_reaction_click_targets_original_message_in_both_layouts() {
+        for (v2, expected) in [(false, 15), (true, 15), (false, 18), (true, 18)] {
+            let text = if expected == 15 { "navegação pelo chat" } else { "revisão final está pronta" };
+            let mut d = ComposerDriver::new(v2);
+            let output = d.frame_output(vec![]);
+            let pos = output.shapes.iter().rev().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text().contains(text) =>
+                    Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            }).expect("visible message");
+            d.frame(vec![egui::Event::PointerMoved(pos)]);
+            let (key, _) = d.app.hover_overlay_since.expect("hover armed");
+            assert_eq!(key.1, expected);
+            d.app.hover_overlay_since = Some((key, Instant::now() - Duration::from_secs(1)));
+            d.frames(2);
+            let id = egui::Id::unique(("hover-react", key, 5usize));
+            let pos = d.ctx.read_response(id).expect("last reaction").rect.center();
+            d.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                d.frame(vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            let sent: Vec<_> = d.requests.try_iter().filter_map(|r| match r {
+                Request::React { peer, id, emoji, .. } => Some(((peer, id), emoji)),
+                _ => None,
+            }).collect();
+            assert_eq!(sent, vec![(key, "👍".to_owned())], "v2={v2}");
+        }
+    }
+
     /// Drives the whole conversation (classic or V2) with simulated input and
     /// a mock request channel to check composer focus and plain-text sending.
     struct ComposerDriver {
@@ -50617,6 +50673,10 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) {
+            self.frame_output(events);
+        }
+
+        fn frame_output(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
             self.time += 1.0 / 60.0;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
@@ -50639,6 +50699,7 @@ mod tests {
                 });
             });
             output.textures_delta.clear();
+            output
         }
 
         fn texts(&mut self) -> Vec<String> {

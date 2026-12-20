@@ -56,6 +56,14 @@ pub struct Menu<'a> {
     theme: Theme,
 }
 
+impl<'a> Menu<'a> {
+    /// Rows drawn straight into `ui`, for a popup egui already framed.
+    pub fn new(ui: &'a mut Ui) -> Self {
+        let theme = theme::current(ui.ctx());
+        Menu { ui, theme }
+    }
+}
+
 impl Menu<'_> {
     pub fn item(&mut self, icon: Icon, label: &str) -> bool {
         self.item_colored(Some(icon), label, false, None)
@@ -163,7 +171,8 @@ impl Menu<'_> {
         SubMenu::new()
             .config(config)
             .show(self.ui, &response, |ui| {
-                ui.set_min_width(SUBMENU_MIN_WIDTH);
+                // Full-width rows otherwise expand to egui’s default 600-point popup.
+                ui.set_width(SUBMENU_WIDTH);
                 ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
                 add_contents(&mut Menu { ui, theme })
             })
@@ -243,7 +252,7 @@ impl Menu<'_> {
 /// Label start of a menu row: after the icon column, or near the edge for
 /// text-only submenu choices.
 const MENU_TEXT_ONLY_X: f32 = 14.0;
-const SUBMENU_MIN_WIDTH: f32 = 160.0;
+const SUBMENU_WIDTH: f32 = 190.0;
 
 fn menu_label_x(has_icon: bool) -> f32 {
     if has_icon { 38.0 } else { MENU_TEXT_ONLY_X }
