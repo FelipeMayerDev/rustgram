@@ -26,9 +26,9 @@ $env:RUSTGRAM_PACKAGE = "1"
 cargo build --release --locked --no-default-features --target x86_64-pc-windows-msvc --manifest-path experimental/egui-chat/Cargo.toml
 ```
 
-The egui Windows CI job checks this no-backend build and runs call UI fixtures. Enabling `native-tgcalls` additionally requires tgcalls at the revision pinned by `experimental/voip-engine`, plus matching tdesktop WebRTC headers and built archives for the same x64 toolchain. Set `TGCALLS_ROOT`, `WEBRTC_ROOT`, `TGCALLS_LIB_DIR`, `TGCALLS_LIB`, and `TGCALLS_EXTRA_LIBS` to those artifacts before enabling the feature. Do not reuse Linux archives for the Windows build. The repository's existing release workflow packages the separate native Slint client; it does not package this egui executable.
+The egui Windows CI job checks this no-backend build and runs call UI fixtures. Enabling `native-tgcalls` additionally requires tgcalls at the revision pinned by `experimental/voip-engine`, plus matching tdesktop WebRTC headers and built archives for the same x64 toolchain. Set `TGCALLS_ROOT`, `WEBRTC_ROOT`, `TGCALLS_LIB_DIR`, `TG_OWT_LIB_DIR`, `TGCALLS_LIB`, `TG_OWT_LIB`, and `TGCALLS_EXTRA_LIBS` to those artifacts before enabling the feature. `TG_OWT_LIB_DIR` can match `TGCALLS_LIB_DIR` when both archives are stored together. Do not reuse Linux archives for the Windows build. The repository's existing release workflow packages the separate native Slint client; it does not package this egui executable.
 
-Distribute `experimental/egui-chat/target/x86_64-pc-windows-gnu/release/rustgram-egui-chat.exe` as a standalone executable. Package builds start the live Visual V2 client when launched without arguments or with a single `tg://` or `t.me` link. Explicit arguments still select the development modes.
+Distribute the standalone executable built for the selected ABI: `experimental/egui-chat/target/x86_64-pc-windows-gnu/release/rustgram-egui-chat.exe` for cargo-zigbuild, or `experimental/egui-chat/target/x86_64-pc-windows-msvc/release/rustgram-egui-chat.exe` for the native MSVC build. Package builds start the live Visual V2 client when launched without arguments or with a single `tg://` or `t.me` link. Explicit arguments still select the development modes.
 
 ## Telegram links
 
