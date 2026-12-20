@@ -12177,7 +12177,16 @@ fn mute_until_after(seconds: u64) -> i32 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    mute_until_at(now, seconds)
+}
+
+fn mute_until_at(now: u64, seconds: u64) -> i32 {
     i32::try_from(now.saturating_add(seconds)).unwrap_or(i32::MAX - 1)
+}
+
+/// Seconds in the "Silenciar por…" box's custom days/hours pickers.
+fn mute_for_seconds((days, hours): (u32, u32)) -> u64 {
+    (u64::from(days) * 24 + u64::from(hours)) * 60 * 60
 }
 
 fn local_time(unix: i64) -> String {
@@ -14315,6 +14324,8 @@ pub struct CacheChat {
     mute_for: Option<i64>,
     /// Skips the frame of the opening click, which would close the box at once.
     mute_for_pending: bool,
+    /// Days and hours picked in the box's custom duration row.
+    mute_for_custom: (u32, u32),
     forward: Option<(i64, Vec<i32>)>,
     forward_query: String,
     forward_target: Option<i64>,
@@ -15594,6 +15605,7 @@ impl CacheChat {
             confirm_chat_action_pending: false,
             mute_for: None,
             mute_for_pending: false,
+            mute_for_custom: (0, 0),
             forward: None,
             forward_query: String::new(),
             forward_target: None,
@@ -17782,6 +17794,7 @@ impl CacheChat {
             ChatMenuPick::MuteFor => {
                 self.mute_for = Some(peer);
                 self.mute_for_pending = true;
+                self.mute_for_custom = (0, 0);
             }
         }
     }
@@ -17813,8 +17826,22 @@ impl CacheChat {
                         close = true;
                     }
                 }
+                // tdesktop's MuteBox: custom days/hours pickers, confirmed with "Silenciar".
+                ui.separator();
+                let (days, hours) = &mut self.mute_for_custom;
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(days).range(0..=365));
+                    ui.label("dias");
+                    ui.add(egui::DragValue::new(hours).range(0..=23));
+                    ui.label("horas");
+                });
                 ui.add_space(8.0);
+                let seconds = mute_for_seconds(self.mute_for_custom);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(seconds > 0, egui::Button::new("Silenciar")).clicked() {
+                        let _ = self.request.send(Request::Mute { peer, mute_until: mute_until_after(seconds) });
+                        close = true;
+                    }
                     close |= ui.button("Cancelar").clicked();
                 });
             });
@@ -50093,6 +50120,29 @@ mod tests {
             header.hover(forever);
             header.click(forever, egui::PointerButton::Primary);
             assert_eq!(header.mutes(), vec![(peer, i32::MAX)], "v2={v2}");
+        }
+    }
+
+    #[test]
+    fn mute_for_custom_days_and_hours_mutes_until_now_plus_duration() {
+        assert_eq!(mute_until_at(1_000_000, mute_for_seconds((2, 3))), 1_000_000 + 2 * 86_400 + 3 * 3_600);
+        for v2 in [false, true] {
+            let mut list = ChatListMenuDriver::new(v2, true);
+            let peer = list.app.dialogs[0].id;
+            list.app.mute_for = Some(peer);
+            let dialog = list.settle();
+            assert!(painted(&dialog, "dias").is_some() && painted(&dialog, "horas").is_some(), "v2={v2}");
+            let confirm = painted(&dialog, "Silenciar").expect("confirm button");
+            list.click(confirm, egui::PointerButton::Primary);
+            assert!(list.mutes().is_empty() && list.app.mute_for.is_some(), "v2={v2}: zero duration muted");
+            list.app.mute_for_custom = (2, 3);
+            list.settle();
+            list.click(confirm, egui::PointerButton::Primary);
+            assert!(list.app.mute_for.is_none(), "v2={v2}: box stayed open");
+            let mutes = list.mutes();
+            assert_eq!(mutes.len(), 1, "v2={v2}");
+            let left = i64::from(mutes[0].1) - chrono_now_for_test();
+            assert!((2 * 86_400 + 3 * 3_600 - 5..=2 * 86_400 + 3 * 3_600).contains(&left), "v2={v2}: {left}");
         }
     }
 
