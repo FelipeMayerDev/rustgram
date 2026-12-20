@@ -67,10 +67,6 @@ pub enum VoiceCallEvent {
         available: bool,
         reason: Option<String>,
     },
-    Signaling {
-        call_id: i64,
-        data: Vec<u8>,
-    },
     AudioLevel {
         call_id: i64,
         level: f32,
@@ -1142,11 +1138,7 @@ impl VoiceCallManager {
         Ok(())
     }
 
-    pub fn signaling_event(
-        &self,
-        call_id: i64,
-        data: Vec<u8>,
-    ) -> Result<Option<VoiceCallEvent>, UiError> {
+    pub fn signaling_event(&self, call_id: i64, data: Vec<u8>) -> Result<bool, UiError> {
         if data.is_empty() || data.len() > 4096 {
             return Err(UiError::new(
                 "CALL_SIGNALING_INVALID",
@@ -1166,22 +1158,29 @@ impl VoiceCallManager {
                     )
             })
         {
-            return Ok(None);
+            return Ok(false);
         }
         #[cfg(feature = "voip-engine-api")]
-        self.engines
-            .lock()
-            .map_err(UiError::internal)?
-            .get(&call_id)
-            .ok_or_else(|| {
-                UiError::new(
-                    "CALL_ENGINE_UNAVAILABLE",
-                    "call engine is no longer available",
-                )
-            })?
-            .send(EngineCommand::Signaling(data.clone()))
-            .map_err(UiError::internal)?;
-        Ok(Some(VoiceCallEvent::Signaling { call_id, data }))
+        {
+            self.engines
+                .lock()
+                .map_err(UiError::internal)?
+                .get(&call_id)
+                .ok_or_else(|| {
+                    UiError::new(
+                        "CALL_ENGINE_UNAVAILABLE",
+                        "call engine is no longer available",
+                    )
+                })?
+                .send(EngineCommand::Signaling(data))
+                .map_err(UiError::internal)?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "voip-engine-api"))]
+        {
+            let _ = data;
+            Ok(false)
+        }
     }
 
     pub fn fail_call(
@@ -1404,12 +1403,7 @@ mod tests {
     #[test]
     fn signaling_is_forwarded_as_opaque_bytes_only_for_known_calls() {
         let manager = VoiceCallManager::default();
-        assert!(
-            manager
-                .signaling_event(42, vec![0, 1, 255])
-                .unwrap()
-                .is_none()
-        );
+        assert!(!manager.signaling_event(42, vec![0, 1, 255]).unwrap());
         let mut active = incoming(VoiceCallState::Active);
         active.key = Some([0; 256]);
         manager.calls.lock().unwrap().insert(42, active);
@@ -1417,17 +1411,11 @@ mod tests {
         let (engine_tx, engine_rx) = std::sync::mpsc::channel();
         #[cfg(feature = "voip-engine-api")]
         manager.engines.lock().unwrap().insert(42, engine_tx);
-        match manager
-            .signaling_event(42, vec![0, 1, 255])
-            .unwrap()
-            .unwrap()
-        {
-            VoiceCallEvent::Signaling { call_id, data } => {
-                assert_eq!(call_id, 42);
-                assert_eq!(data, [0, 1, 255]);
-            }
-            _ => panic!("expected opaque signaling event"),
-        }
+        let delivered = manager.signaling_event(42, vec![0, 1, 255]).unwrap();
+        #[cfg(feature = "voip-engine-api")]
+        assert!(delivered);
+        #[cfg(not(feature = "voip-engine-api"))]
+        assert!(!delivered);
         #[cfg(feature = "voip-engine-api")]
         assert!(
             matches!(engine_rx.recv().unwrap(), EngineCommand::Signaling(data) if data == [0, 1, 255])
