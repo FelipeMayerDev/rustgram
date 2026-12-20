@@ -2214,6 +2214,12 @@ pub struct PeerInfo {
     /// messages. None means the peer type did not expose enough data.
     #[serde(default)]
     pub can_pin_messages: Option<bool>,
+    /// Slow mode interval; None when off or the account is exempt (admin/creator).
+    #[serde(default)]
+    pub slowmode_seconds: Option<i32>,
+    /// Unix time when the next message may be sent (Telegram's ChannelFull).
+    #[serde(default)]
+    pub slowmode_next_send_date: Option<i32>,
     pub verified: bool,
     /// Shared media, files and links in the chat, non-zero counts only.
     pub media: Vec<MediaCount>,
@@ -2390,6 +2396,8 @@ async fn peer_info_impl(
                 ChatFull::ChannelFull(channel) => {
                     extra.muted = is_muted(&channel.notify_settings);
                     extra.invite_link = invite_link(channel.exported_invite);
+                    extra.slowmode_seconds = channel.slowmode_seconds;
+                    extra.slowmode_next_send_date = channel.slowmode_next_send_date;
                     (channel.about, members_or_listed(channel.participants_count, reply_members))
                 }
                 ChatFull::Full(chat) => (chat.about, reply_members),
@@ -2429,6 +2437,16 @@ async fn peer_info_impl(
         Err(_) => Vec::new(),
     };
 
+    let can_manage = match &peer {
+        Peer::Group(group) => match &group.raw {
+            tl::enums::Chat::Chat(raw) => raw.creator || raw.admin_rights.is_some(),
+            tl::enums::Chat::Channel(raw) => raw.creator || raw.admin_rights.is_some(),
+            _ => false,
+        },
+        Peer::Channel(channel) => channel.raw.creator || channel.raw.admin_rights.is_some(),
+        _ => false,
+    };
+
     Ok(PeerInfo {
         id: peer_id,
         kind: summary.kind,
@@ -2444,16 +2462,10 @@ async fn peer_info_impl(
         common_chats: extra.common_chats,
         invite_link: extra.invite_link,
         muted: extra.muted,
-        can_manage: match &peer {
-            Peer::Group(group) => match &group.raw {
-                tl::enums::Chat::Chat(raw) => raw.creator || raw.admin_rights.is_some(),
-                tl::enums::Chat::Channel(raw) => raw.creator || raw.admin_rights.is_some(),
-                _ => false,
-            },
-            Peer::Channel(channel) => channel.raw.creator || channel.raw.admin_rights.is_some(),
-            _ => false,
-        },
+        can_manage,
         can_pin_messages: peer_pin_messages_permission(&peer, unix_now()),
+        slowmode_seconds: extra.slowmode_seconds.filter(|_| !can_manage),
+        slowmode_next_send_date: extra.slowmode_next_send_date.filter(|_| !can_manage),
         verified: summary.verified,
         media,
     })
@@ -2635,6 +2647,8 @@ struct Extra {
     common_chats: Option<i32>,
     invite_link: Option<String>,
     muted: bool,
+    slowmode_seconds: Option<i32>,
+    slowmode_next_send_date: Option<i32>,
 }
 
 /// Basic groups that were upgraded to a supergroup, deleted, or left stay in

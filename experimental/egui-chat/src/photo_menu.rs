@@ -28,6 +28,8 @@ pub enum Action {
     /// Copy the text with its typing-shortcut markers rebuilt, so pasting it
     /// back into the composer keeps the formatting.
     CopyFormatted,
+    /// tdesktop's "Translate": messages.translateText into the UI language.
+    Translate,
     /// Delete only for this account.
     Delete,
     /// Delete for everyone (own messages outside channels).
@@ -64,6 +66,7 @@ pub struct Options<'a> {
     /// A formatting-aware copy makes sense (the text carries markers the
     /// composer's shortcuts round-trip).
     pub copy_formatted: bool,
+    pub translate: bool,
     /// Delete for this account is allowed.
     pub delete: bool,
     /// Delete for everyone is allowed (own messages outside channels).
@@ -307,6 +310,10 @@ pub fn show(response: &Response, options: Options<'_>, force_open: bool) -> Opti
                 } else {
                     copy_items_v1(ui, response.id, &options, style)
                 };
+            }
+            if options.translate && action.is_none() {
+                action = item(ui, "Traduzir", Icon::Info, false, style)
+                    .then_some(Action::Translate);
             }
             if options.open_url && action.is_none() {
                 action = item(ui, "Abrir link", Icon::Link, false, style)
@@ -1745,6 +1752,7 @@ mod tests {
                             copy_text: false,
                             copy_label: "Copiar texto",
                             copy_formatted: false,
+                            translate: false,
                             delete: false,
                             delete_everyone: false,
                             expand_reactions: false,
@@ -1822,6 +1830,7 @@ mod tests {
                             copy_text: false,
                             copy_label: "Copiar texto",
                             copy_formatted: false,
+                            translate: false,
                             delete: false,
                             delete_everyone: false,
                             expand_reactions: false,
@@ -1932,6 +1941,7 @@ mod tests {
                                 copy_text: false,
                                 copy_label: "Copiar legenda",
                                 copy_formatted: false,
+                                translate: false,
                                 delete: true,
                                 delete_everyone: true,
                                 expand_reactions: false,
@@ -2043,6 +2053,7 @@ mod tests {
                             copy_text: true,
                             copy_label: "Copiar texto",
                             copy_formatted: false,
+                            translate: false,
                             delete: false,
                             delete_everyone: false,
                             expand_reactions: false,
@@ -2129,6 +2140,7 @@ mod tests {
                             copy_text: true,
                             copy_label: "Copiar texto",
                             copy_formatted: false,
+                            translate: false,
                             delete: false,
                             delete_everyone: false,
                             expand_reactions: false,
@@ -2458,6 +2470,7 @@ mod tests {
             copy_text: false,
             copy_label: "Copiar texto",
             copy_formatted: false,
+            translate: false,
             delete: false,
             delete_everyone: false,
             expand_reactions: false,
@@ -2497,6 +2510,23 @@ mod tests {
             assert!(!menu.leaked_down);
             menu.press(&[ArrowDown, Enter]);
             assert!(matches!(menu.action, Some(Action::Reply)), "v2={v2}: focus wraps around");
+        }
+    }
+
+    #[test]
+    fn translate_item_appears_only_when_enabled_and_returns_translate() {
+        for v2 in [false, true] {
+            use egui::Key::{ArrowDown, Enter};
+            // Rows: Reply, Edit, Traduzir, Forward.
+            let mut menu = KeyMenu::new(v2, || Options { translate: true, ..plain_options() });
+            menu.open();
+            menu.press(&[ArrowDown, ArrowDown, ArrowDown, Enter]);
+            assert!(matches!(menu.action, Some(Action::Translate)), "v2={v2}");
+            // Without the flag the third row is Forward again.
+            let mut menu = KeyMenu::new(v2, plain_options);
+            menu.open();
+            menu.press(&[ArrowDown, ArrowDown, ArrowDown, Enter]);
+            assert!(matches!(menu.action, Some(Action::Forward)), "v2={v2}");
         }
     }
 
