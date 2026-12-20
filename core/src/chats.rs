@@ -794,14 +794,18 @@ pub struct GroupMember {
     pub presence: Presence,
 }
 
-pub async fn group_members(tg: &Telegram, peer_id: i64) -> Result<Vec<GroupMember>, UiError> {
+async fn members_filtered(
+    tg: &Telegram,
+    peer_id: i64,
+    admins_only: bool,
+) -> Result<Vec<GroupMember>, UiError> {
     use grammers_client::peer::Role;
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     // grammers' Participant drops the member tags ("rank" on regular and
     // restricted participants); read them from the raw list.
     let mut tags = std::collections::HashMap::new();
-    if peer.id.kind() == PeerKind::Channel {
+    if !admins_only && peer.id.kind() == PeerKind::Channel {
         let request = tl::functions::channels::GetParticipants {
             channel: (&peer).into(),
             filter: tl::enums::ChannelParticipantsFilter::ChannelParticipantsRecent,
@@ -830,6 +834,10 @@ pub async fn group_members(tg: &Telegram, peer_id: i64) -> Result<Vec<GroupMembe
         }
     }
     let mut participants = handles.client.iter_participants(peer);
+    if admins_only {
+        participants = participants
+            .filter(tl::enums::ChannelParticipantsFilter::ChannelParticipantsAdmins);
+    }
     let mut members = Vec::new();
     for _ in 0..100 {
         let Some(participant) = participants.next().await? else { break };
@@ -854,8 +862,20 @@ pub async fn group_members(tg: &Telegram, peer_id: i64) -> Result<Vec<GroupMembe
             presence: presence(participant.user.status()),
         });
     }
+    if admins_only {
+        members.retain(|member| member.administrator);
+    }
     members.sort_by_key(|member| (!member.creator, !member.administrator));
     Ok(members)
+}
+
+pub async fn group_members(tg: &Telegram, peer_id: i64) -> Result<Vec<GroupMember>, UiError> {
+    members_filtered(tg, peer_id, false).await
+}
+
+/// channels.getParticipants(channelParticipantsAdmins); basic groups filter their full list.
+pub async fn group_admins(tg: &Telegram, peer_id: i64) -> Result<Vec<GroupMember>, UiError> {
+    members_filtered(tg, peer_id, true).await
 }
 
 /// Turns notifications for a chat off for good, or back on.
