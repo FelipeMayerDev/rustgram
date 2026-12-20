@@ -7,6 +7,10 @@
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+/// Ordered protocol versions returned by this pin's
+/// `InstanceV2ReferenceImpl::GetVersions()`.
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] = ["10.0.0", "11.0.0"];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackendStatus {
     pub available: bool,
@@ -33,7 +37,7 @@ pub fn backend_status() -> BackendStatus {
     {
         BackendStatus {
             available: false,
-            reason: Some("official tgcalls Linux bridge was not compiled".into()),
+            reason: Some("official tgcalls native bridge was not compiled".into()),
         }
     }
 }
@@ -159,12 +163,20 @@ impl VoiceEngine {
             .expect("event receiver can only be taken once")
     }
 
-    pub fn start(&mut self, config: CallConfig) -> Result<(), EngineError> {
+    pub fn start(&mut self, mut config: CallConfig) -> Result<(), EngineError> {
+        let result = self.start_inner(&config);
+        zeroize::Zeroize::zeroize(&mut config.encryption_key);
+        result
+    }
+
+    fn start_inner(&mut self, config: &CallConfig) -> Result<(), EngineError> {
         if self.started {
             return Err(EngineError::AlreadyStarted);
         }
-        if config.version.is_empty() {
-            return Err(EngineError::InvalidConfig("version must not be empty"));
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&config.version.as_str()) {
+            return Err(EngineError::InvalidConfig(
+                "version is not supported by this tgcalls build",
+            ));
         }
         #[cfg(all(
             feature = "native-tgcalls",
