@@ -2952,6 +2952,8 @@ pub(crate) enum Request {
     Contacts,
     BlockedUsers,
     UnblockUser(i64),
+    // Chat-menu parity: block/unblock from a chat row, header or profile.
+    SetBlocked { peer: i64, blocked: bool },
     PrivacySetting(privacy::PrivacyKey),
     SavePrivacy {
         key: privacy::PrivacyKey,
@@ -3656,6 +3658,44 @@ fn schedule_calendar(ui: &mut Ui, schedule: &mut ScheduleDialog, theme: &crate::
 enum ChatListAction {
     ClearHistory,
     DeleteChat,
+    Block,
+    Unblock,
+}
+
+#[derive(Clone, Copy)]
+enum ChatMenuPick {
+    Block(bool),
+    Report,
+    ToggleFolder(i32),
+    NewFolder,
+}
+
+/// The folder with `peer` added to or removed from its always-included chats.
+// ponytail: the checkmark tracks the include list only, not chats matched by type flags.
+fn folder_with_peer_toggled(folder: &Folder, peer: i64) -> Folder {
+    let mut folder = folder.clone();
+    if let Some(i) = folder.include.iter().position(|id| *id == peer) {
+        folder.include.remove(i);
+    } else {
+        folder.include.push(peer);
+        folder.exclude.retain(|id| *id != peer);
+    }
+    folder
+}
+
+fn chat_action_request(c: &ChatActionConfirmation) -> Request {
+    match c.action {
+        ChatListAction::ClearHistory => Request::ClearHistory(c.peer),
+        ChatListAction::DeleteChat => Request::DeleteChat(c.peer),
+        ChatListAction::Block => Request::SetBlocked {
+            peer: c.peer,
+            blocked: true,
+        },
+        ChatListAction::Unblock => Request::SetBlocked {
+            peer: c.peer,
+            blocked: false,
+        },
+    }
 }
 
 /// What a refused send was trying to deliver, so the "!" click can retry it
@@ -3780,6 +3820,8 @@ pub(crate) enum Update {
     Contacts(Result<Vec<actions::Contact>, String>),
     BlockedUsers(Result<Vec<online::BlockedUser>, String>),
     UnblockedUser(i64, Result<(), String>),
+    // Chat-menu parity: result of a confirmed block or unblock.
+    BlockedPeer(i64, bool, Result<(), String>),
     PrivacySetting(
         privacy::PrivacyKey,
         Result<privacy::PrivacySetting, String>,
@@ -7175,6 +7217,7 @@ fn worker(
                 Request::Contacts
                 | Request::BlockedUsers
                 | Request::UnblockUser(_)
+                | Request::SetBlocked { .. }
                 | Request::PrivacySetting(_)
                 | Request::SavePrivacy { .. }
                 | Request::Sessions
@@ -8090,6 +8133,11 @@ fn online_worker(
                     .block_on(online::unblock_user(&telegram, peer))
                     .map_err(live_error);
                 sink.publish(Update::UnblockedUser(peer, result));
+            }
+            // Chat-menu parity: keep block actions beside the existing unblock worker.
+            Request::SetBlocked { peer, blocked } => {
+                let result = runtime.block_on(online::set_user_blocked(&telegram, peer, blocked)).map_err(live_error);
+                sink.publish(Update::BlockedPeer(peer, blocked, result));
             }
             Request::PrivacySetting(key) => {
                 let result = runtime
@@ -11367,6 +11415,40 @@ fn dialog_notification_menu(
             mute_until,
         });
     }
+}
+
+/// tdesktop's "Adicionar à pasta", "Denunciar" and "Bloquear usuário" rows.
+fn dialog_parity_menu(items: &mut crate::widgets::Menu, row: &DialogRow, folders: &[Folder],
+                      blocked: bool, connected: bool) -> Option<ChatMenuPick> {
+    if row.kind == "saved" {
+        return None;
+    }
+    let mut pick = None;
+    items.submenu(Icon::Folder, "Adicionar à pasta", |choices| {
+        for folder in folders.iter().filter(|f| f.editable) {
+            let label = if folder.include.contains(&row.id) {
+                format!("✓ {}", folder.title)
+            } else {
+                folder.title.clone()
+            };
+            if choices.choice_enabled(&label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
+                pick = Some(ChatMenuPick::ToggleFolder(folder.id));
+            }
+        }
+        if choices.choice_enabled("Nova pasta", true, "") {
+            pick = Some(ChatMenuPick::NewFolder);
+        }
+    });
+    if items.item_enabled(Icon::Report, "Denunciar", connected, OFFLINE_CHAT_ACTIONS_HINT) {
+        pick = Some(ChatMenuPick::Report);
+    }
+    if row.kind == "user" {
+        let label = if blocked { "Desbloquear usuário" } else { "Bloquear usuário" };
+        if items.item_enabled(Icon::Lock, label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
+            pick = Some(ChatMenuPick::Block(!blocked));
+        }
+    }
+    pick
 }
 
 fn mute_until_after(seconds: u64) -> i32 {
@@ -14985,6 +15067,7 @@ impl CacheChat {
                     can_manage: false,
                     can_pin_messages: Some(false),
                     verified: false,
+                    blocked: false,
                     media: Vec::new(),
                 },
             );
@@ -15387,6 +15470,7 @@ impl CacheChat {
                     can_manage: false,
                     can_pin_messages: None,
                     verified: true,
+                    blocked: false,
                     media: Vec::new(),
                 },
             );
@@ -16478,6 +16562,45 @@ impl CacheChat {
         }
         self.folder_editor = Some(FolderEditor::new(existing));
         self.folder_save_pending = false;
+    }
+
+    fn peer_blocked(&self, peer: i64) -> bool {
+        self.peer_info.get(&peer).is_some_and(|info| info.blocked)
+            || self.blocked_users.iter().any(|user| user.id == peer)
+    }
+
+    fn apply_chat_menu_pick(&mut self, peer: i64, pick: ChatMenuPick) {
+        match pick {
+            ChatMenuPick::Block(block) => {
+                let Some(dialog) = self.dialogs.iter().find(|d| d.id == peer) else { return };
+                self.confirm_chat_action = Some(ChatActionConfirmation {
+                    peer, title: dialog_title(dialog).to_owned(), kind: dialog.kind.clone(),
+                    action: if block { ChatListAction::Block } else { ChatListAction::Unblock },
+                });
+                self.confirm_chat_action_pending = true;
+            }
+            ChatMenuPick::Report => self.start_report((peer, 0)),
+            ChatMenuPick::ToggleFolder(id) => {
+                let Some(folder) = self.folders.iter().find(|f| f.id == id) else { return };
+                let folder = folder_with_peer_toggled(folder, peer);
+                if self.request.send(Request::SaveFolder(folder)).is_ok() {
+                    self.folder_save_pending = true;
+                } else {
+                    self.notify("Não foi possível salvar a pasta.");
+                }
+            }
+            ChatMenuPick::NewFolder => {
+                self.open_folder_editor(None);
+                if let Some(editor) = self.folder_editor.as_mut() { editor.folder.include.push(peer); }
+            }
+        }
+    }
+
+    fn start_report(&mut self, key: MediaKey) {
+        self.report_flow += 1;
+        self.report = Some(Report { key, flow: self.report_flow, waiting: false, step: None,
+            choice: None, comment: String::new(), error: None });
+        self.report_step(Vec::new(), String::new());
     }
 
     fn open(&mut self, peer: i64) {
@@ -18911,6 +19034,22 @@ impl CacheChat {
                         Err(error) => self.blocked_users_error = Some(error),
                     }
                 }
+                // Chat-menu parity: update cached blocked state after Telegram confirms it.
+                Update::BlockedPeer(peer, blocked, result) => match result {
+                    Ok(()) => {
+        if let Some(info) = self.peer_info.get_mut(&peer) {
+            info.blocked = blocked;
+        }
+                        self.blocked_users.retain(|user| user.id != peer);
+                        if blocked {
+                            let title = self.dialogs.iter().find(|d| d.id == peer)
+                                .map(|d| dialog_title(d).to_owned()).unwrap_or_default();
+                            self.blocked_users.push(online::BlockedUser { id: peer, title, username: None });
+                        }
+                        self.notify(if blocked { "Usuário bloqueado" } else { "Usuário desbloqueado" });
+                    }
+                    Err(error) => self.notify(error),
+                },
                 Update::PrivacySetting(key, result) => {
                     self.privacy_rules_pending
                         .retain(|pending| *pending != key);
@@ -18984,6 +19123,8 @@ impl CacheChat {
                         Err(error) => {
                             if let Some(editor) = self.folder_editor.as_mut() {
                                 editor.error = Some(error);
+                            } else {
+                                self.notify(error);
                             }
                         }
                     }
@@ -21181,19 +21322,7 @@ impl CacheChat {
                     self.open(user);
                 }
             }
-            Action::Report => {
-                self.report_flow += 1;
-                self.report = Some(Report {
-                    key,
-                    flow: self.report_flow,
-                    waiting: false,
-                    step: None,
-                    choice: None,
-                    comment: String::new(),
-                    error: None,
-                });
-                self.report_step(Vec::new(), String::new());
-            }
+            Action::Report => self.start_report(key),
             Action::Select => {
                 self.selection.insert(row.id);
                 self.selection_anchor = Some(row.id);
@@ -26586,7 +26715,7 @@ impl CacheChat {
         };
         let modal = egui::Modal::new(egui::Id::unique("report_message")).show(ctx, |ui| {
             ui.set_width(310.0);
-            ui.heading("Denunciar mensagem");
+            ui.heading(if report.key.1 == 0 { "Denunciar" } else { "Denunciar mensagem" });
             if let Some(error) = &report.error {
                 ui.colored_label(Color32::LIGHT_RED, error);
             }
@@ -31241,10 +31370,9 @@ impl CacheChat {
         let Some(confirmation) = self.confirm_chat_action.clone() else {
             return;
         };
-        let peer = confirmation.peer;
-        let (heading, description, confirm_label) = match confirmation.action {
+        let (heading, description, confirm_label): (String, String, &str) = match confirmation.action {
             ChatListAction::ClearHistory => (
-                "Limpar histórico?",
+                "Limpar histórico?".into(),
                 format!(
                     "Todas as mensagens de “{}” serão removidas do seu histórico.",
                     confirmation.title
@@ -31253,7 +31381,7 @@ impl CacheChat {
             ),
             ChatListAction::DeleteChat => match confirmation.kind.as_str() {
                 "group" | "supergroup" => (
-                    "Sair do grupo?",
+                    "Sair do grupo?".into(),
                     format!(
                         "Você sairá de “{}” e ela será removida da sua lista.",
                         confirmation.title
@@ -31261,7 +31389,7 @@ impl CacheChat {
                     "Sair do grupo",
                 ),
                 "channel" => (
-                    "Sair do canal?",
+                    "Sair do canal?".into(),
                     format!(
                         "Você sairá de “{}” e ele será removido da sua lista.",
                         confirmation.title
@@ -31269,7 +31397,7 @@ impl CacheChat {
                     "Sair do canal",
                 ),
                 _ => (
-                    "Excluir conversa?",
+                    "Excluir conversa?".into(),
                     format!(
                         "“{}” será removida da sua lista de conversas.",
                         confirmation.title
@@ -31277,13 +31405,23 @@ impl CacheChat {
                     "Excluir conversa",
                 ),
             },
+            ChatListAction::Block => (
+                format!("Bloquear {}?", confirmation.title),
+                format!("Deseja impedir {} de enviar mensagens e ligar para você no Telegram?", confirmation.title),
+                "Bloquear",
+            ),
+            ChatListAction::Unblock => (
+                format!("Desbloquear {}?", confirmation.title),
+                format!("{} poderá enviar mensagens e ligar para você novamente.", confirmation.title),
+                "Desbloquear",
+            ),
         };
         let fixture = self.chat_context_actions_fixture || self.chat_confirmation_fixture;
         let response = crate::confirmation_dialog::show(
             ctx,
             "confirm_chat_context_action",
             crate::confirmation_dialog::ConfirmationDialog {
-                title: heading,
+                title: &heading,
                 description: &description,
                 warning: None,
                 note: fixture.then_some(
@@ -31293,16 +31431,13 @@ impl CacheChat {
                 cancel_label: "Cancelar",
                 confirm_label,
                 confirm_enabled: self.live && self.connected && !fixture,
-                destructive: true,
+                destructive: !matches!(confirmation.action, ChatListAction::Unblock),
             },
         );
         match response {
             crate::confirmation_dialog::Response::Open => {}
             crate::confirmation_dialog::Response::Confirmed => {
-                let request = match confirmation.action {
-                    ChatListAction::ClearHistory => Request::ClearHistory(peer),
-                    ChatListAction::DeleteChat => Request::DeleteChat(peer),
-                };
+                let request = chat_action_request(&confirmation);
                 if self.request.send(request).is_err() {
                     self.notify("Não foi possível iniciar esta ação.");
                 }
@@ -32782,6 +32917,7 @@ impl CacheChat {
         let mut wanted_previews: Vec<MediaKey> = Vec::new();
         let mut open = None;
         let mut chat_action_confirmation = None;
+        let mut chat_menu_pick: Option<(i64, ChatMenuPick)> = None;
         let open_fixture_context_menu =
             (self.chat_context_actions_fixture || self.mute_durations_fixture)
             && self.chat_context_menu_preview_pending;
@@ -33274,6 +33410,7 @@ impl CacheChat {
                             let show_actions = self.live || connected || context_preview;
                             let mute_preview = self.mute_durations_fixture;
                             let context_peer = row.id;
+                            let context_blocked = self.peer_blocked(row.id);
                             let context_title = dialog_title(row);
                             let context_kind = row.kind.as_str();
                             let preview_context_menu = open_fixture_context_menu
@@ -33328,6 +33465,9 @@ impl CacheChat {
                                 if show_actions || mute_preview {
                                     dialog_notification_menu(items, row, connected, &self.request);
                                 }
+                                if show_actions && let Some(pick) = dialog_parity_menu(items, row, &self.folders, context_blocked, connected) {
+                                    chat_menu_pick = Some((context_peer, pick));
+                                }
                                 if connected || context_preview {
                                     items.separator();
                                     if context_kind != "channel"
@@ -33379,6 +33519,7 @@ impl CacheChat {
             self.confirm_chat_action = Some(confirmation);
             self.confirm_chat_action_pending = true;
         }
+        if let Some((peer, pick)) = chat_menu_pick { self.apply_chat_menu_pick(peer, pick); }
         if let Some(peer) = open {
             self.open(peer);
         }
@@ -34131,6 +34272,7 @@ impl CacheChat {
         let mut wanted_previews: Vec<MediaKey> = Vec::new();
         let mut open = None;
         let mut chat_action_confirmation = None;
+        let mut chat_menu_pick: Option<(i64, ChatMenuPick)> = None;
         let open_fixture_context_menu =
             (self.chat_context_actions_fixture || self.mute_durations_fixture)
             && self.chat_context_menu_preview_pending;
@@ -34623,6 +34765,7 @@ impl CacheChat {
                         let show_actions = self.live || connected || context_preview;
                         let mute_preview = self.mute_durations_fixture;
                         let context_peer = row.id;
+                        let context_blocked = self.peer_blocked(row.id);
                         let context_title = dialog_title(row);
                         let context_kind = row.kind.as_str();
                         let preview_context_menu = open_fixture_context_menu
@@ -34677,6 +34820,9 @@ impl CacheChat {
                             if show_actions || mute_preview {
                                 dialog_notification_menu(items, row, connected, &self.request);
                             }
+                            if show_actions && let Some(pick) = dialog_parity_menu(items, row, &self.folders, context_blocked, connected) {
+                                chat_menu_pick = Some((context_peer, pick));
+                            }
                             if connected || context_preview {
                                 items.separator();
                                 if context_kind != "channel"
@@ -34722,6 +34868,7 @@ impl CacheChat {
             self.confirm_chat_action = Some(confirmation);
             self.confirm_chat_action_pending = true;
         }
+        if let Some((peer, pick)) = chat_menu_pick { self.apply_chat_menu_pick(peer, pick); }
         if let Some(peer) = open {
             self.open(peer);
         }
@@ -34922,6 +35069,30 @@ impl CacheChat {
                 }
             }
         });
+        let mut pick = None;
+        if dialog.kind != "saved" {
+            ui.menu_button("Adicionar à pasta", |ui| {
+                for folder in self.folders.iter().filter(|f| f.editable) {
+                    let checked = folder.include.contains(&dialog.id);
+                    let row = ui.push_id(folder.id, |ui| drawer_row(ui, "cm-folder", Icon::Folder, &folder.title,
+                        connected, checked.then_some("✓"), false, 1.0, None)).inner;
+                    if row.clicked() { pick = Some(ChatMenuPick::ToggleFolder(folder.id)); ui.close(); }
+                }
+                if drawer_row(ui, "cm-folder-new", Icon::Folder, "Nova pasta", true, None, false, 1.0, None).clicked() {
+                    pick = Some(ChatMenuPick::NewFolder); ui.close();
+                }
+            });
+            if drawer_row(ui, "cm-report", Icon::Report, "Denunciar", connected, None, false, 1.0, None).clicked() {
+                pick = Some(ChatMenuPick::Report); ui.close();
+            }
+            if dialog.kind == "user" {
+                let blocked = self.peer_blocked(dialog.id);
+                let label = if blocked { "Desbloquear usuário" } else { "Bloquear usuário" };
+                if drawer_row(ui, "cm-block", Icon::Lock, label, connected, None, !blocked, 1.0, None).clicked() {
+                    pick = Some(ChatMenuPick::Block(!blocked)); ui.close();
+                }
+            }
+        }
         ui.separator();
         if dialog.kind != "channel" {
             let clear = drawer_row(
@@ -34993,6 +35164,7 @@ impl CacheChat {
                 ui.close();
             }
         }
+        if let Some(pick) = pick { self.apply_chat_menu_pick(dialog.id, pick); }
         confirmation
     }
 
@@ -42947,6 +43119,7 @@ mod tests {
                     can_manage: false,
                     can_pin_messages: None,
                     verified: false,
+                    blocked: false,
                     media: Vec::new(),
                 },
             );
@@ -43107,6 +43280,7 @@ mod tests {
             can_manage: false,
             can_pin_messages: None,
             verified: false,
+            blocked: false,
             media: Vec::new(),
         }
     }
@@ -45766,6 +45940,72 @@ mod tests {
             let menu = list.open_menu();
             assert!(painted(&menu, "Limpar histórico").is_some(), "v2={v2}: menu not open");
             assert!(painted(&menu, "Silenciar por").is_none() && painted(&menu, "Ativar som").is_none());
+        }
+    }
+
+    #[test]
+    fn chat_list_menu_shows_parity_items_by_peer_kind() {
+        for v2 in [false, true] {
+            for (kind, block) in [("user", true), ("group", false), ("supergroup", false), ("channel", false), ("saved", false)] {
+                let mut list = ChatListMenuDriver::new(v2, true);
+                list.app.dialogs[0].kind = kind.to_owned();
+                let menu = list.open_menu();
+                let saved = kind == "saved";
+                assert_eq!(painted(&menu, "Adicionar à pasta").is_some(), !saved, "v2={v2} {kind}");
+                assert_eq!(painted(&menu, "Denunciar").is_some(), !saved, "v2={v2} {kind}");
+                assert_eq!(painted(&menu, "Bloquear usuário").is_some(), block, "v2={v2} {kind}");
+            }
+            let mut list = ChatListMenuDriver::new(v2, true);
+            list.app.dialogs[0].kind = "user".into();
+            let peer = list.app.dialogs[0].id;
+            list.app.blocked_users.push(online::BlockedUser { id: peer, title: String::new(), username: None });
+            assert!(painted(&list.open_menu(), "Desbloquear usuário").is_some(), "v2={v2}");
+        }
+    }
+
+    #[test]
+    fn chat_list_block_sends_request_only_after_confirmation() {
+        for v2 in [false, true] {
+            let mut list = ChatListMenuDriver::new(v2, true);
+            list.app.dialogs[0].kind = "user".into();
+            let peer = list.app.dialogs[0].id;
+            let menu = list.open_menu();
+            let block = painted(&menu, "Bloquear usuário").expect("block row");
+            list.hover(block);
+            list.click(block, egui::PointerButton::Primary);
+            assert!(list.requests.try_iter().next().is_none(), "v2={v2}: block must wait for confirmation");
+            let confirmation = list.app.confirm_chat_action.clone().expect("confirmation");
+            assert!(matches!(confirmation.action, ChatListAction::Block));
+            assert!(matches!(chat_action_request(&confirmation),
+                Request::SetBlocked { peer: p, blocked: true } if p == peer));
+        }
+    }
+
+    #[test]
+    fn chat_list_add_to_folder_toggles_include_and_saves() {
+        for v2 in [false, true] {
+            let mut list = ChatListMenuDriver::new(v2, true);
+            let peer = list.app.dialogs[0].id;
+            let mut folder = FolderEditor::new(None).folder;
+            folder.id = 5;
+            folder.title = "Trabalho".into();
+            folder.exclude = vec![peer];
+            list.app.folders = vec![folder];
+            for (label, included) in [("Trabalho", true), ("✓ Trabalho", false)] {
+                let menu = list.open_menu();
+                let sub = list.hover(painted(&menu, "Adicionar à pasta").expect("folder submenu"));
+                let row = sub.iter().rev().find(|(text, _)| text == label).map(|(_, pos)| *pos)
+                    .unwrap_or_else(|| panic!("v2={v2}: {label}"));
+                list.hover(row);
+                list.click(row, egui::PointerButton::Primary);
+                let saved: Vec<Folder> = list.requests.try_iter()
+                    .filter_map(|r| match r { Request::SaveFolder(f) => Some(f), _ => None }).collect();
+                assert_eq!(saved.len(), 1, "v2={v2}: {label}");
+                assert_eq!(saved[0].id, 5);
+                assert_eq!(saved[0].include.contains(&peer), included, "v2={v2}: {label}");
+                assert!(!saved[0].exclude.contains(&peer), "v2={v2}: adding must drop the exclusion");
+                list.app.folders = saved; // stands in for Update::FolderSaved
+            }
         }
     }
 

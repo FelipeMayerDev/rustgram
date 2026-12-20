@@ -298,6 +298,7 @@ pub enum ReportStep {
 }
 
 /// An empty option starts the flow. Later calls pass the selected option back unchanged.
+/// `message_id` 0 reports the whole chat, like tdesktop's peer report.
 pub async fn report_message(
     tg: &Telegram,
     peer_id: i64,
@@ -311,7 +312,11 @@ pub async fn report_message(
         .client
         .invoke(&tl::functions::messages::Report {
             peer: peer.into(),
-            id: vec![message_id],
+            id: if message_id == 0 {
+                Vec::new()
+            } else {
+                vec![message_id]
+            },
             option,
             message: comment,
         })
