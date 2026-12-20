@@ -4,6 +4,11 @@
 #include <modules/audio_device/include/audio_device.h>
 #include <tgcalls/v2/InstanceV2ReferenceImpl.h>
 
+#if defined(_WIN32)
+#include <modules/audio_device/include/audio_device_factory.h>
+#include <rtc_base/win/scoped_com_initializer.h>
+#endif
+
 #include <array>
 #include <condition_variable>
 #include <cstring>
@@ -13,6 +18,10 @@
 #include <vector>
 
 namespace {
+#if defined(_WIN32)
+thread_local std::unique_ptr<webrtc::ScopedCOMInitializer> com_initializer;
+#endif
+
 std::string str(const std::uint8_t *data, std::size_t size) {
     return std::string(reinterpret_cast<const char *>(data), size);
 }
@@ -94,16 +103,25 @@ extern "C" int tg_engine_start(void *handle, const std::uint8_t *key, bool outgo
     try {
         auto key_bytes = std::make_shared<std::array<std::uint8_t, tgcalls::EncryptionKey::kSize>>();
         std::memcpy(key_bytes->data(), key, key_bytes->size());
-        tgcalls::Descriptor descriptor;
-        descriptor.version = str(version, version_len);
+        tgcalls::Descriptor descriptor{
+            .version = str(version, version_len),
+            .encryptionKey = tgcalls::EncryptionKey(key_bytes, outgoing),
+        };
         descriptor.endpoints = std::move(bridge->endpoints);
         descriptor.rtcServers = std::move(bridge->servers);
-        descriptor.encryptionKey = tgcalls::EncryptionKey(key_bytes, outgoing);
         descriptor.config.enableP2P = enable_p2p;
         descriptor.config.allowTCP = true;
         descriptor.initialNetworkType = tgcalls::NetworkType::Ethernet;
         descriptor.createAudioDeviceModule = [](webrtc::TaskQueueFactory *factory) {
+#if defined(_WIN32)
+            if (!com_initializer) {
+                com_initializer = std::make_unique<webrtc::ScopedCOMInitializer>(webrtc::ScopedCOMInitializer::kMTA);
+            }
+            if (!com_initializer->Succeeded()) return rtc::scoped_refptr<webrtc::AudioDeviceModule>();
+            return webrtc::CreateWindowsCoreAudioAudioDeviceModule(factory);
+#else
             return webrtc::AudioDeviceModule::Create(webrtc::AudioDeviceModule::kLinuxAlsaAudio, factory);
+#endif
         };
         descriptor.stateUpdated = [bridge](tgcalls::State state) { bridge->emit(0, nullptr, 0, state_code(state)); };
         descriptor.audioLevelUpdated = [bridge](float level) { bridge->emit(2, nullptr, 0, 0, level); };

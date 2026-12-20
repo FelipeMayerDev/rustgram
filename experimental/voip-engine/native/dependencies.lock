@@ -1,5 +1,10 @@
-# Official Telegram media engine revision audited for this bridge.
+# Reproducible official tdesktop/tgcalls/WebRTC pair used by the bridge.
+TDESKTOP_RELEASE=v7.4.7
+TDESKTOP_SOURCE_SHA256=b4dd1550e6ee2be4c0e42fa31371752aae9683c3248749cd5006b22e256aa7ea
 TGCALLS_REPOSITORY=https://github.com/TelegramMessenger/tgcalls.git
-TGCALLS_REVISION=eee7f4cc783e13937f0bda8f9a8229027ce79898
-# tgcalls does not publish standalone Linux binaries. It must be built against
-# the matching WebRTC tree and external targets from Telegram Desktop.
+TGCALLS_REVISION=f0bffbb7ba91a4b95136f9bd9354d3eae9226b7a
+TG_OWT_REPOSITORY=https://github.com/desktop-app/tg_owt.git
+TG_OWT_ARCH_PACKAGE=libtg_owt 1:r513.a9d098a-1 x86_64
+TG_OWT_ARCH_PACKAGE_SHA256=15ae2b26b4e8ec869dfb55e9f4ec8f685bb81bc2f01edf1067d7e7e4077a3144
+# The tgcalls gitlink was read from the official tdesktop v7.4.7 tag. The
+# matching Arch tg_owt archive was SHA-256 checked against the extra.db entry.
