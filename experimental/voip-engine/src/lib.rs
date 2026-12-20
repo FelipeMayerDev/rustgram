@@ -1,0 +1,400 @@
+//! Safe Rust boundary for Telegram's official tgcalls 1:1 media engine.
+//!
+//! `native-tgcalls` links the C++ bridge to a tdesktop-compatible WebRTC build.
+//! Without it, construction reports unavailable; the crate never pretends that
+//! a mock or a voice-note recorder is a working call backend.
+
+use std::fmt;
+use std::sync::mpsc::{self, Receiver, Sender};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendStatus {
+    pub available: bool,
+    pub reason: Option<String>,
+}
+
+pub fn backend_status() -> BackendStatus {
+    #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+    {
+        BackendStatus {
+            available: true,
+            reason: None,
+        }
+    }
+    #[cfg(not(all(feature = "native-tgcalls", target_os = "linux")))]
+    {
+        BackendStatus {
+            available: false,
+            reason: Some("official tgcalls Linux bridge was not compiled".into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum EndpointKind {
+    Inet,
+    Lan,
+    UdpRelay,
+    TcpRelay,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub id: i64,
+    pub ipv4: String,
+    pub ipv6: String,
+    pub port: u16,
+    pub kind: EndpointKind,
+    pub peer_tag: [u8; 16],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RtcServer {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub is_turn: bool,
+    pub is_tcp: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallConfig {
+    pub encryption_key: [u8; 256],
+    pub outgoing: bool,
+    pub endpoints: Vec<Endpoint>,
+    pub rtc_servers: Vec<RtcServer>,
+    pub enable_p2p: bool,
+    pub version: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineState {
+    WaitInit,
+    WaitInitAck,
+    Established,
+    Failed,
+    Reconnecting,
+    Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineEvent {
+    State(EngineState),
+    Signaling(Vec<u8>),
+    AudioLevel(f32),
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineError {
+    Unavailable(String),
+    AlreadyStarted,
+    NotStarted,
+    InvalidConfig(&'static str),
+    Native(String),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for EngineError {}
+
+pub struct VoiceEngine {
+    events: Option<Receiver<EngineEvent>>,
+    event_tx: Sender<EngineEvent>,
+    #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+    native: NativeEngine,
+    started: bool,
+}
+
+impl VoiceEngine {
+    pub fn new() -> Result<Self, EngineError> {
+        let status = backend_status();
+        if !status.available {
+            return Err(EngineError::Unavailable(
+                status
+                    .reason
+                    .unwrap_or_else(|| "backend unavailable".into()),
+            ));
+        }
+        let (event_tx, events) = mpsc::channel();
+        #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+        let native = NativeEngine::new(event_tx.clone())?;
+        Ok(Self {
+            events: Some(events),
+            event_tx,
+            #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+            native,
+            started: false,
+        })
+    }
+
+    pub fn take_events(&mut self) -> Receiver<EngineEvent> {
+        self.events
+            .take()
+            .expect("event receiver can only be taken once")
+    }
+
+    pub fn start(&mut self, config: CallConfig) -> Result<(), EngineError> {
+        if self.started {
+            return Err(EngineError::AlreadyStarted);
+        }
+        if config.version.is_empty() {
+            return Err(EngineError::InvalidConfig("version must not be empty"));
+        }
+        #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+        self.native.start(&config)?;
+        self.started = true;
+        let _ = self
+            .event_tx
+            .send(EngineEvent::State(EngineState::WaitInit));
+        Ok(())
+    }
+
+    pub fn send_signaling(&self, data: &[u8]) -> Result<(), EngineError> {
+        if !self.started {
+            return Err(EngineError::NotStarted);
+        }
+        #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+        self.native.send_signaling(data)?;
+        #[cfg(not(all(feature = "native-tgcalls", target_os = "linux")))]
+        let _ = data;
+        Ok(())
+    }
+
+    pub fn set_muted(&self, muted: bool) -> Result<(), EngineError> {
+        if !self.started {
+            return Err(EngineError::NotStarted);
+        }
+        #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+        self.native.set_muted(muted)?;
+        #[cfg(not(all(feature = "native-tgcalls", target_os = "linux")))]
+        let _ = muted;
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), EngineError> {
+        if self.started {
+            #[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+            self.native.shutdown()?;
+            self.started = false;
+            let _ = self.event_tx.send(EngineEvent::State(EngineState::Stopped));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VoiceEngine {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+#[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+mod ffi {
+    use std::ffi::c_void;
+    unsafe extern "C" {
+        pub fn tg_engine_create(
+            callback: extern "C" fn(*mut c_void, i32, *const u8, usize, i32, f32),
+            ctx: *mut c_void,
+        ) -> *mut c_void;
+        pub fn tg_engine_start(
+            handle: *mut c_void,
+            key: *const u8,
+            outgoing: bool,
+            enable_p2p: bool,
+            version: *const u8,
+            version_len: usize,
+        ) -> i32;
+        pub fn tg_engine_add_endpoint(
+            handle: *mut c_void,
+            id: i64,
+            ipv4: *const u8,
+            ipv4_len: usize,
+            ipv6: *const u8,
+            ipv6_len: usize,
+            port: u16,
+            kind: i32,
+            tag: *const u8,
+        ) -> i32;
+        pub fn tg_engine_add_rtc_server(
+            handle: *mut c_void,
+            host: *const u8,
+            host_len: usize,
+            port: u16,
+            user: *const u8,
+            user_len: usize,
+            password: *const u8,
+            password_len: usize,
+            turn: bool,
+            tcp: bool,
+        ) -> i32;
+        pub fn tg_engine_signaling(handle: *mut c_void, data: *const u8, len: usize) -> i32;
+        pub fn tg_engine_mute(handle: *mut c_void, muted: bool) -> i32;
+        pub fn tg_engine_stop(handle: *mut c_void);
+        pub fn tg_engine_destroy(handle: *mut c_void);
+    }
+}
+
+#[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+struct NativeEngine {
+    handle: *mut std::ffi::c_void,
+    context: *mut std::ffi::c_void,
+    _event_tx: Sender<EngineEvent>,
+}
+
+#[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+impl NativeEngine {
+    fn new(event_tx: Sender<EngineEvent>) -> Result<Self, EngineError> {
+        use std::ffi::c_void;
+        let ctx = Box::into_raw(Box::new(event_tx.clone())).cast::<c_void>();
+        let handle = unsafe { ffi::tg_engine_create(native_event, ctx) };
+        if handle.is_null() {
+            unsafe {
+                drop(Box::from_raw(ctx.cast::<Sender<EngineEvent>>()));
+            }
+            return Err(EngineError::Native(
+                "tgcalls instance allocation failed".into(),
+            ));
+        }
+        Ok(Self {
+            handle,
+            context: ctx,
+            _event_tx: event_tx,
+        })
+    }
+    fn start(&self, config: &CallConfig) -> Result<(), EngineError> {
+        for endpoint in &config.endpoints {
+            let code = unsafe {
+                ffi::tg_engine_add_endpoint(
+                    self.handle,
+                    endpoint.id,
+                    endpoint.ipv4.as_ptr(),
+                    endpoint.ipv4.len(),
+                    endpoint.ipv6.as_ptr(),
+                    endpoint.ipv6.len(),
+                    endpoint.port,
+                    endpoint.kind as i32,
+                    endpoint.peer_tag.as_ptr(),
+                )
+            };
+            if code != 0 {
+                return Err(EngineError::Native(format!("endpoint rejected: {code}")));
+            }
+        }
+        for server in &config.rtc_servers {
+            let code = unsafe {
+                ffi::tg_engine_add_rtc_server(
+                    self.handle,
+                    server.host.as_ptr(),
+                    server.host.len(),
+                    server.port,
+                    server.username.as_ptr(),
+                    server.username.len(),
+                    server.password.as_ptr(),
+                    server.password.len(),
+                    server.is_turn,
+                    server.is_tcp,
+                )
+            };
+            if code != 0 {
+                return Err(EngineError::Native(format!("RTC server rejected: {code}")));
+            }
+        }
+        let code = unsafe {
+            ffi::tg_engine_start(
+                self.handle,
+                config.encryption_key.as_ptr(),
+                config.outgoing,
+                config.enable_p2p,
+                config.version.as_ptr(),
+                config.version.len(),
+            )
+        };
+        if code != 0 {
+            return Err(EngineError::Native(format!("start failed: {code}")));
+        }
+        Ok(())
+    }
+    fn send_signaling(&self, data: &[u8]) -> Result<(), EngineError> {
+        native_result(unsafe { ffi::tg_engine_signaling(self.handle, data.as_ptr(), data.len()) })
+    }
+    fn set_muted(&self, muted: bool) -> Result<(), EngineError> {
+        native_result(unsafe { ffi::tg_engine_mute(self.handle, muted) })
+    }
+    fn shutdown(&self) -> Result<(), EngineError> {
+        unsafe { ffi::tg_engine_stop(self.handle) };
+        Ok(())
+    }
+}
+#[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+impl Drop for NativeEngine {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::tg_engine_destroy(self.handle);
+            drop(Box::from_raw(self.context.cast::<Sender<EngineEvent>>()));
+        }
+    }
+}
+#[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+fn native_result(code: i32) -> Result<(), EngineError> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(EngineError::Native(format!(
+            "tgcalls operation failed: {code}"
+        )))
+    }
+}
+#[cfg(all(feature = "native-tgcalls", target_os = "linux"))]
+extern "C" fn native_event(
+    ctx: *mut std::ffi::c_void,
+    kind: i32,
+    data: *const u8,
+    len: usize,
+    state: i32,
+    level: f32,
+) {
+    let sender = unsafe { &*ctx.cast::<Sender<EngineEvent>>() };
+    let event = match kind {
+        0 => EngineEvent::State(match state {
+            0 => EngineState::WaitInit,
+            1 => EngineState::WaitInitAck,
+            2 => EngineState::Established,
+            3 => EngineState::Failed,
+            _ => EngineState::Reconnecting,
+        }),
+        1 => EngineEvent::Signaling(if len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(data, len).to_vec() }
+        }),
+        2 => EngineEvent::AudioLevel(level),
+        _ => EngineEvent::Error("unknown tgcalls callback".into()),
+    };
+    let _ = sender.send(event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unbuilt_native_backend_is_reported_unavailable() {
+        assert!(!backend_status().available);
+        assert!(matches!(
+            VoiceEngine::new(),
+            Err(EngineError::Unavailable(_))
+        ));
+    }
+    #[test]
+    fn endpoint_kind_codes_stay_stable() {
+        assert_eq!(EndpointKind::Inet as i32, 0);
+        assert_eq!(EndpointKind::Lan as i32, 1);
+        assert_eq!(EndpointKind::UdpRelay as i32, 2);
+        assert_eq!(EndpointKind::TcpRelay as i32, 3);
+    }
+}
