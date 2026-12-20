@@ -2598,7 +2598,7 @@ mod tests {
         menu.frame(vec![egui::Event::PointerMoved(copy)]);
         let _ = menu.frame(vec![]);
         let output = menu.frame(vec![]);
-        let surface = theme::current(&menu.ctx).photo_menu.background.to_opaque().gamma_multiply(0.85);
+        let surface = theme::current(&menu.ctx).photo_menu.background.to_opaque();
         let backgrounds: Vec<_> = output.shapes.iter().filter_map(|s| {
             let egui::Shape::Vec(layers) = &s.shape else { return None };
             let egui::Shape::Rect(rect) = layers.last()? else { return None };

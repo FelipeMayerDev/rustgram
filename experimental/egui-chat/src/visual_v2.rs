@@ -365,17 +365,17 @@ fn gradient_at(stops: &[(f32, Color32)], f: f32) -> Color32 {
 /// ponytail: only the wallpaper is blurred; messages scrolling under the
 /// header/composer stay sharp behind the glass. Upgrade: render-to-texture blur.
 pub fn glass_shapes(ctx: &egui::Context, rect: Rect, radius: f32) -> Vec<egui::Shape> {
-    glass_layers(ctx, rect, radius, 1.0, glass_fill(crate::theme::night(ctx)))
+    glass_layers(ctx, rect, radius, glass_fill(crate::theme::night(ctx)))
 }
 
-/// Leave a little of the content visible under the wallpaper, then tint it
-/// with the same theme surface the menu text was chosen against.
+/// Opaque, like tdesktop's popup menus: a see-through menu let the message
+/// text underneath bleed into its items.
 pub fn menu_glass_shapes(ctx: &egui::Context, rect: Rect, radius: f32) -> Vec<egui::Shape> {
     let surface = crate::theme::current(ctx).photo_menu.background.to_opaque();
-    glass_layers(ctx, rect, radius, 0.35, surface.gamma_multiply(0.85))
+    vec![egui::Shape::rect_filled(rect, radius.clamp(0.0, 255.0).round() as u8, surface)]
 }
 
-fn glass_layers(ctx: &egui::Context, rect: Rect, radius: f32, wallpaper_opacity: f32, fill: Color32) -> Vec<egui::Shape> {
+fn glass_layers(ctx: &egui::Context, rect: Rect, radius: f32, fill: Color32) -> Vec<egui::Shape> {
     let night = crate::theme::night(ctx);
     let r = radius.clamp(0.0, 255.0).round() as u8;
     let mut out = Vec::new();
@@ -389,7 +389,7 @@ fn glass_layers(ctx: &egui::Context, rect: Rect, radius: f32, wallpaper_opacity:
         let mesh_of = |tex: egui::TextureId, textured: bool, tint: &dyn Fn(Color32) -> Color32| {
             let mut mesh = egui::Mesh::with_texture(tex);
             for (i, (l, rt)) in rows.iter().enumerate() {
-                let c = tint(gradient_at(stops, (l.y - area.top()) / area.height())).gamma_multiply(wallpaper_opacity);
+                let c = tint(gradient_at(stops, (l.y - area.top()) / area.height()));
                 for p in [*l, *rt] {
                     let uv = if textured { wallpaper_uv(p, area) } else { egui::epaint::WHITE_UV };
                     mesh.vertices.push(egui::epaint::Vertex { pos: p, uv, color: c });
@@ -403,7 +403,7 @@ fn glass_layers(ctx: &egui::Context, rect: Rect, radius: f32, wallpaper_opacity:
         };
         let blurred = crate::appearance::wallpaper_glass_texture(ctx).id();
         if night {
-            out.push(egui::Shape::rect_filled(rect, r, crate::theme::current(ctx).colors.history_bg.gamma_multiply(wallpaper_opacity)));
+            out.push(egui::Shape::rect_filled(rect, r, crate::theme::current(ctx).colors.history_bg));
             out.push(mesh_of(blurred, true, &|c| c.gamma_multiply(0.6)));
         } else {
             out.push(mesh_of(egui::TextureId::default(), false, &|c| c));
