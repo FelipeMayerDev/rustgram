@@ -3310,6 +3310,9 @@ pub(crate) enum Request {
         ids: Vec<i32>,
         operation_id: u64,
         chat_epoch: u64,
+        /// Supergroup moderation checked in the delete box (ban / report
+        /// spam / delete all from the author).
+        moderation: Option<actions::Moderation>,
     },
     Forward {
         source: i64,
@@ -4809,6 +4812,9 @@ struct ConfirmDelete {
     ids: Vec<i32>,
     revoke: bool,
     allow_revoke_choice: bool,
+    /// Moderation checkboxes; sender_id is filled from `moderation_target`
+    /// while the box is drawn (0 when the box offers no moderation).
+    moderation: actions::Moderation,
     operation_id: u64,
     waiting: bool,
     chat_epoch: u64,
@@ -9171,9 +9177,17 @@ fn online_worker(
                     result,
                 });
             }
-            Request::DeleteEveryone { peer, ids, operation_id, chat_epoch } => {
+            Request::DeleteEveryone { peer, ids, operation_id, chat_epoch, moderation } => {
+                // tdesktop runs the moderation requests before the deletion;
+                // a failed one does not stop the delete but is reported.
+                let moderated = moderation.map_or(Ok(()), |moderation| {
+                    runtime.block_on(actions::moderate_participant(
+                        &telegram, peer, &ids, moderation,
+                    ))
+                });
                 let result = runtime
                     .block_on(actions::delete_messages(&telegram, peer, &ids, true))
+                    .and(moderated)
                     .map_err(live_error);
                 if result.is_ok() {
                     sink.publish(Update::Event(vec![UiEvent::Deleted {
@@ -16104,6 +16118,7 @@ impl CacheChat {
                     can_pin_messages: Some(false),
                     can_delete_messages: None,
                     can_change_info: None,
+                    can_ban_users: None,
                     slowmode_seconds: None,
                     slowmode_next_send_date: None,
                     verified: false,
@@ -16523,6 +16538,7 @@ impl CacheChat {
                     can_pin_messages: None,
                     can_delete_messages: None,
                     can_change_info: None,
+                    can_ban_users: None,
                     slowmode_seconds: None,
                     slowmode_next_send_date: None,
                     verified: true,
@@ -21804,7 +21820,32 @@ impl CacheChat {
                         operation_id,
                     ) {
                         match result {
-                            Ok(()) => self.confirm_delete = None,
+                            Ok(()) => {
+                                // "Excluir todas as mensagens de …": drop the
+                                // author's loaded rows too.
+                                // ponytail: unloaded rows stay in the SQLite cache until history reloads.
+                                if let Some(confirm) = self.confirm_delete.take()
+                                    && confirm.moderation.delete_all
+                                    && confirm.moderation.sender_id != 0
+                                {
+                                    let ids: Vec<i32> = self
+                                        .history
+                                        .iter()
+                                        .filter(|row| {
+                                            row.peer_id == confirm.peer
+                                                && row.sender_id
+                                                    == Some(confirm.moderation.sender_id)
+                                        })
+                                        .map(|row| row.id)
+                                        .collect();
+                                    if !ids.is_empty() {
+                                        self.event(UiEvent::Deleted {
+                                            peer_id: Some(confirm.peer),
+                                            ids,
+                                        });
+                                    }
+                                }
+                            }
                             Err(error) => {
                                 self.error = Some(error);
                                 if let Some(confirm) = self.confirm_delete.as_mut() {
@@ -23204,6 +23245,27 @@ impl CacheChat {
         self.peer_info.get(&peer).and_then(|info| info.can_delete_messages) == Some(true)
     }
 
+    /// tdesktop's `suggestModerateActions()`: in a supergroup where the
+    /// account deletes others' messages, messages all from ONE other user
+    /// offer ban / report spam / delete all. Returns (sender, name, can_ban).
+    fn moderation_target(&self, peer: i64, ids: &[i32]) -> Option<(i64, String, bool)> {
+        let info = self.peer_info.get(&peer)?;
+        if !channel_peer(peer) || !info.is_group || info.can_delete_messages != Some(true) {
+            return None;
+        }
+        let mut target: Option<(i64, String)> = None;
+        for id in ids {
+            let row = self.history.iter().find(|row| row.id == *id && row.peer_id == peer)?;
+            let sender = row.sender_id.filter(|sender| *sender > 0 && !row.outgoing)?;
+            match &target {
+                Some((known, _)) if *known != sender => return None,
+                Some(_) => {}
+                None => target = Some((sender, row.sender_name.clone())),
+            }
+        }
+        target.map(|(sender, name)| (sender, name, info.can_ban_users == Some(true)))
+    }
+
     fn set_delete_confirmation(
         &mut self,
         peer: i64,
@@ -23217,6 +23279,7 @@ impl CacheChat {
             ids,
             revoke,
             allow_revoke_choice,
+            moderation: actions::Moderation::default(),
             operation_id: self.next_delete_operation_id,
             waiting: false,
             chat_epoch: self.chat_epoch,
@@ -28808,11 +28871,17 @@ impl CacheChat {
                 ids,
                 revoke,
                 allow_revoke_choice,
+                moderation,
                 operation_id,
                 waiting,
                 chat_epoch,
             } = &confirm;
             let mut revoke_choice = *revoke;
+            let moderation_target = self.moderation_target(*peer, ids);
+            let mut moderation_choice = actions::Moderation {
+                sender_id: moderation_target.as_ref().map_or(0, |(sender, ..)| *sender),
+                ..*moderation
+            };
             let can_choose_revoke = *allow_revoke_choice && !channel_peer(*peer);
             let prompt = if ids.len() == 1 {
                 "Excluir esta mensagem?".to_owned()
@@ -28837,6 +28906,19 @@ impl CacheChat {
                     });
                     ui.add_space(6.0);
                     ui.label(prompt);
+                    if let Some((_, name, can_ban)) = &moderation_target {
+                        ui.add_space(6.0);
+                        ui.add_enabled_ui(!*waiting, |ui| {
+                            if *can_ban {
+                                ui.checkbox(&mut moderation_choice.ban, "Banir usuário");
+                            }
+                            ui.checkbox(&mut moderation_choice.report_spam, "Denunciar spam");
+                            ui.checkbox(
+                                &mut moderation_choice.delete_all,
+                                format!("Excluir todas as mensagens de {name}"),
+                            );
+                        });
+                    }
                     if can_choose_revoke {
                         ui.add_enabled_ui(!*waiting, |ui| {
                             ui.checkbox(&mut revoke_choice, "Excluir também para todos");
@@ -28870,11 +28952,24 @@ impl CacheChat {
                             .fill(theme.colors.attention_button_fg)
                                 .corner_radius(16);
                             let request = if for_everyone {
+                                let moderation = moderation_target.as_ref().and_then(
+                                    |(_, _, can_ban)| {
+                                        let moderation = actions::Moderation {
+                                            ban: moderation_choice.ban && *can_ban,
+                                            ..moderation_choice
+                                        };
+                                        (moderation.ban
+                                            || moderation.report_spam
+                                            || moderation.delete_all)
+                                            .then_some(moderation)
+                                    },
+                                );
                                 Request::DeleteEveryone {
                                     peer: *peer,
                                     ids: ids.clone(),
                                     operation_id: *operation_id,
                                     chat_epoch: *chat_epoch,
+                                    moderation,
                                 }
                             } else {
                                 Request::Delete {
@@ -28913,6 +29008,7 @@ impl CacheChat {
                 && confirm.chat_epoch == *chat_epoch
             {
                 confirm.revoke = revoke_choice;
+                confirm.moderation = moderation_choice;
             }
             if modal.should_close() {
                 self.confirm_delete = None;
@@ -46822,6 +46918,7 @@ mod tests {
                     can_pin_messages: None,
                     can_delete_messages: None,
                     can_change_info: None,
+                    can_ban_users: None,
                     slowmode_seconds: None,
                     slowmode_next_send_date: None,
                     verified: false,
@@ -46989,6 +47086,7 @@ mod tests {
             can_pin_messages: None,
             can_delete_messages: None,
             can_change_info: None,
+            can_ban_users: None,
             slowmode_seconds: None,
             slowmode_next_send_date: None,
             verified: false,
@@ -49981,6 +50079,75 @@ mod tests {
                     "v2={v2} admin={admin}"
                 );
                 assert!(painted(&menu, "Excluir para mim").is_none(), "v2={v2}: supergroups only delete for everyone");
+            }
+        }
+    }
+
+    /// tdesktop's DeleteMessagesBox moderation: deleting ONE other member's
+    /// supergroup message as admin offers ban (only with `ban_users`),
+    /// report spam and delete all; checking Ban sends the ban with the delete.
+    #[test]
+    fn supergroup_delete_box_offers_moderation_by_rights() {
+        let peer = -1_000_000_000_042;
+        for v2 in [false, true] {
+            for can_ban in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.global_style_mut(|style| style.animation_time = 0.0);
+                let mut app = make_visual_v2_test_app(&ctx, v2, false);
+                app.dialogs = vec![super::folder_fixture_dialog(peer, "supergroup", "Equipe", 0, false, false, true, 0)];
+                app.peer = Some(peer);
+                let mut row = super::fixture_message(peer, 1, "Mensagem da Marina", Local::now().timestamp());
+                row.sender_id = Some(72);
+                app.history = vec![row];
+                let mut info = peer_info_with_online(peer, None);
+                info.can_delete_messages = Some(true);
+                info.can_ban_users = Some(can_ban);
+                app.peer_info.insert(peer, info);
+                app.peer_info_requested.insert(peer);
+                let (request_tx, requests) = mpsc::channel();
+                app.request = request_tx;
+                app.set_delete_confirmation(peer, vec![1], true, false);
+                let mut frame = |events: Vec<egui::Event>| {
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                        events,
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest());
+                    });
+                    output.textures_delta.clear();
+                    output.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos + text.galley.size() * 0.5)),
+                        _ => None,
+                    }).collect::<Vec<(String, Pos2)>>()
+                };
+                let click = |pos: Pos2| vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                ];
+                frame(vec![]);
+                let texts = frame(vec![]);
+                assert!(painted(&texts, "Denunciar spam").is_some(), "v2={v2}: {texts:?}");
+                assert!(painted(&texts, "Excluir todas as mensagens de Marina").is_some(), "v2={v2}");
+                assert_eq!(painted(&texts, "Banir usuário").is_some(), can_ban, "v2={v2}");
+                if can_ban {
+                    frame(click(painted(&texts, "Banir usuário").unwrap()));
+                }
+                let texts = frame(vec![]);
+                frame(click(painted(&texts, "Excluir para todos").expect("delete button")));
+                let moderation = requests.try_iter().find_map(|request| match request {
+                    Request::DeleteEveryone { peer: p, ids, moderation, .. } if p == peer && ids == vec![1] => Some(moderation),
+                    _ => None,
+                }).expect("delete request");
+                if can_ban {
+                    assert_eq!(moderation, Some(rustgram_core::actions::Moderation {
+                        sender_id: 72, ban: true, report_spam: false, delete_all: false,
+                    }), "v2={v2}");
+                } else {
+                    assert_eq!(moderation, None, "v2={v2}: nothing checked, plain delete");
+                }
             }
         }
     }
