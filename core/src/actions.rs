@@ -1965,40 +1965,8 @@ pub async fn search_peers(tg: &Telegram, query: &str, limit: i32) -> Result<Vec<
         });
     }
     for chat in &found.chats {
-        match chat {
-            tl::enums::Chat::Channel(c) => {
-                let Some(id) = PeerId::channel(c.id).map(chats::dialog_id) else { continue };
-                let photo_id = match &c.photo {
-                    tl::enums::ChatPhoto::Photo(p) => Some(p.photo_id.to_string()),
-                    _ => None,
-                };
-                about.insert(id, FoundChat {
-                    id,
-                    kind: if c.broadcast { "channel" } else { "group" }.into(),
-                    title: c.title.clone(),
-                    photo_id,
-                    username: c.username.clone(),
-                    members: c.participants_count,
-                    joinable: c.left,
-                });
-            }
-            tl::enums::Chat::Chat(c) => {
-                let Some(id) = PeerId::chat(c.id).map(chats::dialog_id) else { continue };
-                let photo_id = match &c.photo {
-                    tl::enums::ChatPhoto::Photo(p) => Some(p.photo_id.to_string()),
-                    _ => None,
-                };
-                about.insert(id, FoundChat {
-                    id,
-                    kind: "group".into(),
-                    title: c.title.clone(),
-                    photo_id,
-                    username: None,
-                    members: Some(c.participants_count),
-                    joinable: false,
-                });
-            }
-            _ => {}
+        if let Some(found) = found_chat(chat) {
+            about.insert(found.id, found);
         }
     }
 
@@ -2017,6 +1985,46 @@ pub async fn search_peers(tg: &Telegram, query: &str, limit: i32) -> Result<Vec<
         }
     }
     Ok(out)
+}
+
+fn found_chat(chat: &tl::enums::Chat) -> Option<FoundChat> {
+    use grammers_session::types::PeerId;
+
+    match chat {
+        tl::enums::Chat::Channel(c) => {
+            let id = PeerId::channel(c.id).map(chats::dialog_id)?;
+            let photo_id = match &c.photo {
+                tl::enums::ChatPhoto::Photo(p) => Some(p.photo_id.to_string()),
+                _ => None,
+            };
+            Some(FoundChat {
+                id,
+                kind: if c.broadcast { "channel" } else { "group" }.into(),
+                title: c.title.clone(),
+                photo_id,
+                username: c.username.clone(),
+                members: c.participants_count,
+                joinable: c.left,
+            })
+        }
+        tl::enums::Chat::Chat(c) => {
+            let id = PeerId::chat(c.id).map(chats::dialog_id)?;
+            let photo_id = match &c.photo {
+                tl::enums::ChatPhoto::Photo(p) => Some(p.photo_id.to_string()),
+                _ => None,
+            };
+            Some(FoundChat {
+                id,
+                kind: "group".into(),
+                title: c.title.clone(),
+                photo_id,
+                username: None,
+                members: Some(c.participants_count),
+                joinable: false,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// What a bot answered to a pressed callback button.
@@ -2098,6 +2106,61 @@ pub async fn resolve_username(tg: &Telegram, username: &str) -> Result<FoundChat
         members: None,
         joinable,
     })
+}
+
+/// What an invite link (t.me/+hash) leads to.
+pub struct InviteInfo {
+    pub title: String,
+    pub channel: bool,
+    pub members: i32,
+    pub about: Option<String>,
+    pub request_needed: bool,
+    /// (peer, photo) when the chat is already known (peek).
+    pub photo: Option<(i64, i64)>,
+}
+
+pub enum InviteCheck {
+    Already(FoundChat),
+    Preview(InviteInfo),
+}
+
+async fn remember_chats(handles: &crate::tg::Handles, chats: Vec<tl::enums::Chat>) -> Result<(), UiError> {
+    use grammers_session::{Session, types::PeerInfo};
+    handles.session.cache_peers(chats.into_iter().map(PeerInfo::from).collect()).await.map_err(UiError::internal)
+}
+
+/// Checks an invite link without joining it.
+pub async fn check_chat_invite(tg: &Telegram, hash: &str) -> Result<InviteCheck, UiError> {
+    let handles = tg.handles().await?;
+    let invite = handles.client.invoke(&tl::functions::messages::CheckChatInvite { hash: hash.to_owned() }).await?;
+    let unknown = || UiError::new("INVITE_HASH_INVALID", "unknown chat");
+    match invite {
+        tl::enums::ChatInvite::Already(a) => {
+            let found = found_chat(&a.chat).ok_or_else(unknown)?;
+            remember_chats(&handles, vec![a.chat]).await?;
+            Ok(InviteCheck::Already(found))
+        }
+        tl::enums::ChatInvite::Peek(p) => {
+            let f = found_chat(&p.chat).ok_or_else(unknown)?;
+            remember_chats(&handles, vec![p.chat]).await?;
+            let photo = f.photo_id.as_deref().and_then(|id| id.parse().ok()).map(|photo| (f.id, photo));
+            Ok(InviteCheck::Preview(InviteInfo { title: f.title, channel: f.kind == "channel", members: f.members.unwrap_or(0), about: None, request_needed: false, photo }))
+        }
+        tl::enums::ChatInvite::Invite(i) => Ok(InviteCheck::Preview(InviteInfo {
+            title: i.title, channel: i.broadcast, members: i.participants_count, about: i.about, request_needed: i.request_needed, photo: None })),
+    }
+}
+
+/// Imports an invite and returns the joined chat.
+pub async fn import_chat_invite(tg: &Telegram, hash: &str) -> Result<FoundChat, UiError> {
+    let handles = tg.handles().await?;
+    let tl::enums::messages::ChatInviteJoinResult::Ok(ok) = handles.client
+        .invoke(&tl::functions::messages::ImportChatInvite { hash: hash.to_owned() }).await?
+    else { return Err(UiError::new("INVITE_WEBVIEW", "Abra este convite no app oficial.")) };
+    let chats = match ok.updates { tl::enums::Updates::Updates(u) => u.chats, tl::enums::Updates::Combined(u) => u.chats, _ => Vec::new() };
+    let found = chats.iter().find_map(found_chat).ok_or_else(|| UiError::new("INVITE_HASH_INVALID", "no chat"))?;
+    remember_chats(&handles, chats).await?;
+    Ok(FoundChat { joinable: false, ..found })
 }
 
 /// Messages in one chat containing `query`, newest first.
