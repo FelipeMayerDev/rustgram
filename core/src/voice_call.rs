@@ -395,6 +395,26 @@ fn schedule_timeout(
 }
 
 #[cfg(feature = "voip-engine-api")]
+async fn discard_after_engine_failure(
+    client: grammers_client::Client,
+    call_id: i64,
+    access_hash: i64,
+) {
+    let request = tl::functions::phone::DiscardCall {
+        video: false,
+        peer: tl::types::InputPhoneCall {
+            id: call_id,
+            access_hash,
+        }
+        .into(),
+        duration: 0,
+        reason: tl::enums::PhoneCallDiscardReason::Disconnect,
+        connection_id: 0,
+    };
+    let _: Result<tl::enums::Updates, _> = client.invoke(&request).await;
+}
+
+#[cfg(feature = "voip-engine-api")]
 fn local_protocol() -> tl::types::PhoneCallProtocol {
     tl::types::PhoneCallProtocol {
         udp_p2p: true,
@@ -911,6 +931,9 @@ impl VoiceCallManager {
             let Some(record) = calls.get(&call.id) else {
                 return Ok(None);
             };
+            if record.verified {
+                return Ok(None);
+            }
             let Some(dh) = record.dh.clone() else {
                 return Err(UiError::new(
                     "CALL_DH_INVALID",
@@ -1090,6 +1113,15 @@ impl VoiceCallManager {
                                 if let Some(call) = changed {
                                     ui.voice_call_event(VoiceCallEvent::Changed { call });
                                 }
+                                if state == voip_engine::EngineState::Failed {
+                                    runtime.spawn(discard_after_engine_failure(
+                                        client.clone(),
+                                        call_id,
+                                        access_hash,
+                                    ));
+                                    let _ = engine.shutdown();
+                                    break;
+                                }
                             }
                             voip_engine::EngineEvent::Signaling(data) => {
                                 if data.is_empty() || data.len() > 4096 {
@@ -1122,6 +1154,13 @@ impl VoiceCallManager {
                                 if let Some(call) = changed {
                                     ui.voice_call_event(VoiceCallEvent::Changed { call });
                                 }
+                                runtime.spawn(discard_after_engine_failure(
+                                    client.clone(),
+                                    call_id,
+                                    access_hash,
+                                ));
+                                let _ = engine.shutdown();
+                                break;
                             }
                         }
                     }
@@ -1201,11 +1240,26 @@ impl VoiceCallManager {
         }
     }
 
-    pub fn fail_call(
+    pub async fn fail_call(
         &self,
+        client: &grammers_client::Client,
         call_id: i64,
         error: String,
     ) -> Result<Option<VoiceCallEvent>, UiError> {
+        if let Ok(access_hash) = self.access_hash(call_id) {
+            let request = tl::functions::phone::DiscardCall {
+                video: false,
+                peer: tl::types::InputPhoneCall {
+                    id: call_id,
+                    access_hash,
+                }
+                .into(),
+                duration: 0,
+                reason: tl::enums::PhoneCallDiscardReason::Disconnect,
+                connection_id: 0,
+            };
+            let _: Result<tl::enums::Updates, _> = client.invoke(&request).await;
+        }
         #[cfg(feature = "voip-engine-api")]
         if let Ok(mut engines) = self.engines.lock() {
             if let Some(engine) = engines.remove(&call_id) {

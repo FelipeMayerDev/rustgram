@@ -785,7 +785,7 @@ async fn raw_event(client: &Client, ui: Arc<UiSink>, db: &Db, calls: &Arc<crate:
             }
             let event = match calls.ingest_call_update(client, Arc::clone(&ui), call.phone_call).await {
                 Ok(event) => event,
-                Err(error) => calls.fail_call(call_id, error.message).ok().flatten(),
+                Err(error) => calls.fail_call(client, call_id, error.message).await.ok().flatten(),
             };
             event.map(|event| UiEvent::VoiceCall { event })
         }
