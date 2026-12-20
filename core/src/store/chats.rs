@@ -284,14 +284,28 @@ pub struct PollOptionResult {
 pub enum SpecialMediaDetails {
     Contact {
         name: Option<String>,
+        #[serde(default)]
+        first_name: String,
+        #[serde(default)]
+        last_name: String,
+        #[serde(default)]
+        phone: String,
+        #[serde(default)]
+        user_id: Option<i64>,
     },
     Venue {
         title: Option<String>,
         address: Option<String>,
+        #[serde(default)]
+        latitude: Option<f64>,
+        #[serde(default)]
+        longitude: Option<f64>,
     },
     Location {
         latitude: f64,
         longitude: f64,
+        #[serde(default)]
+        live: bool,
     },
     Dice {
         emoji: String,

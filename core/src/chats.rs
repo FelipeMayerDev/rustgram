@@ -3751,19 +3751,27 @@ fn special_media_details(message: &Message) -> Option<SpecialMediaDetails> {
                 .join(" ");
             Some(SpecialMediaDetails::Contact {
                 name: optional_text(&name),
+                first_name: contact.first_name().trim().to_owned(),
+                last_name: contact.last_name().trim().to_owned(),
+                phone: contact.phone_number().trim().to_owned(),
+                user_id: (contact.raw.user_id != 0).then_some(contact.raw.user_id),
             })
         }
         Media::Venue(venue) => Some(SpecialMediaDetails::Venue {
             title: optional_text(venue.title()),
             address: optional_text(venue.address()),
+            latitude: venue.geo.as_ref().map(|g| g.latitue()),
+            longitude: venue.geo.as_ref().map(|g| g.longitude()),
         }),
         Media::Geo(geo) => Some(SpecialMediaDetails::Location {
             latitude: geo.latitue(),
             longitude: geo.longitude(),
+            live: false,
         }),
         Media::GeoLive(geo) => geo.geo.map(|point| SpecialMediaDetails::Location {
             latitude: point.latitue(),
             longitude: point.longitude(),
+            live: true,
         }),
         Media::Dice(dice) => Some(SpecialMediaDetails::Dice {
             emoji: dice.emoji().to_owned(),
