@@ -11883,6 +11883,12 @@ fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
             "About",
             "about version help information",
         ),
+        (
+            "settings-nav-rustgram",
+            Icon::Settings,
+            "Rustgram",
+            "rustgram application themes visual v2 omarchy contrast mcp integrations",
+        ),
     ]
 }
 
@@ -11972,6 +11978,26 @@ fn settings_text(source: &str, language: &str) -> String {
         "Language" => "Idioma",
         "Folder Settings" => "Configurações de pastas",
         "Advanced" => "Avançado",
+        "Rustgram" => "Rustgram",
+        "Customize Rustgram appearance, themes, and integrations." => "Personalize a aparência, os temas e as integrações do Rustgram.",
+        "Follow Omarchy" => "Seguir Omarchy",
+        "High contrast" => "Alto contraste",
+        "Follow system theme" => "Seguir tema do sistema",
+        "Theme for this conversation" => "Tema desta conversa",
+        "Light" => "Claro",
+        "Dark" => "Escuro",
+        "Global default" => "Padrão global",
+        "This preference applies to this conversation only." => "Esta preferência se aplica somente a esta conversa.",
+        "Telegram themes" => "Temas do Telegram",
+        "Retry loading themes" => "Tentar carregar temas novamente",
+        "Connect to Telegram to load available themes." => "Conecte ao Telegram para carregar os temas disponíveis.",
+        "Refresh Telegram catalog" => "Atualizar catálogo do Telegram",
+        "No shared themes available." => "Nenhum tema compartilhado disponível.",
+        "chat" => "conversa",
+        "profile" => "perfil",
+        "Use locally" => "Usar localmente",
+        "Apply in Telegram" => "Aplicar no Telegram",
+        "Use for this profile" => "Usar neste perfil",
         "Enable full access" => "Ativar acesso completo",
         "Enable read only" => "Ativar somente leitura",
         "Disable MCP" => "Desativar MCP",
@@ -14268,6 +14294,7 @@ pub struct CacheChat {
     settings_power_saving: bool,
     language: String,
     settings_advanced: bool,
+    settings_rustgram: bool,
     autostart: bool,
     shortcut_bindings: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::ShortcutBinding>,
     shortcut_capture: Option<crate::shortcuts::ShortcutAction>,
@@ -15584,6 +15611,7 @@ impl CacheChat {
             settings_language: settings_language_fixture,
             settings_power_saving: false,
             settings_advanced: false,
+            settings_rustgram: false,
             autostart: !autostart_settings_fixture && preferences.autostart,
             shortcut_bindings,
             shortcut_capture: None,
@@ -30932,10 +30960,11 @@ impl CacheChat {
         let theme = crate::theme::current(ctx);
         let v2 = crate::theme::is_visual_v2(ctx);
         let screen = ctx.content_rect();
-        let size = vec2(
-            (screen.width() - 48.0).clamp(520.0, 780.0),
-            (screen.height() - 48.0).clamp(360.0, 560.0),
-        );
+        let size = if v2 {
+            vec2((screen.width() - 32.0).max(280.0).min(760.0), (screen.height() - 32.0).max(260.0).min(660.0))
+        } else {
+            vec2((screen.width() - 48.0).clamp(520.0, 780.0), (screen.height() - 48.0).clamp(360.0, 560.0))
+        };
         let frame = if v2 {
             egui::Frame::popup(&ctx.global_style())
                 .fill(theme.colors.filter_input_inactive_bg)
@@ -30977,6 +31006,8 @@ impl CacheChat {
             "Choose a language for the interface and date formatting."
         } else if self.settings_advanced {
             "Connection details, startup, and shortcuts."
+        } else if self.settings_rustgram {
+            "Customize Rustgram appearance, themes, and integrations."
         } else if self.settings_shortcuts {
             "Customize actions with key combinations that work for you."
         } else {
@@ -31009,6 +31040,8 @@ impl CacheChat {
                     "Language"
                 } else if self.settings_advanced {
                     "Advanced"
+                } else if self.settings_rustgram {
+                    "Rustgram"
                 } else if self.settings_shortcuts {
                     "Keyboard Shortcuts"
                 } else {
@@ -31084,6 +31117,7 @@ impl CacheChat {
                                         );
                                         ui.add_space(8.0);
                                         for &(id, icon, source_label, keywords) in settings_nav_items() {
+                                            if !v2 && id == "settings-nav-rustgram" { continue; }
                                             let label = settings_text(source_label, &self.language);
                                             if !query.is_empty()
                                                 && !keywords.contains(&query)
@@ -31201,6 +31235,12 @@ impl CacheChat {
                                                     "settings-nav-about" => {
                                                         open_about = true;
                                                     }
+                                                    "settings-nav-rustgram" => {
+                                                        self.clear_settings_sections();
+                                                        self.settings_rustgram = true;
+                                                        self.settings_home = false;
+                                                        self.settings_search.clear();
+                                                    }
                                                     _ => {}
                                                 }
                                             }
@@ -31240,6 +31280,7 @@ impl CacheChat {
                             let query = self.settings_search.trim().to_lowercase();
                             let mut shown = 0;
                             for &(id, icon, source_label, keywords) in settings_nav_items() {
+                                if id == "settings-nav-rustgram" { continue; }
                                 let label = settings_text(source_label, &self.language);
                                 if !query.is_empty()
                                     && !keywords.contains(&query)
@@ -31303,6 +31344,12 @@ impl CacheChat {
                                         }
                                         "settings-nav-about" => {
                                             open_about = true;
+                                        }
+                                        "settings-nav-rustgram" => {
+                                            self.clear_settings_sections();
+                                            self.settings_rustgram = true;
+                                            self.settings_home = false;
+                                            self.settings_search.clear();
                                         }
                                         _ => {}
                                     }
@@ -32133,6 +32180,11 @@ impl CacheChat {
                                 .id_salt("advanced-settings-scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| self.advanced_settings_contents(ui, &theme));
+                        } else if self.settings_rustgram {
+                            egui::ScrollArea::vertical()
+                                .id_salt("rustgram-settings-scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| self.rustgram_settings_contents(ui, ctx, &theme));
                         } else {
                             egui::ScrollArea::vertical()
                                 .id_salt("chat-settings-scroll")
@@ -32353,6 +32405,78 @@ impl CacheChat {
         self.settings_language = false;
         self.settings_power_saving = false;
         self.settings_advanced = false;
+        self.settings_rustgram = false;
+    }
+
+    fn rustgram_settings_contents(&mut self, ui: &mut Ui, ctx: &egui::Context, theme: &crate::theme::Theme) {
+        crate::visual_v2::section_card_frame(&theme.colors, 20).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("MCP");
+            let revoked = mcp::settings(ui, mcp::SettingsContext {
+                server: &mut self.mcp,
+                policy: &mut self.mcp_policy,
+                chat_filter: &mut self.mcp_chat_filter,
+                revocation_notice: &mut self.mcp_revocation_notice,
+                folders: &self.folders,
+                dialogs: &self.dialogs,
+                language: &self.language,
+                connected: self.live && self.connected && !self.signing_out,
+            });
+            if revoked { self.mcp_autostart_armed = false; }
+        });
+        ui.add_space(10.0);
+        crate::visual_v2::section_card_frame(&theme.colors, 20).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new(settings_text("Appearance", &self.language)).strong());
+            let mut follow = self.follow_omarchy;
+            if ui.checkbox(&mut follow, settings_text("Follow Omarchy", &self.language)).changed() { self.set_follow_omarchy(ctx, follow); }
+            let mut contrast = self.high_contrast;
+            if ui.checkbox(&mut contrast, settings_text("High contrast", &self.language)).changed() { self.set_high_contrast(ctx, contrast); }
+            let mut system = self.follow_system_theme;
+            if ui.checkbox(&mut system, settings_text("Follow system theme", &self.language)).changed() { self.set_follow_system_theme(ctx, system); }
+            ui.separator();
+            ui.label(settings_text("Theme for this conversation", &self.language));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(settings_text("Light", &self.language)).clicked() { self.set_chat_theme_mode(ctx, Some(false)); }
+                if ui.button(settings_text("Dark", &self.language)).clicked() { self.set_chat_theme_mode(ctx, Some(true)); }
+                if ui.button(settings_text("Global default", &self.language)).clicked() { self.set_chat_theme_mode(ctx, None); }
+            });
+            ui.label(settings_text("This preference applies to this conversation only.", &self.language));
+            let mut visual_v2 = self.visual_v2;
+            ui.horizontal(|ui| {
+                ui.label("Visual v2");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    crate::visual_v2::v2_toggle_switch(ui, &mut visual_v2, theme.colors.window_active_text_fg, theme.colors.slider_bg_inactive);
+                });
+            });
+            if visual_v2 != self.visual_v2 { self.set_visual_v2(ctx, visual_v2); }
+        });
+        ui.add_space(10.0);
+        crate::visual_v2::section_card_frame(&theme.colors, 20).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new(settings_text("Telegram themes", &self.language)).strong());
+            if !self.telegram_themes_requested && self.live && self.connected { self.request_telegram_themes(); }
+            if let Some(error) = &self.telegram_themes_error {
+                ui.colored_label(theme.photo_menu.danger, error);
+                if ui.button(settings_text("Retry loading themes", &self.language)).clicked() { self.request_telegram_themes(); }
+            } else if !self.telegram_themes_requested {
+                ui.label(settings_text("Connect to Telegram to load available themes.", &self.language));
+            }
+            if self.live && self.connected && ui.button(settings_text("Refresh Telegram catalog", &self.language)).clicked() { self.request_telegram_themes(); }
+            if self.telegram_themes.is_empty() && self.telegram_themes_error.is_none() {
+                ui.label(settings_text("No shared themes available.", &self.language));
+            }
+            let peer = self.peer;
+            for shared in self.telegram_themes.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if shared.title.is_empty() { shared.emoticon.clone() } else { shared.title.clone() });
+                    if shared.for_chat {
+                        if peer.is_some() && ui.button(settings_text("Use locally", &self.language)).clicked() { self.set_local_telegram_theme(ctx, Some(&shared.id), true); }
+                        if let Some(peer) = peer && ui.button(settings_text("Apply in Telegram", &self.language)).clicked() { let _ = self.request.send(Request::SetTelegramChatTheme { peer, emoticon: Some(shared.emoticon.clone()) }); }
+                    } else if ui.button(settings_text("Use for this profile", &self.language)).clicked() { self.set_local_telegram_theme(ctx, Some(&shared.id), false); }
+                });
+            }
+        });
     }
 
     /// Undoes in-progress section state (shortcut capture, passcode forms)
@@ -49301,6 +49425,51 @@ mod tests {
             .expect("settings-nav-chat item");
         assert!(chat_item.3.contains("visual v2"));
         assert!(chat_item.3.contains("telegram web"));
+    }
+
+    #[test]
+    fn settings_rustgram_page_has_pt_br_fixture_and_responsive_v2_bounds() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, true, true);
+        app.settings_open = true;
+        app.settings_home = true;
+        app.settings_search = "tema".into();
+        app.clear_settings_sections();
+        app.settings_rustgram = true;
+        app.settings_home = false;
+        app.settings_search.clear();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(390.0, 520.0));
+        let size = vec2((screen.width() - 32.0).max(280.0).min(760.0), (screen.height() - 32.0).max(260.0).min(660.0));
+        assert_eq!(size, vec2(358.0, 488.0));
+        assert_eq!(vec2((screen.width() - 48.0).clamp(520.0, 780.0), (screen.height() - 48.0).clamp(360.0, 560.0)), vec2(520.0, 472.0), "V1 sizing remains unchanged");
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        for _ in 0..2 {
+            let mut warmup = ctx.run_ui(input.clone(), |ui| app.settings_window(ui.ctx()));
+            warmup.textures_delta.clear();
+        }
+        let mut output = ctx.run_ui(input, |ui| app.settings_window(ui.ctx()));
+        output.textures_delta.clear();
+        fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(nested) => for shape in nested { collect(shape, texts); },
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &output.shapes { collect(&shape.shape, &mut texts); }
+        for expected in ["Rustgram", "MCP", "Personalize a aparência, os temas e as integrações do Rustgram."] {
+            assert!(texts.iter().any(|text| text == expected), "missing `{expected}` in synthetic V2 Settings: {texts:?}");
+        }
+        let tall = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 1500.0))), ..Default::default() };
+        let theme = crate::theme::current(&ctx);
+        let mut output = ctx.run_ui(tall, |ui| app.rustgram_settings_contents(ui, &ctx, &theme));
+        output.textures_delta.clear();
+        let mut content = Vec::new();
+        for shape in &output.shapes { collect(&shape.shape, &mut content); }
+        for expected in ["MCP", "Aparência", "Seguir Omarchy", "Alto contraste", "Visual v2", "Temas do Telegram"] {
+            assert!(content.iter().any(|text| text == expected), "missing `{expected}` in full-height synthetic Rustgram page: {content:?}");
+        }
     }
 
     #[test]
