@@ -103,6 +103,10 @@ pub struct DialogCursor {
     pub loaded: usize,
 }
 
+pub type RecentMessages = Arc<std::sync::Mutex<
+    std::collections::HashMap<(i64, i32), (std::time::Instant, grammers_client::message::Message)>,
+>>;
+
 pub struct Telegram {
     config_dir: PathBuf,
     data_dir: PathBuf,
@@ -119,9 +123,7 @@ pub struct Telegram {
     /// Messages seen recently, so thumbnail downloads reuse their file
     /// reference instead of refetching each message. Timestamps make stale
     /// entries (dead file references) evictable.
-    pub recent_messages: std::sync::Mutex<
-        std::collections::HashMap<(i64, i32), (std::time::Instant, grammers_client::message::Message)>,
-    >,
+    pub recent_messages: RecentMessages,
     /// Held while the session is open, so the Tauri and the native build
     /// never use one authorization key from two processes at once.
     instance_lock: std::sync::Mutex<Option<std::fs::File>>,
@@ -471,6 +473,8 @@ impl Telegram {
                 receiver,
                 Arc::clone(&connection.db),
                 Arc::clone(&self.ui),
+                self.cache_dir.clone(),
+                self.recent_messages.clone(),
             )));
         }
         Ok(UiState::Ready { me })

@@ -9660,6 +9660,16 @@ fn online_worker(
     }
 }
 
+// A cached file can outlive the permission to export it. Check before
+// returning a local path, including when the download is already cached.
+async fn check_export(tg: &Telegram, peer: i64, id: i32) -> Result<(), String> {
+    let rows = online::messages_by_id(tg, peer, &[id]).await.map_err(live_error)?;
+    match rows.first() {
+        Some((_, Some(row))) if !row.protected => Ok(()),
+        _ => Err("Mensagem indisponível ou protegida".into()),
+    }
+}
+
 async fn export_photo(
     tg: &Telegram,
     (peer, id): MediaKey,
@@ -9680,6 +9690,7 @@ async fn export_photo(
             Some(file.path().to_owned())
         }
     };
+    check_export(tg, peer, id).await?;
     let source = online::message_file(tg, peer, id, |received| progress(Some(received)))
         .await
         .map_err(live_error)?;
@@ -21192,37 +21203,43 @@ impl CacheChat {
                 self.pinned = Pinned::default();
                 self.load_pinned(peer_id);
             }
-            UiEvent::Deleted { peer_id, ids } if peer_id.is_none() || peer_id == self.peer => {
-                let known_peer = peer_id.or(self.peer);
-                if let Some(peer) = known_peer {
-                    let entry = self.deleted_ids.entry(peer).or_default();
-                    for id in &ids {
-                        if entry.insert(*id) && entry.len() > 10_000 {
-                            entry.clear();
-                        }
+            UiEvent::Deleted { peer_id, ids } => {
+                let applies = |peer| peer_id.map_or(!channel_peer(peer), |p| p == peer);
+                let removed: HashSet<_> = ids.iter().copied().collect();
+                let keep = |&(peer, id): &MediaKey| !applies(peer) || !removed.contains(&id);
+                for dialog in &mut self.dialogs {
+                    if !keep(&(dialog.id, dialog.last_id)) {
+                        dialog.last_text.clear();
+                        dialog.last_id = 0;
+                        dialog.last_outgoing = false;
                     }
                 }
-                if peer_id.is_some() || self.peer.is_some_and(|peer| !channel_peer(peer)) {
-                    self.selection.retain(|id| !ids.contains(id));
+                self.pictures.entries.retain(|key, _| keep(key));
+                self.pictures.stripped.retain(|key, _| keep(key));
+                self.pictures.pending.retain(keep);
+                self.pictures.order.retain(keep);
+                for ((peer, _), list) in &mut self.shared_media {
+                    if applies(*peer) {
+                        list.remove_ids(&ids);
+                    }
+                }
+                if let Some(peer) = self.peer.filter(|p| applies(*p)) {
+                    let entry = self.deleted_ids.entry(peer).or_default();
+                    for id in &ids {
+                        if entry.len() >= 10_000 {
+                            entry.clear();
+                        }
+                        entry.insert(*id);
+                        self.reply_previews.remove(id);
+                    }
+                    self.selection.retain(|id| !removed.contains(id));
                     if self.selection.is_empty() {
                         self.selection_anchor = None;
                     }
                     self.selection_drag = None;
+                    self.history.retain(|row| keep(&(row.peer_id, row.id)));
+                    self.layout.clear();
                 }
-                self.history.retain(|row| {
-                    !ids.contains(&row.id)
-                        || (peer_id.is_none() && row.peer_id <= -1_000_000_000_000)
-                });
-                for ((list_peer, _), list) in &mut self.shared_media {
-                    let applies = match peer_id {
-                        Some(peer) => *list_peer == peer,
-                        None => !channel_peer(*list_peer),
-                    };
-                    if applies {
-                        list.remove_ids(&ids);
-                    }
-                }
-                self.layout.clear();
             }
             UiEvent::ReadOutbox { peer_id, max_id } => {
                 if let Some(dialog) = self.dialogs.iter_mut().find(|row| row.id == peer_id) {
@@ -21774,6 +21791,12 @@ impl CacheChat {
 
     fn photo_action(&mut self, row: &MessageRow, action: photo_menu::Action, ctx: &egui::Context) {
         use photo_menu::Action;
+        if row.protected && matches!(action,
+            Action::CopyText | Action::CopyFormatted | Action::CopyImage |
+            Action::CopyUrl | Action::Save | Action::Forward
+        ) {
+            return;
+        }
         let key = (row.peer_id, row.id);
         match action {
             Action::Reply => begin_composer_reply(
@@ -40018,7 +40041,7 @@ impl CacheChat {
                     self.layout.clear();
                     break 'targets;
                 }
-                for (button, code) in &output.copy_code {
+                for (button, code) in output.copy_code.iter().filter(|_| !row.protected) {
                     if appearance::on_hover_text(
                         ui.interact(*button, ui.scope_id().with((key, "copy_code")), egui::Sense::click()),
                         "Copiar código",
@@ -40148,7 +40171,7 @@ impl CacheChat {
                             ui.ctx()
                                 .open_url(egui::OpenUrl::new_tab(button.value.clone()));
                         }
-                        "copy" => ui.ctx().copy_text(button.value.clone()),
+                        "copy" if !row.protected => ui.ctx().copy_text(button.value.clone()),
                         "callback" if self.connected => {
                             let _ = self.request.send(Request::PressButton {
                                 peer: key.0,
@@ -45783,7 +45806,11 @@ mod tests {
             app.photo_action(&row, Action::CopyUrl, &ctx);
             app.history[0].protected = true;
             let row = app.history[0].clone();
-            app.photo_action(&row, Action::CopyUrl, &ctx);
+            for action in [Action::CopyUrl, Action::CopyText, Action::CopyFormatted,
+                Action::CopyImage, Action::Save, Action::Forward] {
+                app.photo_action(&row, action, &ctx);
+            }
+            assert!(!app.exporting_photo);
         });
         out.textures_delta.clear();
         assert_eq!(app.masked_link_confirmation.as_ref(), Some(&url));
@@ -48806,6 +48833,20 @@ mod info_media_page_tests {
         pick_viewer_menu_item(&ctx, &mut app, &mut time, peer, tab, "Encaminhar…");
         assert_eq!(app.forward, Some((peer, vec![5020])));
         assert!(app.viewer_closing_at.is_some() || app.media_viewer.is_none());
+    }
+
+    #[test]
+    fn account_deletion_preserves_same_id_in_open_channel() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, true, false);
+        let channel = -1_000_000_000_123;
+        app.peer = Some(channel);
+        app.pictures.entries.insert((channel, 5), None);
+        app.pictures.entries.insert((7, 5), None);
+        app.event(UiEvent::Deleted { peer_id: None, ids: vec![5] });
+        assert!(!app.deleted_ids.contains_key(&channel));
+        assert!(app.pictures.entries.contains_key(&(channel, 5)));
+        assert!(!app.pictures.entries.contains_key(&(7, 5)));
     }
 
     #[test]

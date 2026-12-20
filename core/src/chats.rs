@@ -1720,6 +1720,62 @@ pub async fn mark_listened(tg: &Telegram, peer_id: i64, id: i32) -> Result<(), U
     read_contents(&handles, &peer, vec![id]).await
 }
 
+/// Files are keyed by message, including partial downloads and full photos.
+/// Non-channel deletions can arrive without a peer, even after SQLite eviction.
+pub(crate) fn purge_deleted_media(
+    root: &Path,
+    recent: &crate::tg::RecentMessages,
+    peer: Option<i64>,
+    ids: &[i32],
+) {
+    let ids: std::collections::HashSet<_> = ids.iter().copied().collect();
+    let matches = |p: i64, id: i32| {
+        peer.map_or(p > -1_000_000_000_000, |target| target == p) && ids.contains(&id)
+    };
+    if let Ok(mut cache) = recent.lock() {
+        cache.retain(|&(p, id), _| !matches(p, id));
+    }
+    for dir in ["messages", "files"] {
+        let path = root.join(dir);
+        if path.is_symlink() { continue; }
+        let Ok(entries) = std::fs::read_dir(path) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some((key, _)) = name.to_str().and_then(|n| n.split_once('.')) else { continue };
+            let Some((p, id)) = key.trim_end_matches("_full").split_once('_') else { continue };
+            if let (Ok(p), Ok(id)) = (p.parse(), id.parse())
+                && matches(p, id)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+#[test]
+fn purge_only_deleted_message_files() {
+    let root = std::env::temp_dir().join(format!("rg-purge-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let recent = Default::default();
+    for dir in ["files", "messages"] {
+        let path = root.join(dir);
+        std::fs::create_dir(&path).unwrap();
+        for file in ["7_5.mp4", "7_5_full.jpg", "7_5.12.1.part", "7_50.jpg", "-1000000000123_5.jpg"] {
+            std::fs::write(path.join(file), []).unwrap();
+        }
+    }
+    purge_deleted_media(&root, &recent, None, &[5]);
+    for dir in ["files", "messages"] {
+        let path = root.join(dir);
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 2);
+        assert!(path.join("7_50.jpg").exists());
+        assert!(path.join("-1000000000123_5.jpg").exists());
+    }
+    purge_deleted_media(&root, &recent, Some(-1000000000123), &[5]);
+    assert!(!root.join("messages/-1000000000123_5.jpg").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Stashes a fetched message so thumbnail downloads skip the per-image
 /// refetch; the file reference stays valid long enough for the visible page.
 pub(crate) fn remember_message(tg: &Telegram, peer_id: i64, message: &Message) {
@@ -2160,6 +2216,9 @@ pub async fn save_file(
         .next()
         .flatten()
         .ok_or_else(no_file)?;
+    if matches!(&message.raw, tl::enums::Message::Message(raw) if raw.noforwards) {
+        return Err(UiError::new("PROTECTED_CONTENT", "Protected media cannot be saved"));
+    }
     let media = media::media_of(&message).ok_or_else(no_file)?;
     if media::is_ephemeral(&media) {
         return Err(UiError::new(

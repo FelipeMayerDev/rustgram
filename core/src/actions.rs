@@ -406,6 +406,7 @@ pub async fn delete_messages(
         };
         handles.client.invoke(&request).await?;
     }
+    crate::chats::purge_deleted_media(&tg.cache_dir, &tg.recent_messages, Some(peer_id), ids);
     with_db(&handles.db, |conn| cache::delete_messages(conn, Some(peer_id), ids))?;
     Ok(())
 }

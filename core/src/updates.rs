@@ -497,7 +497,8 @@ mod notification_tests {
     }
 }
 
-pub async fn run(client: Client, receiver: mpsc::Receiver<UpdatesLike>, db: Db, ui: Arc<UiSink>) {
+pub async fn run(client: Client, receiver: mpsc::Receiver<UpdatesLike>, db: Db, ui: Arc<UiSink>,
+    root: std::path::PathBuf, recent: crate::tg::RecentMessages) {
     // No catch-up: grammers would replay every channel's gap one
     // getChannelDifference at a time, and while a slow one (12–45 s seen) is
     // pending Telegram holds every other reply on the connection, stalling
@@ -540,14 +541,14 @@ pub async fn run(client: Client, receiver: mpsc::Receiver<UpdatesLike>, db: Db, 
             notification_gate.reconnect(unix_timestamp());
             events.push(UiEvent::Connection { online: true });
         }
-        events.extend(apply(&db, &ui, first));
+        events.extend(apply(&db, &ui, &root, &recent, first));
         notify_new(&ui, &db, &mut notification_gate, &events);
         // Gather whatever else arrives right away into the same batch.
         while events.len() < MAX_BATCH {
             match timeout(BATCH_WINDOW, stream.next()).await {
                 Ok(Ok(update)) => {
                     let start = events.len();
-                    events.extend(apply(&db, &ui, update));
+                    events.extend(apply(&db, &ui, &root, &recent, update));
                     notify_new(&ui, &db, &mut notification_gate, &events[start..]);
                 }
                 _ => break,
@@ -606,7 +607,7 @@ fn notification_text(message: &MessageRow) -> String {
 }
 
 /// Applies one update to the cache and returns the event for the window.
-fn apply(db: &Db, ui: &UiSink, update: Update) -> Option<UiEvent> {
+fn apply(db: &Db, ui: &UiSink, root: &std::path::Path, recent: &crate::tg::RecentMessages, update: Update) -> Option<UiEvent> {
     match update {
         Update::NewMessage(message) => {
             let peer_id = chats::dialog_id(message.peer_id());
@@ -630,6 +631,7 @@ fn apply(db: &Db, ui: &UiSink, update: Update) -> Option<UiEvent> {
                 .and_then(PeerId::channel)
                 .map(chats::dialog_id);
             let ids = deletion.into_messages();
+            chats::purge_deleted_media(root, recent, peer_id, &ids);
             store(db, |conn| cache::delete_messages(conn, peer_id, &ids));
             Some(UiEvent::Deleted { peer_id, ids })
         }

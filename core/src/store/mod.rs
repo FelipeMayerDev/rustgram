@@ -14,7 +14,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -192,6 +192,10 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     } else if version < 16 {
         tx.execute_batch("ALTER TABLE dialogs ADD COLUMN read_inbox INTEGER")?;
     }
+    if (14..17).contains(&version) {
+        // Old rows have no proof that Telegram permits exporting them.
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN protected INTEGER NOT NULL DEFAULT 1")?;
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -200,6 +204,20 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_v16_treats_unknown_export_permissions_as_protected() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY);
+                            INSERT INTO messages VALUES (42);
+                            PRAGMA user_version = 16;").unwrap();
+        migrate(&mut conn).unwrap();
+        migrate(&mut conn).unwrap();
+        let protected: bool = conn.query_row(
+            "SELECT protected FROM messages WHERE id = 42", [], |row| row.get(0)
+        ).unwrap();
+        assert!(protected);
+    }
 
     #[test]
     fn a_damaged_file_is_replaced_and_still_opens() {

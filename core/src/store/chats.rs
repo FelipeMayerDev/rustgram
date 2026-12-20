@@ -496,6 +496,7 @@ pub const SCHEMA: &str = "
         web TEXT,
         duration INTEGER NOT NULL,
         comments INTEGER NOT NULL,
+        protected INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY (peer_id, id)) WITHOUT ROWID;";
 
 /// Stores one page of the dialog list. `start` is the position of the first
@@ -735,7 +736,7 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
     {
         let mut stmt = tx.prepare(
             "INSERT OR REPLACE INTO messages
-             VALUES (?1, ?2, ?3, enc(?4), ?5, enc(?6), ?7, ?8, ?9, ?10, ?11, enc(?12), ?13, ?14, ?15, ?16, ?17, enc(?18), enc(?19), ?20, ?21)",
+             VALUES (?1, ?2, ?3, enc(?4), ?5, enc(?6), ?7, ?8, ?9, ?10, ?11, enc(?12), ?13, ?14, ?15, ?16, ?17, enc(?18), enc(?19), ?20, ?21, ?22)",
         )?;
         for row in rows {
             stmt.execute(params![
@@ -760,6 +761,7 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
                 row.web.as_ref().map(|web| serde_json::to_string(web).unwrap_or_default()),
                 row.duration,
                 row.comments,
+                row.protected,
             ])?;
         }
     }
@@ -806,11 +808,16 @@ pub fn delete_messages(
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     {
+        let mut clear_preview = tx.prepare(
+            "UPDATE dialogs SET last_text = enc(''), last_id = 0, last_outgoing = 0
+             WHERE last_id = ?1 AND (peer_id = ?2 OR (?2 IS NULL AND peer_id > ?3))",
+        )?;
         let mut in_channel =
             tx.prepare("DELETE FROM messages WHERE peer_id = ?1 AND id = ?2")?;
         let mut elsewhere =
             tx.prepare("DELETE FROM messages WHERE id = ?1 AND peer_id > ?2")?;
         for id in ids {
+            clear_preview.execute(params![id, channel_peer_id, CHANNEL_ID_CEILING])?;
             match channel_peer_id {
                 Some(peer_id) => in_channel.execute(params![peer_id, id])?,
                 None => elsewhere.execute(params![id, CHANNEL_ID_CEILING])?,
@@ -829,7 +836,7 @@ pub fn load_messages(
 ) -> rusqlite::Result<Vec<MessageRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, peer_id, sender_id, dec(sender_name), date, dec(text), kind, outgoing, edited,
-                image_w, image_h, dec(file_name), file_size, playable, grouped_id, reactions, reply_to_id, dec(entities), dec(web), duration, comments
+                image_w, image_h, dec(file_name), file_size, playable, grouped_id, reactions, reply_to_id, dec(entities), dec(web), duration, comments, protected
          FROM messages WHERE peer_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
     )?;
     stmt.query_map(
@@ -846,7 +853,7 @@ pub fn load_messages(
                 sticker_emoji: String::new(),
                 special_media: None,
                 outgoing: row.get(7)?,
-                protected: false,
+                protected: row.get(21)?,
                 edited: row.get(8)?,
                 send_state: SendState::Sent,
                 image_w: row.get(9)?,
@@ -1068,6 +1075,22 @@ mod tests {
         assert_eq!(page[0], message(10));
         assert_eq!(ids(&load_messages(&conn, 7, Some(7), 4).unwrap()), [6, 5, 4, 3]);
         assert!(load_messages(&conn, 8, None, 4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn protected_rows_and_deleted_previews_respect_channel_scope() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let channel = -1_000_000_000_123;
+        let make = |id| DialogRow { last_id: 5, ..dialog(id, "chat") };
+        save_dialogs(&mut conn, 0, &[make(7), make(channel)]).unwrap();
+        let row = MessageRow { peer_id: 7, protected: true, ..message(5) };
+        save_messages(&mut conn, &[row]).unwrap();
+        assert!(load_messages(&conn, 7, None, 1).unwrap()[0].protected);
+        delete_messages(&mut conn, None, &[5]).unwrap();
+        let rows = load_dialogs(&conn).unwrap();
+        assert!(rows.iter().any(|d| d.id == 7 && d.last_text.is_empty() && d.last_id == 0));
+        assert!(rows.iter().any(|d| d.id == channel && d.last_text == "hi" && d.last_id == 5));
     }
 
     #[test]

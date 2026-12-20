@@ -555,8 +555,8 @@ send_album true "Send two to ten base64 photos or documents together" {peer:i64,
 get_account false "Get current Telegram profile" {} => c::peer_info(tg,my_id(tg).await?);
 list_chats false "List cached chats, including archived dialogs" {} => c::cached_dialogs(tg);
 get_chat false "Get user, channel or group details" {peer:i64} => c::peer_info(tg,peer);
-download_file false "Download a message attachment to the client cache and return its local path" {peer:i64,id:i32} => c::message_file(tg,peer,id,|_|{});
-download_photo false "Get the cached path of a full-size photo" {peer:i64,id:i32} => c::message_photo_full(tg,peer,id);
+download_file false "Download a message attachment to the client cache and return its local path" {peer:i64,id:i32} => { super::check_export(tg,peer,id).await?; c::message_file(tg,peer,id,|_|{}) };
+download_photo false "Get the cached path of a full-size photo" {peer:i64,id:i32} => { super::check_export(tg,peer,id).await?; c::message_photo_full(tg,peer,id) };
 get_avatar false "Get cached avatar path by chat and photo ID" {peer:i64,photo_id:String} => c::avatar(tg,peer,&photo_id);
 allowed_reactions false "List allowed reactions for a chat" {peer:i64} => a::allowed_reactions(tg,peer);
 list_members false "List visible group members" {peer:i64} => c::group_members(tg,peer);
