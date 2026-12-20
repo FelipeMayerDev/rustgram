@@ -2482,6 +2482,10 @@ pub struct PeerInfo {
     /// or admin with `delete_messages`). None for private chats.
     #[serde(default)]
     pub can_delete_messages: Option<bool>,
+    /// Whether the account may edit the chat's name and description (creator,
+    /// or admin with `change_info`; any admin of a basic group). None for users.
+    #[serde(default)]
+    pub can_change_info: Option<bool>,
     /// Slow mode interval; None when off or the account is exempt (admin/creator).
     #[serde(default)]
     pub slowmode_seconds: Option<i32>,
@@ -2741,6 +2745,7 @@ async fn peer_info_impl(
         can_manage,
         can_pin_messages: peer_pin_messages_permission(&peer, unix_now()),
         can_delete_messages: peer_delete_messages_permission(&peer),
+        can_change_info: peer_change_info_permission(&peer),
         slowmode_seconds: extra.slowmode_seconds.filter(|_| !can_manage),
         slowmode_next_send_date: extra.slowmode_next_send_date.filter(|_| !can_manage),
         verified: summary.verified,
@@ -2834,6 +2839,27 @@ fn peer_delete_messages_permission(peer: &Peer) -> Option<bool> {
     match peer {
         Peer::Group(group) => match &group.raw {
             ChatType::Chat(raw) => allowed(raw.creator, raw.admin_rights.as_ref()),
+            ChatType::Channel(raw) => allowed(raw.creator, raw.admin_rights.as_ref()),
+            _ => None,
+        },
+        Peer::Channel(channel) => allowed(channel.raw.creator, channel.raw.admin_rights.as_ref()),
+        Peer::Community(community) => {
+            allowed(community.raw.creator, community.raw.admin_rights.as_ref())
+        }
+        Peer::User(_) => None,
+    }
+}
+
+/// tdesktop's `canEditInformation` for admins: creator or `change_info`.
+/// Basic groups give every admin that right, as tdesktop's `amCreator() || hasAdminRights()`.
+fn peer_change_info_permission(peer: &Peer) -> Option<bool> {
+    use tl::enums::{Chat as ChatType, ChatAdminRights};
+    let allowed = |creator: bool, rights: Option<&ChatAdminRights>| {
+        Some(creator || matches!(rights, Some(ChatAdminRights::Rights(r)) if r.change_info))
+    };
+    match peer {
+        Peer::Group(group) => match &group.raw {
+            ChatType::Chat(raw) => Some(raw.creator || raw.admin_rights.is_some()),
             ChatType::Channel(raw) => allowed(raw.creator, raw.admin_rights.as_ref()),
             _ => None,
         },
