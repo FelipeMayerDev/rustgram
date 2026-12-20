@@ -72,12 +72,17 @@ impl Menu<'_> {
     /// A row that stays visible but greyed out and inert while `enabled` is
     /// false, explaining why in `disabled_hint` on hover.
     pub fn item_enabled(&mut self, icon: Icon, label: &str, enabled: bool, disabled_hint: &str) -> bool {
-        self.row_enabled(Some(icon), label, enabled, disabled_hint)
+        self.row_enabled(Some(icon), label, enabled, false, disabled_hint)
+    }
+
+    /// A red [`Self::item_enabled`], like tdesktop's "Mute forever".
+    pub fn danger_enabled(&mut self, icon: Icon, label: &str, enabled: bool, disabled_hint: &str) -> bool {
+        self.row_enabled(Some(icon), label, enabled, true, disabled_hint)
     }
 
     /// An icon-less [`Self::item_enabled`], for choices inside a submenu.
     pub fn choice_enabled(&mut self, label: &str, enabled: bool, disabled_hint: &str) -> bool {
-        self.row_enabled(None, label, enabled, disabled_hint)
+        self.row_enabled(None, label, enabled, false, disabled_hint)
     }
 
     /// Small muted text that wraps inside the menu, like an offline notice.
@@ -91,9 +96,9 @@ impl Menu<'_> {
             });
     }
 
-    fn row_enabled(&mut self, icon: Option<Icon>, label: &str, enabled: bool, disabled_hint: &str) -> bool {
+    fn row_enabled(&mut self, icon: Option<Icon>, label: &str, enabled: bool, danger: bool, disabled_hint: &str) -> bool {
         if enabled {
-            return self.item_colored(icon, label, false, None);
+            return self.item_colored(icon, label, danger, None);
         }
         let style = self.theme.photo_menu;
         let (row, response) = self

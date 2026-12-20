@@ -3914,6 +3914,8 @@ enum ChatMenuPick {
     Report,
     ToggleFolder(i32),
     NewFolder,
+    Mute(i32),
+    MuteFor,
 }
 
 /// The folder with `peer` added to or removed from its always-included chats.
@@ -12058,10 +12060,10 @@ fn dialog_notification_menu(
     row: &DialogRow,
     connected: bool,
     request: &mpsc::Sender<Request>,
-) {
+) -> Option<ChatMenuPick> {
     // Like tdesktop, Saved Messages have no notifications to silence.
     if row.kind == "saved" {
-        return;
+        return None;
     }
     if row.muted {
         if items.item_enabled(Icon::Unmute, "Ativar som", connected, OFFLINE_NOTIFICATIONS_HINT) {
@@ -12070,31 +12072,29 @@ fn dialog_notification_menu(
                 mute_until: 0,
             });
         }
-        return;
+        return None;
     }
-    let mut mute_until = None;
-    items.submenu(Icon::Mute, "Silenciar por", |choices| {
-        for (label, until) in [
-            ("1 hora", mute_until_after(60 * 60)),
-            ("8 horas", mute_until_after(8 * 60 * 60)),
-            ("2 dias", mute_until_after(2 * 24 * 60 * 60)),
-            ("Para sempre", i32::MAX),
-        ] {
-            if choices.choice_enabled(label, connected, OFFLINE_NOTIFICATIONS_HINT) {
-                mute_until = Some(until);
-            }
-        }
-        if !connected {
-            choices.separator();
-            choices.note(OFFLINE_NOTIFICATIONS_HINT);
-        }
-    });
-    if let Some(mute_until) = mute_until {
-        let _ = request.send(Request::Mute {
-            peer: row.id,
-            mute_until,
-        });
+    items.submenu(Icon::Mute, MUTE_MENU_LABEL, |choices| mute_choices(choices, connected)).flatten()
+}
+
+const MUTE_MENU_LABEL: &str = "Silenciar notificações";
+
+/// tdesktop's mute submenu (`MuteMenu::FillMuteMenu`): "Mute for…" opens the
+/// duration box and "Mute forever" is red. "Select tone" and the per-chat
+/// "Disable sound" toggle are left out: the worker only sets `mute_until`.
+fn mute_choices(choices: &mut crate::widgets::Menu, connected: bool) -> Option<ChatMenuPick> {
+    let mut pick = None;
+    if choices.item_enabled(Icon::Schedule, "Silenciar por…", connected, OFFLINE_NOTIFICATIONS_HINT) {
+        pick = Some(ChatMenuPick::MuteFor);
     }
+    if choices.danger_enabled(Icon::Mute, "Silenciar para sempre", connected, OFFLINE_NOTIFICATIONS_HINT) {
+        pick = Some(ChatMenuPick::Mute(i32::MAX));
+    }
+    if !connected {
+        choices.separator();
+        choices.note(OFFLINE_NOTIFICATIONS_HINT);
+    }
+    pick
 }
 
 /// tdesktop's "Adicionar à pasta", "Denunciar" and "Bloquear usuário" rows.
@@ -14270,6 +14270,10 @@ pub struct CacheChat {
     confirm_delete: Option<ConfirmDelete>,
     confirm_chat_action: Option<ChatActionConfirmation>,
     confirm_chat_action_pending: bool,
+    /// Peer whose "Silenciar por…" duration box is open.
+    mute_for: Option<i64>,
+    /// Skips the frame of the opening click, which would close the box at once.
+    mute_for_pending: bool,
     forward: Option<(i64, Vec<i32>)>,
     forward_query: String,
     forward_target: Option<i64>,
@@ -15547,6 +15551,8 @@ impl CacheChat {
                 action: ChatListAction::ClearHistory,
             }),
             confirm_chat_action_pending: false,
+            mute_for: None,
+            mute_for_pending: false,
             forward: None,
             forward_query: String::new(),
             forward_target: None,
@@ -17731,6 +17737,48 @@ impl CacheChat {
                 self.open_folder_editor(None);
                 if let Some(editor) = self.folder_editor.as_mut() { editor.folder.include.push(peer); }
             }
+            ChatMenuPick::Mute(mute_until) => { let _ = self.request.send(Request::Mute { peer, mute_until }); }
+            ChatMenuPick::MuteFor => {
+                self.mute_for = Some(peer);
+                self.mute_for_pending = true;
+            }
+        }
+    }
+
+    /// tdesktop's "Mute for…" box: pick a duration, the chat is muted until then.
+    fn mute_for_window(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.mute_for_pending) {
+            ctx.request_repaint();
+            return;
+        }
+        let Some(peer) = self.mute_for else { return };
+        let theme = crate::theme::current(ctx);
+        let frame = egui::Frame::popup(&ctx.global_style())
+            .fill(theme.colors.window_bg)
+            .inner_margin(egui::Margin::same(18))
+            .corner_radius(8)
+            .stroke(egui::Stroke::new(1.0, theme.colors.border));
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::new("mute_for")).frame(frame)
+            .backdrop_color(Color32::from_black_alpha(150))
+            .show(ctx, |ui| {
+                ui.set_width(260.0);
+                ui.heading("Silenciar notificações por…");
+                ui.add_space(8.0);
+                let mut menu = crate::widgets::Menu::new(ui);
+                for (label, hours) in [("1 hora", 1), ("8 horas", 8), ("1 dia", 24), ("3 dias", 72), ("1 semana", 168)] {
+                    if menu.choice_enabled(label, true, "") {
+                        let _ = self.request.send(Request::Mute { peer, mute_until: mute_until_after(hours * 60 * 60) });
+                        close = true;
+                    }
+                }
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close |= ui.button("Cancelar").clicked();
+                });
+            });
+        if close || modal.should_close() {
+            self.mute_for = None;
         }
     }
 
@@ -28621,6 +28669,7 @@ impl CacheChat {
         self.forum_topics_window(ctx);
         self.schedule_message_window(ctx);
         self.scheduled_messages_window(ctx);
+        self.mute_for_window(ctx);
         self.pinned_list_panel(ctx);
         self.group_creator_window(ctx);
         self.channel_creator_window(ctx);
@@ -36296,7 +36345,9 @@ impl CacheChat {
                                     }
                                 }
                                 if show_actions || mute_preview {
-                                    dialog_notification_menu(items, row, connected, &self.request);
+                                    if let Some(pick) = dialog_notification_menu(items, row, connected, &self.request) {
+                                        chat_menu_pick = Some((context_peer, pick));
+                                    }
                                 }
                                 if show_actions || self.read_state_menu_fixture {
                                     let (icon, label) = if row.unread > 0 {
@@ -37670,7 +37721,9 @@ impl CacheChat {
                                 }
                             }
                             if show_actions || mute_preview {
-                                dialog_notification_menu(items, row, connected, &self.request);
+                                if let Some(pick) = dialog_notification_menu(items, row, connected, &self.request) {
+                                    chat_menu_pick = Some((context_peer, pick));
+                                }
                             }
                             if show_actions || self.read_state_menu_fixture {
                                 let (icon, label) = if row.unread > 0 {
@@ -37833,28 +37886,12 @@ impl CacheChat {
                 ui.close();
             }
         } else if dialog.kind != "saved" {
-            let mut mute_until = None;
-            drawer_submenu(ui, "cm-mute", Icon::Mute, "Silenciar por", |choices| {
-                for (label, until) in [
-                    ("1 hora", mute_until_after(60 * 60)),
-                    ("8 horas", mute_until_after(8 * 60 * 60)),
-                    ("2 dias", mute_until_after(2 * 24 * 60 * 60)),
-                    ("Para sempre", i32::MAX),
-                ] {
-                    if choices.choice_enabled(label, connected, OFFLINE_NOTIFICATIONS_HINT) {
-                        mute_until = Some(until);
-                    }
-                }
-                if !connected {
-                    choices.separator();
-                    choices.note(OFFLINE_NOTIFICATIONS_HINT);
-                }
+            let mut mute = None;
+            drawer_submenu(ui, "cm-mute", Icon::Mute, MUTE_MENU_LABEL, |choices| {
+                mute = mute_choices(choices, connected);
             });
-            if let Some(mute_until) = mute_until {
-                let _ = self.request.send(Request::Mute {
-                    peer: dialog.id,
-                    mute_until,
-                });
+            if let Some(mute) = mute {
+                self.apply_chat_menu_pick(dialog.id, mute);
                 ui.close();
             }
         }
@@ -49740,6 +49777,8 @@ mod tests {
         app: CacheChat,
         requests: mpsc::Receiver<Request>,
         time: f64,
+        /// Draws the chat header ⋮ menu for this chat instead of the list.
+        header: Option<DialogRow>,
     }
 
     impl ChatListMenuDriver {
@@ -49750,7 +49789,7 @@ mod tests {
             app.connected = connected;
             let (tx, requests) = mpsc::channel();
             app.request = tx;
-            Self { ctx, app, requests, time: 0.0 }
+            Self { ctx, app, requests, time: 0.0, header: None }
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, Pos2)> {
@@ -49762,8 +49801,16 @@ mod tests {
                 ..Default::default()
             };
             let app = &mut self.app;
+            let header = self.header.clone();
             let mut output = self.ctx.run_ui(input, |ui| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| app.chats(ui));
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| match &header {
+                    Some(dialog) => {
+                        let menu = ui.button("⋮");
+                        app.chat_header_menu(&menu, Some(dialog), true);
+                    }
+                    None => app.chats(ui),
+                });
+                app.mute_for_window(ui.ctx());
             });
             output.textures_delta.clear();
             output
@@ -49840,42 +49887,87 @@ mod tests {
             let mut list = ChatListMenuDriver::new(v2, true);
             let peer = list.app.dialogs[0].id;
             let menu = list.open_menu();
-            let mute = painted(&menu, "Silenciar por").expect("mute submenu row");
-            assert!(painted(&menu, "1 hora").is_none(), "v2={v2}: submenu opened by itself");
+            let mute = painted(&menu, "Silenciar notificações").expect("mute submenu row");
+            assert!(painted(&menu, "Silenciar para sempre").is_none(), "v2={v2}: submenu opened by itself");
 
             let submenu = list.hover(mute);
-            let hour = painted(&submenu, "1 hora").expect("hover opens the durations");
-            list.hover(hour);
-            let after = list.click(hour, egui::PointerButton::Primary);
+            assert!(painted(&submenu, "Silenciar por…").is_some(), "v2={v2}");
+            let forever = painted(&submenu, "Silenciar para sempre").expect("hover opens the submenu");
+            list.hover(forever);
+            let after = list.click(forever, egui::PointerButton::Primary);
             assert!(
-                painted(&after, "Silenciar por").is_none() && painted(&after, "1 hora").is_none(),
-                "v2={v2}: picking a duration must close the menu and its submenu"
+                painted(&after, "Silenciar notificações").is_none() && painted(&after, "Silenciar para sempre").is_none(),
+                "v2={v2}: picking must close the menu and its submenu"
             );
-            let mutes = list.mutes();
-            assert_eq!(mutes.len(), 1, "v2={v2}");
-            assert_eq!(mutes[0].0, peer);
-            assert!(i64::from(mutes[0].1) > chrono_now_for_test(), "v2={v2}: mute ends in the future");
+            assert_eq!(list.mutes(), vec![(peer, i32::MAX)], "v2={v2}");
 
             // Escape and a click outside both close the menu with the submenu open.
             for close_outside in [false, true] {
                 let menu = list.open_menu();
-                list.hover(painted(&menu, "Silenciar por").expect("mute row"));
+                list.hover(painted(&menu, "Silenciar notificações").expect("mute row"));
                 let closed = if close_outside {
                     list.click(pos2(410.0, 710.0), egui::PointerButton::Primary)
                 } else {
                     list.escape()
                 };
                 assert!(
-                    painted(&closed, "Silenciar por").is_none() && painted(&closed, "1 hora").is_none(),
+                    painted(&closed, "Silenciar notificações").is_none() && painted(&closed, "Silenciar por…").is_none(),
                     "v2={v2} outside={close_outside}: menu stayed open"
                 );
                 // Reopening starts with the submenu closed.
                 let reopened = list.open_menu();
-                assert!(painted(&reopened, "Silenciar por").is_some());
-                assert!(painted(&reopened, "1 hora").is_none(), "v2={v2}: stale submenu");
+                assert!(painted(&reopened, "Silenciar notificações").is_some());
+                assert!(painted(&reopened, "Silenciar por…").is_none(), "v2={v2}: stale submenu");
                 list.escape();
             }
             assert!(list.mutes().is_empty(), "v2={v2}: closing must not mute");
+        }
+    }
+
+    /// Picks "Silenciar por…" from the open mute submenu, then "8 horas" in the box.
+    fn mute_for_eight_hours(list: &mut ChatListMenuDriver, menu: &[(String, Pos2)], peer: i64, v2: bool) {
+        let submenu = list.hover(painted(menu, "Silenciar notificações").expect("mute row"));
+        let mute_for = painted(&submenu, "Silenciar por…").expect("mute for row");
+        list.hover(mute_for);
+        list.click(mute_for, egui::PointerButton::Primary);
+        let dialog = list.settle();
+        assert_eq!(list.app.mute_for, Some(peer), "v2={v2}");
+        assert!(list.mutes().is_empty(), "v2={v2}: opening the box must not mute");
+        assert!(painted(&dialog, "Silenciar para sempre").is_none(), "v2={v2}: menu stayed open");
+        for label in ["1 hora", "1 dia", "3 dias", "1 semana"] {
+            assert!(painted(&dialog, label).is_some(), "v2={v2}: {label} missing");
+        }
+        let closed = list.click(painted(&dialog, "8 horas").expect("8 horas"), egui::PointerButton::Primary);
+        assert!(painted(&closed, "8 horas").is_none() && list.app.mute_for.is_none(), "v2={v2}");
+        let mutes = list.mutes();
+        assert_eq!(mutes.len(), 1, "v2={v2}");
+        assert_eq!(mutes[0].0, peer);
+        let left = i64::from(mutes[0].1) - chrono_now_for_test();
+        assert!((8 * 3600 - 5..=8 * 3600).contains(&left), "v2={v2}: {left}");
+    }
+
+    #[test]
+    fn mute_for_opens_the_duration_box_from_list_and_header_menus() {
+        for v2 in [false, true] {
+            let mut list = ChatListMenuDriver::new(v2, true);
+            let peer = list.app.dialogs[0].id;
+            let menu = list.open_menu();
+            mute_for_eight_hours(&mut list, &menu, peer, v2);
+
+            // Header ⋮ menu: same submenu, same box.
+            let mut header = ChatListMenuDriver::new(v2, true);
+            header.header = Some(header.app.dialogs[0].clone());
+            let button = painted(&header.settle(), "⋮").expect("menu button");
+            header.click(button, egui::PointerButton::Primary);
+            let menu = (0..30).map(|_| header.settle()).last().unwrap(); // let the reveal finish
+            mute_for_eight_hours(&mut header, &menu, peer, v2);
+
+            let menu = header.click(button, egui::PointerButton::Primary);
+            let submenu = header.hover(painted(&menu, "Silenciar notificações").expect("mute row"));
+            let forever = painted(&submenu, "Silenciar para sempre").expect("forever row");
+            header.hover(forever);
+            header.click(forever, egui::PointerButton::Primary);
+            assert_eq!(header.mutes(), vec![(peer, i32::MAX)], "v2={v2}");
         }
     }
 
@@ -49903,19 +49995,21 @@ mod tests {
             // Unmuted: the durations are disabled and the reason is shown.
             list.app.dialogs[0].muted = false;
             let menu = list.open_menu();
-            let submenu = list.hover(painted(&menu, "Silenciar por").expect("mute row"));
+            let submenu = list.hover(painted(&menu, "Silenciar notificações").expect("mute row"));
             assert!(painted(&submenu, OFFLINE_NOTIFICATIONS_HINT).is_some(), "v2={v2}");
-            let hour = painted(&submenu, "1 hora").expect("durations listed");
-            list.hover(hour);
-            list.click(hour, egui::PointerButton::Primary);
-            assert!(list.mutes().is_empty(), "v2={v2}: offline mute was sent");
+            for label in ["Silenciar para sempre", "Silenciar por…"] {
+                let row = painted(&list.hover(painted(&menu, "Silenciar notificações").unwrap()), label).expect("choices listed");
+                list.hover(row);
+                list.click(row, egui::PointerButton::Primary);
+            }
+            assert!(list.mutes().is_empty() && list.app.mute_for.is_none(), "v2={v2}: offline mute was sent");
 
             // The read-state preview has no notification actions to fake.
             let mut list = ChatListMenuDriver::new(v2, false);
             list.app.read_state_menu_fixture = true;
             let menu = list.open_menu();
             assert!(painted(&menu, "Marcar como não lida").is_some(), "v2={v2}");
-            assert!(painted(&menu, "Silenciar por").is_none() && painted(&menu, "Ativar som").is_none());
+            assert!(painted(&menu, "Silenciar notificações").is_none() && painted(&menu, "Ativar som").is_none());
         }
     }
 
@@ -49927,7 +50021,7 @@ mod tests {
             let menu = list.open_menu();
             let archive = painted(&menu, "Arquivar").expect("offline archive row");
             assert!(painted(&menu, "Fixar").is_some());
-            assert!(painted(&menu, "Silenciar por").is_some());
+            assert!(painted(&menu, "Silenciar notificações").is_some());
             let after = list.click(archive, egui::PointerButton::Primary);
             assert!(painted(&after, "Arquivar").is_some());
             assert!(!list.requests.try_iter().any(|req| matches!(req, super::Request::Archive { .. })));
@@ -50007,7 +50101,7 @@ mod tests {
             list.app.dialogs[0].kind = "saved".to_owned();
             let menu = list.open_menu();
             assert!(painted(&menu, "Limpar histórico").is_some(), "v2={v2}: menu not open");
-            assert!(painted(&menu, "Silenciar por").is_none() && painted(&menu, "Ativar som").is_none());
+            assert!(painted(&menu, "Silenciar notificações").is_none() && painted(&menu, "Ativar som").is_none());
         }
     }
 
@@ -50085,10 +50179,10 @@ mod tests {
             list.app.chat_context_menu_preview_pending = true;
             list.app.peer = Some(list.app.dialogs[0].id);
             let menu = list.settle();
-            assert!(painted(&menu, "Silenciar por").is_some(), "v2={v2}: preview did not open");
+            assert!(painted(&menu, "Silenciar notificações").is_some(), "v2={v2}: preview did not open");
             let closed = list.escape();
-            assert!(painted(&closed, "Silenciar por").is_none(), "v2={v2}: preview reopened");
-            assert!(painted(&list.settle(), "Silenciar por").is_none(), "v2={v2}");
+            assert!(painted(&closed, "Silenciar notificações").is_none(), "v2={v2}: preview reopened");
+            assert!(painted(&list.settle(), "Silenciar notificações").is_none(), "v2={v2}");
         }
     }
 
