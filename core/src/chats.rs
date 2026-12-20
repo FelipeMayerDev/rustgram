@@ -2452,6 +2452,10 @@ pub struct PeerInfo {
     /// messages. None means the peer type did not expose enough data.
     #[serde(default)]
     pub can_pin_messages: Option<bool>,
+    /// Whether the account may delete other members' messages here (creator,
+    /// or admin with `delete_messages`). None for private chats.
+    #[serde(default)]
+    pub can_delete_messages: Option<bool>,
     /// Slow mode interval; None when off or the account is exempt (admin/creator).
     #[serde(default)]
     pub slowmode_seconds: Option<i32>,
@@ -2705,6 +2709,7 @@ async fn peer_info_impl(
         muted: extra.muted,
         can_manage,
         can_pin_messages: peer_pin_messages_permission(&peer, unix_now()),
+        can_delete_messages: peer_delete_messages_permission(&peer),
         slowmode_seconds: extra.slowmode_seconds.filter(|_| !can_manage),
         slowmode_next_send_date: extra.slowmode_next_send_date.filter(|_| !can_manage),
         verified: summary.verified,
@@ -2785,6 +2790,26 @@ fn peer_pin_messages_permission(peer: &Peer, now: i64) -> Option<bool> {
             None,
             community.raw.default_banned_rights.as_ref(),
         ),
+        Peer::User(_) => None,
+    }
+}
+
+/// tdesktop's `canDeleteMessages()`: creator, or admin with `delete_messages`.
+fn peer_delete_messages_permission(peer: &Peer) -> Option<bool> {
+    use tl::enums::{Chat as ChatType, ChatAdminRights};
+    let allowed = |creator: bool, rights: Option<&ChatAdminRights>| {
+        Some(creator || matches!(rights, Some(ChatAdminRights::Rights(r)) if r.delete_messages))
+    };
+    match peer {
+        Peer::Group(group) => match &group.raw {
+            ChatType::Chat(raw) => allowed(raw.creator, raw.admin_rights.as_ref()),
+            ChatType::Channel(raw) => allowed(raw.creator, raw.admin_rights.as_ref()),
+            _ => None,
+        },
+        Peer::Channel(channel) => allowed(channel.raw.creator, channel.raw.admin_rights.as_ref()),
+        Peer::Community(community) => {
+            allowed(community.raw.creator, community.raw.admin_rights.as_ref())
+        }
         Peer::User(_) => None,
     }
 }
