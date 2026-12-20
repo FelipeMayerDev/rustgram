@@ -2193,8 +2193,10 @@ fn pin_action_available(channel: bool, service_message: bool, can_post: bool) ->
     !service_message && (!channel || can_post)
 }
 
-fn delete_everyone_available(outgoing: bool) -> bool {
-    outgoing
+/// tdesktop: own messages, or any message when the account can delete
+/// other members' messages (creator / admin with `delete_messages`).
+fn delete_everyone_available(outgoing: bool, can_delete_others: bool) -> bool {
+    outgoing || can_delete_others
 }
 
 fn delete_for_everyone(peer: i64, requested_revoke: bool) -> bool {
@@ -16087,6 +16089,7 @@ impl CacheChat {
                     muted: false,
                     can_manage: false,
                     can_pin_messages: Some(false),
+                    can_delete_messages: None,
                     slowmode_seconds: None,
                     slowmode_next_send_date: None,
                     verified: false,
@@ -16503,6 +16506,7 @@ impl CacheChat {
                     muted: false,
                     can_manage: false,
                     can_pin_messages: None,
+                    can_delete_messages: None,
                     slowmode_seconds: None,
                     slowmode_next_send_date: None,
                     verified: true,
@@ -23162,6 +23166,11 @@ impl CacheChat {
         self.pinned.rows.iter().any(|(id, _)| *id == row.id)
     }
 
+    /// Cached admin right to delete other members' messages in `peer`.
+    fn can_delete_others(&self, peer: i64) -> bool {
+        self.peer_info.get(&peer).and_then(|info| info.can_delete_messages) == Some(true)
+    }
+
     fn set_delete_confirmation(
         &mut self,
         peer: i64,
@@ -29383,7 +29392,7 @@ impl CacheChat {
             && image_message(&row)
             && (row.playable || viewer_menu_fixture);
         let deletable = !channel;
-        let deletable_everyone = delete_everyone_available(row.outgoing);
+        let deletable_everyone = delete_everyone_available(row.outgoing, self.can_delete_others(key.0));
         let mut menu_items: Vec<(&'static str, Option<Icon>, Option<MenuGlyph>, bool, ViewerAction)> =
             Vec::new();
         if self.peer == Some(key.0) {
@@ -30435,18 +30444,19 @@ impl CacheChat {
             .count();
         let selected = self.selection.len();
         let can_forward_selected = selected_messages_forwardable(&self.selection, &self.history);
+        let others = self.can_delete_others(peer);
         let can_delete_selected = !channel_peer(peer)
             || self.selection.iter().all(|id| {
                 self.history
                     .iter()
                     .find(|row| row.id == *id && row.peer_id == peer)
-                    .is_some_and(|row| delete_everyone_available(row.outgoing))
+                    .is_some_and(|row| delete_everyone_available(row.outgoing, others))
             });
         let can_revoke_selected = self.selection.iter().all(|id| {
             self.history
                 .iter()
                 .find(|row| row.id == *id && row.peer_id == peer)
-                .is_some_and(|row| row.outgoing)
+                .is_some_and(|row| delete_everyone_available(row.outgoing, others))
         });
         let label = ui.painter().layout_no_wrap(
             if selected == 1 {
@@ -30543,18 +30553,19 @@ impl CacheChat {
             .count();
         let selected = self.selection.len();
         let can_forward_selected = selected_messages_forwardable(&self.selection, &self.history);
+        let others = self.can_delete_others(peer);
         let can_delete_selected = !channel_peer(peer)
             || self.selection.iter().all(|id| {
                 self.history
                     .iter()
                     .find(|row| row.id == *id && row.peer_id == peer)
-                    .is_some_and(|row| delete_everyone_available(row.outgoing))
+                    .is_some_and(|row| delete_everyone_available(row.outgoing, others))
             });
         let can_revoke_selected = self.selection.iter().all(|id| {
             self.history
                 .iter()
                 .find(|row| row.id == *id && row.peer_id == peer)
-                .is_some_and(|row| row.outgoing)
+                .is_some_and(|row| delete_everyone_available(row.outgoing, others))
         });
         let label = ui.painter().layout_no_wrap(
             if selected == 1 {
@@ -42930,12 +42941,14 @@ impl CacheChat {
                         translate: !fixture_select_only && translatable(row),
                         delete: !fixture_select_only && regular && !channel,
                         // `can_post` does not grant permission to remove other
-                        // authors' channel posts. Only offer the operation
-                        // when ownership is known; Telegram checks admin
-                        // delete rights server-side where they are not cached.
+                        // authors' posts; admin delete rights come from the
+                        // cached PeerInfo (creator / `delete_messages`).
                         delete_everyone: !fixture_select_only
                             && regular
-                            && delete_everyone_available(row.outgoing),
+                            && delete_everyone_available(
+                                row.outgoing,
+                                self.can_delete_others(row.peer_id),
+                            ),
                         expand_reactions: !fixture_select_only && self.reaction_picker_fixture,
                         reactions,
                         mine: if fixture_select_only {
@@ -46750,6 +46763,7 @@ mod tests {
                     muted: false,
                     can_manage: false,
                     can_pin_messages: None,
+                    can_delete_messages: None,
                     slowmode_seconds: None,
                     slowmode_next_send_date: None,
                     verified: false,
@@ -46822,8 +46836,9 @@ mod tests {
         assert!(pin_action_available(true, false, true));
         assert!(!pin_action_available(false, true, true));
 
-        assert!(delete_everyone_available(true));
-        assert!(!delete_everyone_available(false));
+        assert!(delete_everyone_available(true, false));
+        assert!(!delete_everyone_available(false, false));
+        assert!(delete_everyone_available(false, true));
     }
 
     #[test]
@@ -46913,6 +46928,7 @@ mod tests {
             muted: false,
             can_manage: false,
             can_pin_messages: None,
+            can_delete_messages: None,
             slowmode_seconds: None,
             slowmode_next_send_date: None,
             verified: false,
@@ -49822,6 +49838,66 @@ mod tests {
         fn click_text(&mut self, label: &str) {
             let pos = self.frame(1.0 / 60.0, vec![]).into_iter().find(|(text, _)| text == label).expect(label).1;
             self.frame(1.0 / 60.0, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }, egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        }
+    }
+
+    /// tdesktop shows Delete on another member's supergroup message only when
+    /// the account is creator / admin with `delete_messages`.
+    #[test]
+    fn admin_delete_right_offers_delete_on_others_messages() {
+        let peer = -1_000_000_000_042;
+        for v2 in [false, true] {
+            for admin in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.global_style_mut(|style| style.animation_time = 0.0);
+                let mut app = make_visual_v2_test_app(&ctx, v2, false);
+                app.dialogs = vec![super::folder_fixture_dialog(peer, "supergroup", "Equipe", 0, false, false, true, 0)];
+                app.peer = Some(peer);
+                app.history = vec![super::fixture_message(peer, 1, "Mensagem da Marina", Local::now().timestamp())];
+                assert!(!app.history[0].outgoing);
+                let mut info = peer_info_with_online(peer, None);
+                info.can_delete_messages = Some(admin);
+                app.peer_info.insert(peer, info);
+                app.peer_info_requested.insert(peer);
+                app.live = true;
+                app.connected = true;
+                let (request_tx, _requests) = mpsc::channel();
+                app.request = request_tx;
+                let mut frame = |events: Vec<egui::Event>| {
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                        events,
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest());
+                    });
+                    output.textures_delta.clear();
+                    output.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos + text.galley.size() * 0.5)),
+                        _ => None,
+                    }).collect::<Vec<(String, Pos2)>>()
+                };
+                frame(vec![]);
+                let texts = frame(vec![]);
+                let pos = painted(&texts, "Mensagem da Marina").expect("message painted");
+                let press = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(vec![egui::Event::PointerMoved(pos)]);
+                frame(vec![press(true), press(false)]);
+                let menu = frame(vec![]);
+                assert!(painted(&menu, "Responder").is_some(), "v2={v2}: menu did not open");
+                assert_eq!(
+                    painted(&menu, "Excluir para todos").is_some(),
+                    admin,
+                    "v2={v2} admin={admin}"
+                );
+                assert!(painted(&menu, "Excluir para mim").is_none(), "v2={v2}: supergroups only delete for everyone");
+            }
         }
     }
 
