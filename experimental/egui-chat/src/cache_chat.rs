@@ -22514,6 +22514,14 @@ impl CacheChat {
                     let _ = self.request.send(Request::FetchStories);
                 }
             }
+            UiEvent::Connection { online: true } if self.live => {
+                // The updates stream deliberately disables Telegram's
+                // catch-up replay. Reconcile the visible chat after the
+                // stream reconnects so a later live message cannot leave a
+                // silently missing middle row in an otherwise current page.
+                self.request_dialogs();
+                self.page_window(None, PageWindow::Older);
+            }
             UiEvent::TelegramThemesChanged => self.request_telegram_themes(),
             UiEvent::Typing {
                 peer_id,
@@ -48579,6 +48587,81 @@ mod tests {
         assert_eq!(app.reply_previews[&12].reactions, reactions);
         assert!(!app.layout_stashes.contains_key(&peer));
         assert_eq!(app.page_stashes[&peer].iter().filter(|row| row.id == 12).count(), 1);
+    }
+
+    #[test]
+    fn reconnect_history_reconciliation_recovers_a_gap_and_deduplicates_live_rows() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, true, true);
+        let peer = 7;
+        app.live = true;
+        app.connected = true;
+        app.peer = Some(peer);
+        app.dialogs = vec![folder_fixture_dialog(peer, "user", "Ana", 0, false, false, true, 0)];
+        app.history = vec![
+            super::fixture_message(peer, 101, "antes do gap", 1),
+            super::fixture_message(peer, 103, "mensagem seguinte", 3),
+        ];
+        app.history_established = true;
+        app.history_latest_id = Some(103);
+        app.at_bottom = false;
+        app.force_latest = false;
+        app.previous_top = 76.0;
+
+        let (request_tx, requests) = std::sync::mpsc::channel();
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
+        app.request = request_tx;
+        app.updates = update_rx;
+        app.event(super::UiEvent::Connection { online: true });
+        assert!(requests.try_iter().any(|request| matches!(request,
+            super::Request::Page { peer: requested_peer, before: None, .. } if requested_peer == peer
+        )));
+
+        // A live update can race the HTTP history read. Its row must survive
+        // when the older server response is merged afterward.
+        update_tx.send(super::Update::Event(vec![super::UiEvent::Message {
+            message: super::fixture_message(peer, 104, "chegou durante a consulta", 4),
+            peer: super::online::PeerSummary {
+                kind: "user".into(),
+                is_group: false,
+                title: String::new(),
+                photo_id: None,
+                verified: false,
+            },
+        }])).unwrap();
+        app.receive(&ctx);
+
+        // The fresh server page contains the missed middle message and repeats
+        // the already delivered next message. The merge must recover the gap
+        // while retaining exactly one copy of each message.
+        update_tx.send(super::Update::Page {
+            window: super::PageWindow::Older,
+            peer,
+            revision: app.revision,
+            before: None,
+            rows: Ok(vec![
+                super::fixture_message(peer, 101, "antes do gap", 1),
+                super::fixture_message(peer, 102, "mensagem recuperada", 2),
+                super::fixture_message(peer, 103, "mensagem seguinte", 3),
+            ]),
+        }).unwrap();
+        app.receive(&ctx);
+
+        assert_eq!(app.history.iter().map(|row| row.id).collect::<Vec<_>>(), [101, 102, 103, 104]);
+        assert_eq!(app.history.iter().filter(|row| row.id == 103).count(), 1);
+        assert!(!app.at_bottom && !app.force_latest);
+        assert_eq!(app.previous_top, 76.0);
+
+        app.active_topic = Some(super::ForumTopicContext {
+            peer,
+            id: 71,
+            title: "tópico".into(),
+            closed: false,
+        });
+        app.event(super::UiEvent::Connection { online: true });
+        assert!(requests.try_iter().any(|request| matches!(request,
+            super::Request::TopicPage { peer: requested_peer, topic: 71, before: None, .. } if requested_peer == peer
+        )));
     }
 
     #[test]
