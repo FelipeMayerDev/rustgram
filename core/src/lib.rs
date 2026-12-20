@@ -28,4 +28,5 @@ pub mod timing;
 pub mod themes;
 pub mod update;
 pub mod updates;
+pub mod voice_call;
 pub mod vault;

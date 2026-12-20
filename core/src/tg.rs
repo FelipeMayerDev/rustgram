@@ -118,6 +118,8 @@ pub struct Telegram {
     pub downloads: Semaphore,
     /// Where live events for the window go.
     pub ui: Arc<UiSink>,
+    /// Shared call lifecycle between the update stream and worker requests.
+    pub voice_calls: Arc<crate::voice_call::VoiceCallManager>,
     /// Files uploaded for an album and not sent yet, by their upload token.
     pub uploads: std::sync::Mutex<std::collections::HashMap<String, grammers_client::media::Uploaded>>,
     /// Messages seen recently, so thumbnail downloads reuse their file
@@ -184,6 +186,7 @@ impl Telegram {
             cache_dir,
             downloads: Semaphore::new(PARALLEL_DOWNLOADS),
             ui: Arc::new(UiSink::default()),
+            voice_calls: Arc::new(crate::voice_call::VoiceCallManager::default()),
             uploads: Default::default(),
             recent_messages: Default::default(),
             instance_lock: std::sync::Mutex::new(None),
@@ -475,6 +478,7 @@ impl Telegram {
                 Arc::clone(&self.ui),
                 self.cache_dir.clone(),
                 self.recent_messages.clone(),
+                Arc::clone(&self.voice_calls),
             )));
         }
         Ok(UiState::Ready { me })
