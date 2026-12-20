@@ -31,6 +31,7 @@ mod layout;
 mod notifications;
 mod photo_menu;
 mod stories_viewer;
+mod voice_call_ui;
 mod rich_text;
 mod sticker_anim;
 mod system_theme;
