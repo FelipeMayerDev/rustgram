@@ -11945,6 +11945,20 @@ fn settings_text(source: &str, language: &str) -> String {
 }
 
 
+/// tdesktop's chat-type glyph before a dialog name (`Ui::PaintChatTypeIcon`):
+/// bots, groups and broadcast channels; private chats and Saved Messages get none.
+fn dialog_type_icon(row: &DialogRow, peer_info: Option<&online::PeerInfo>) -> Option<Icon> {
+    if row.bot {
+        Some(Icon::Bot)
+    } else if dialog_has_group_members(row, peer_info) {
+        Some(Icon::Group)
+    } else if row.kind == "channel" {
+        Some(Icon::Channel)
+    } else {
+        None
+    }
+}
+
 fn dialog_title(row: &DialogRow) -> &str {
     if row.kind == "saved" {
         "Mensagens salvas"
@@ -35960,7 +35974,9 @@ impl CacheChat {
                         }
 
                         // Top line left: title (`16px` Medium/SemiBold), optional verified badge & mute icon.
-                        let title_left = rect.left_top() + vec2(TEXT_LEFT, 14.0);
+                        let title_icon = dialog_type_icon(row, self.peer_info.get(&row.id));
+                        let title_left = rect.left_top()
+                            + vec2(TEXT_LEFT + if title_icon.is_some() { 18.0 } else { 0.0 }, 14.0);
                         let extra_title_badges = if row.details.verified { 18.0 } else { 0.0 }
                             + if row.muted { 18.0 } else { 0.0 };
                         let title_width =
@@ -35973,6 +35989,15 @@ impl CacheChat {
                         } else {
                             colors.dialogs_name_fg
                         };
+                        if let Some(icon) = title_icon {
+                            crate::icons::draw(
+                                &p,
+                                pos2(rect.left() + TEXT_LEFT + 7.0, title_left.y + 10.0),
+                                icon,
+                                14.0,
+                                title_color,
+                            );
+                        }
                         let ranges = if list_query.is_empty() {
                             Vec::new()
                         } else {
@@ -37305,15 +37330,7 @@ impl CacheChat {
                             + vec2(metrics.dialog_name_left, metrics.dialog_name_top);
                         let name_width =
                             rect.right() - left.x - date_width - 18.0 - ticks - status_icons as f32 * 15.0;
-                    let title_icon = if row.bot {
-                        Some(Icon::Bot)
-                    } else if matches!(row.kind.as_str(), "group" | "supergroup")
-                        || self.peer_info.get(&row.id).is_some_and(|info| info.is_group)
-                    {
-                        Some(Icon::Group)
-                    } else {
-                        None
-                    };
+                    let title_icon = dialog_type_icon(row, self.peer_info.get(&row.id));
                     let title_icon_space = if title_icon.is_some() { 18.0 } else { 0.0 };
                     let title_left = left + vec2(title_icon_space, 0.0);
                     let title_width = (name_width - title_icon_space).max(0.0);
@@ -37323,11 +37340,7 @@ impl CacheChat {
                             pos2(left.x + 6.0, left.y + 8.0),
                             icon,
                             13.0,
-                            if active {
-                                colors.window_fg
-                            } else {
-                                colors.menu_icon_fg
-                            },
+                            colors.window_fg,
                         );
                     }
                     let title = dialog_title(row);
@@ -49876,6 +49889,60 @@ mod tests {
                 list.escape();
             }
             assert!(list.mutes().is_empty(), "v2={v2}: closing must not mute");
+        }
+    }
+
+    #[test]
+    fn chat_list_rows_paint_a_type_icon_before_groups_channels_and_bots() {
+        for v2 in [false, true] {
+            let mut list = ChatListMenuDriver::new(v2, true);
+            let mut bot = super::folder_fixture_dialog(-3, "user", "Robo Teste", 0, false, false, false, 3);
+            bot.bot = true;
+            list.app.dialogs = vec![
+                super::folder_fixture_dialog(-1, "group", "Grupo Teste", 0, false, false, false, 5),
+                super::folder_fixture_dialog(-2, "channel", "Canal Teste", 0, false, false, false, 4),
+                bot,
+                super::folder_fixture_dialog(-4, "user", "Pessoa Teste", 0, false, false, true, 2),
+            ];
+            list.app.filter();
+            list.settle();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 720.0))),
+                ..Default::default()
+            };
+            let app = &mut list.app;
+            let output = list.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| app.chats(ui));
+            });
+            let mut texts = Vec::new();
+            let mut glyphs = Vec::new();
+            for shape in &output.shapes {
+                match &shape.shape {
+                    egui::Shape::Text(text) => texts.push((text.galley.text().to_owned(), text.pos)),
+                    egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                        glyphs.push((mesh.texture_id, mesh.calc_bounds()));
+                    }
+                    _ => {}
+                }
+            }
+            // The glyph sits just left of the title, on its line.
+            let icon_before = |title: &str| {
+                let (_, pos) = texts.iter().find(|(text, _)| text == title).expect(title);
+                glyphs
+                    .iter()
+                    .find(|(_, r)| {
+                        r.width() <= 16.0
+                            && r.right() <= pos.x
+                            && pos.x - r.right() < 10.0
+                            && (r.center().y - pos.y).abs() < 20.0
+                    })
+                    .map(|(id, _)| *id)
+            };
+            let group = icon_before("Grupo Teste").unwrap_or_else(|| panic!("v2={v2}: group icon"));
+            let channel = icon_before("Canal Teste").unwrap_or_else(|| panic!("v2={v2}: channel icon"));
+            let bot = icon_before("Robo Teste").unwrap_or_else(|| panic!("v2={v2}: bot icon"));
+            assert!(group != channel && channel != bot && group != bot, "v2={v2}: distinct glyphs");
+            assert!(icon_before("Pessoa Teste").is_none(), "v2={v2}: plain user has no icon");
         }
     }
 
