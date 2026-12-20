@@ -39321,7 +39321,7 @@ impl CacheChat {
                         colors.menu_icon_fg,
                         false,
                     ),
-                    "Chamadas ainda não são suportadas",
+                    "Chamadas 1:1 indisponíveis: backend de voz não integrado",
                 );
                 right_edge = call_rect.left() - 2.0;
             }
@@ -41435,10 +41435,11 @@ impl CacheChat {
             if info.clicked() {
                 self.show_peer_info(can_open_info, true);
             }
-            // Call button on private user chats, like tdesktop.
-            // ponytail: no voip stack yet — click notifies; wire a call UI when calls land.
+            // Call button on private user chats, like tdesktop. Keep it
+            // unavailable until a Telegram P2P signaling and media backend is
+            // integrated; audio playback and voice-note capture are separate.
             if has_call {
-                let call = appearance::on_hover_text(
+                appearance::on_hover_text(
                     icon_button(
                         ui,
                         Rect::from_center_size(
@@ -41448,13 +41449,10 @@ impl CacheChat {
                         "chat-call",
                         Icon::Call,
                         colors.menu_icon_fg,
-                        true,
+                        false,
                     ),
-                    "Chamadas ainda não são suportadas",
+                    "Chamadas 1:1 indisponíveis: backend de voz não integrado",
                 );
-                if call.clicked() {
-                    self.notify("Chamadas ainda não são suportadas.");
-                }
             }
         }
         let search_open = self.search_open && self.connected && self.peer.is_some();
