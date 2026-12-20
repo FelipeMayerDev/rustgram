@@ -101,8 +101,9 @@ jobs:
           key: egui-windows-x64
       # The native media and Linux platform dependencies stay out of this
       # Windows build. Voice UI fixture tests exercise the no-backend path;
-      # native-tgcalls is tested separately when its pinned Windows artifacts
-      # are present on the runner.
+      # This is the no-backend Windows path. A backend-enabled Windows job
+      # needs matching tgcalls and tdesktop WebRTC archives, which are not
+      # produced by this workflow yet.
       - name: Test Windows voice UI fixtures
         run: cargo test --locked --release --no-default-features voice_call_ui::tests
       - name: Build egui Windows x64
