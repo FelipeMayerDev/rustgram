@@ -83,10 +83,17 @@ pub fn open(path: &Path, options: Options) -> Result<Box<dyn Player>, String> {
         atexit(wait_for_teardowns);
     });
 
-    let missing = |name: &str| {
-        format!(
+    let missing = |name: &str| match name {
+        // The pitch element is supplied by gst-plugins-bad's soundtouch
+        // plugin. Keep this actionable because audio playback needs it for
+        // tempo changes that preserve the speaker's pitch.
+        "pitch" => {
+            "GStreamer element \"pitch\" is missing (install gst-plugins-bad / soundtouch)"
+                .to_owned()
+        }
+        _ => format!(
             "GStreamer element \"{name}\" is missing (install gst-plugins-base / gst-plugins-good)"
-        )
+        ),
     };
     let make = |factory: &str| {
         gst::ElementFactory::make(factory)

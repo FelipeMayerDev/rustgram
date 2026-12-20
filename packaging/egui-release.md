@@ -4,7 +4,7 @@ These commands package the egui client from the repository root. The existing na
 
 ## Linux x64
 
-Build on Arch Linux with the project's media development dependencies, GTK 3, Ayatana AppIndicator, GStreamer base, good and bad plugins, and appimagetool. The packaging script copies the runtime libraries, media plugins and license notices into a new directory under `target/v<version>`. It verifies the AppImage runtime against a pinned SHA-256 digest.
+Build on Arch Linux with the project's media development dependencies, GTK 3, Ayatana AppIndicator, GStreamer base, good and bad plugins (including the `soundtouch` plugin for pitch preserving voice speed), and appimagetool. The packaging script copies the runtime libraries, media plugins and license notices into a new directory under `target/v<version>`. It verifies the AppImage runtime against a pinned SHA-256 digest.
 
 ```sh
 RUSTGRAM_PACKAGE=1 cargo build --release --locked --manifest-path experimental/egui-chat/Cargo.toml
