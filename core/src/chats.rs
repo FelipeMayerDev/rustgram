@@ -2491,6 +2491,10 @@ pub struct PeerInfo {
     pub verified: bool,
     #[serde(default)]
     pub blocked: bool,
+    /// For bots: whether it may be added to groups (`!bot_nochats`). None
+    /// for anything that is not a bot.
+    #[serde(default)]
+    pub bot_can_join_groups: Option<bool>,
     /// Shared media, files and links in the chat, non-zero counts only.
     pub media: Vec<MediaCount>,
 }
@@ -2636,7 +2640,12 @@ async fn peer_info_impl(
                 Some(year) => format!("{:02}.{:02}.{year}", day.day, day.month),
                 None => format!("{:02}.{:02}", day.day, day.month),
             });
-            (user.about.unwrap_or_default(), None)
+            // tdesktop's bot profile falls back to the bot's description
+            // ("What can this bot do?") when the short about is empty.
+            let about = user.about.filter(|about| !about.trim().is_empty()).or_else(|| {
+                user.bot_info.and_then(|tl::enums::BotInfo::Info(info)| info.description)
+            });
+            (about.unwrap_or_default(), None)
         }
         PeerKind::Chat => {
             let chat_id = peer_ref.id.bare_id().unwrap_or_default();
@@ -2745,6 +2754,13 @@ async fn peer_info_impl(
         slowmode_next_send_date: extra.slowmode_next_send_date.filter(|_| !can_manage),
         verified: summary.verified,
         blocked: extra.blocked,
+        bot_can_join_groups: match &peer {
+            Peer::User(user) => match &user.raw {
+                tl::enums::User::User(raw) if raw.bot => Some(!raw.bot_nochats),
+                _ => None,
+            },
+            _ => None,
+        },
         media,
     })
 }
