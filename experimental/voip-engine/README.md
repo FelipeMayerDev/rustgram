@@ -44,8 +44,10 @@ passed through explicit local paths:
 ```sh
 cmake -S experimental/voip-engine/native/tgcalls -B /tmp/voip-tgcalls-build \
   -DTGCALLS_ROOT=/path/to/tgcalls-at-f0bffbb \
-  -DCMAKE_PREFIX_PATH=/path/to/extracted-tg_owt/usr
+  -DCMAKE_PREFIX_PATH=/path/to/extracted-tg_owt/usr \
+  -DVOIP_BUILD_LOOPBACK_TESTS=ON
 cmake --build /tmp/voip-tgcalls-build --parallel 4
+ctest --test-dir /tmp/voip-tgcalls-build --output-on-failure
 
 TGCALLS_ROOT=/path/to/tgcalls-at-f0bffbb \
 WEBRTC_ROOT=/path/to/tg_owt/include-root \
@@ -75,3 +77,11 @@ extracted Linux package. This does not start ADM capture/playout; live audio
 requires a real device. The Windows source path is present but still needs a
 Windows x64/MSVC build. No microphone, Telegram account, or external call is
 used by tests.
+
+`VOIP_BUILD_LOOPBACK_TESTS=ON` adds an offline two-instance P2P test. It uses
+the pinned tgcalls implementation, cross-delivers its opaque signaling frames
+in-process, and supplies each peer with a synthetic tone recorder and discard
+renderer. The test counts captured and non-silent rendered frames at both ends,
+then waits for both stop callbacks. The pinned tgcalls static thread pool has a
+shutdown-order bug during process static destruction (also worked around in
+its upstream CLI), so the test exits immediately after stop callbacks.
