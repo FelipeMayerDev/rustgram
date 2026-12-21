@@ -11,6 +11,14 @@ RUSTGRAM_PACKAGE=1 cargo build --release --locked --manifest-path experimental/e
 APPIMAGETOOL="$HOME/.local/bin/appimagetool-x86_64.AppImage" packaging/egui-appimage.sh
 ```
 
+For the Linux voice build, follow the [native engine instructions](../experimental/voip-engine/README.md)
+and export the native build variables for both Cargo and the packaging script.
+Use `WEBRTC_ROOT` pointing at the pinned tg_owt checkout's `src` directory.
+Add `--features native-tgcalls` to the Linux Cargo command. The AppImage
+includes both upstream license notices and the source revisions. To relink with
+a modified tgcalls library, rebuild its archive, set `TGCALLS_LIB_DIR` to the
+new build directory, then repeat the Cargo and AppImage commands.
+
 ## Windows x64
 
 The standalone no-backend executable can be cross-built with cargo-zigbuild and Zig 0.14.1 for `x86_64-pc-windows-gnu`, or built natively on Windows with the MSVC x64 toolchain. Linux media backends and the Unix-only Lottie renderer are unavailable in this build.

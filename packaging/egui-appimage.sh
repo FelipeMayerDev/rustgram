@@ -13,6 +13,12 @@ mkdir -p "$app/usr/bin" "$lib/gstreamer-1.0" "$licenses"
 install -m755 experimental/egui-chat/target/release/rustgram-egui-chat "$app/usr/bin/rustgram"
 strip --strip-unneeded "$app/usr/bin/rustgram"
 cp LICENSE "$licenses/Rustgram.txt"
+if [[ -n "${TGCALLS_ROOT:-}" ]]; then
+  cp "$TGCALLS_ROOT/LICENSE" "$licenses/tgcalls-LGPL-3.0.txt"
+  cp "${WEBRTC_ROOT:?}/../LICENSE" "$licenses/tg_owt.txt"
+  cp experimental/voip-engine/native/dependencies.lock "$licenses/voip-sources.txt"
+  cp experimental/voip-engine/README.md "$licenses/voip-build.md"
+fi
 cp native/icons/icon.png "$app/rustgram.png"
 ln -s rustgram.png "$app/.DirIcon"
 cat > "$app/rustgram.desktop" <<'DESKTOP'
