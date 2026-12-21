@@ -354,6 +354,9 @@ fn schedule_timeout(
     client: grammers_client::Client,
     ui: std::sync::Arc<crate::updates::UiSink>,
     calls: std::sync::Arc<Mutex<HashMap<i64, CallRecord>>>,
+    #[cfg(feature = "voip-engine-api")] engines: std::sync::Arc<
+        Mutex<HashMap<i64, std::sync::mpsc::Sender<EngineCommand>>>,
+    >,
     call_id: i64,
     access_hash: i64,
 ) {
@@ -378,6 +381,8 @@ fn schedule_timeout(
             record.snapshot.error = Some("call timed out".into());
             record.snapshot.clone()
         };
+        #[cfg(feature = "voip-engine-api")]
+        stop_engine(&engines, call_id);
         let request = tl::functions::phone::DiscardCall {
             video: false,
             peer: tl::types::InputPhoneCall {
@@ -466,14 +471,34 @@ async fn get_dh(client: &grammers_client::Client) -> Result<DhExchange, UiError>
 enum EngineCommand {
     Signaling(Vec<u8>),
     Mute(bool),
-    Stop,
+    Stop(std::sync::mpsc::SyncSender<()>),
+}
+
+#[cfg(feature = "voip-engine-api")]
+const MAX_ENGINE_EVENTS_PER_TICK: usize = 32;
+
+#[cfg(feature = "voip-engine-api")]
+fn stop_engine(
+    engines: &std::sync::Arc<Mutex<HashMap<i64, std::sync::mpsc::Sender<EngineCommand>>>>,
+    call_id: i64,
+) {
+    if let Ok(mut all) = engines.lock() {
+        if let Some(engine) = all.remove(&call_id) {
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(0);
+            if engine.send(EngineCommand::Stop(done_tx)).is_ok() {
+                // Native shutdown waits for tgcalls to finish and release its
+                // ADM. Acknowledge only after that cleanup has completed.
+                let _ = done_rx.recv();
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct VoiceCallManager {
     calls: std::sync::Arc<Mutex<HashMap<i64, CallRecord>>>,
     #[cfg(feature = "voip-engine-api")]
-    engines: Mutex<HashMap<i64, std::sync::mpsc::Sender<EngineCommand>>>,
+    engines: std::sync::Arc<Mutex<HashMap<i64, std::sync::mpsc::Sender<EngineCommand>>>>,
 }
 
 impl VoiceCallManager {
@@ -568,6 +593,8 @@ impl VoiceCallManager {
             handles.client.clone(),
             std::sync::Arc::clone(&tg.ui),
             std::sync::Arc::clone(&self.calls),
+            #[cfg(feature = "voip-engine-api")]
+            std::sync::Arc::clone(&self.engines),
             call.id,
             call.access_hash,
         );
@@ -768,6 +795,8 @@ impl VoiceCallManager {
                         client.clone(),
                         std::sync::Arc::clone(&ui),
                         std::sync::Arc::clone(&self.calls),
+                        #[cfg(feature = "voip-engine-api")]
+                        std::sync::Arc::clone(&self.engines),
                         call.id,
                         call.access_hash,
                     );
@@ -809,11 +838,7 @@ impl VoiceCallManager {
                 P::Call(call) => self.finish_callee_handshake(client, ui, call).await,
                 P::Discarded(call) => {
                     #[cfg(feature = "voip-engine-api")]
-                    if let Ok(mut engines) = self.engines.lock() {
-                        if let Some(engine) = engines.remove(&call.id) {
-                            let _ = engine.send(EngineCommand::Stop);
-                        }
-                    }
+                    stop_engine(&self.engines, call.id);
                     let mut calls = self.calls.lock().map_err(UiError::internal)?;
                     let Some(mut record) = calls.remove(&call.id) else {
                         return Ok(None);
@@ -1072,6 +1097,7 @@ impl VoiceCallManager {
         let (command_tx, command_rx) = channel::<EngineCommand>();
         let (ready_tx, ready_rx) = sync_channel::<Result<(), String>>(1);
         let calls = std::sync::Arc::clone(&self.calls);
+        let engines = std::sync::Arc::clone(&self.engines);
         let runtime = tokio::runtime::Handle::current();
         std::thread::Builder::new()
             .name(format!("call-engine-{call_id}"))
@@ -1090,7 +1116,29 @@ impl VoiceCallManager {
                 }
                 let _ = ready_tx.send(Ok(()));
                 loop {
-                    while let Ok(event) = events.try_recv() {
+                    // Always check commands first, then cap callback work so a
+                    // continuous audio-level stream cannot starve Stop.
+                    match command_rx.try_recv() {
+                        Ok(EngineCommand::Signaling(data)) => {
+                            let _ = engine.send_signaling(&data);
+                        }
+                        Ok(EngineCommand::Mute(muted)) => {
+                            let _ = engine.set_muted(muted);
+                        }
+                        Ok(EngineCommand::Stop(done)) => {
+                            let _ = engine.shutdown();
+                            let _ = done.send(());
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            let _ = engine.shutdown();
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    }
+                    let mut terminal = false;
+                    for _ in 0..MAX_ENGINE_EVENTS_PER_TICK {
+                        let Ok(event) = events.try_recv() else { break };
                         match event {
                             voip_engine::EngineEvent::State(state) => {
                                 let next = match state {
@@ -1120,6 +1168,11 @@ impl VoiceCallManager {
                                         access_hash,
                                     ));
                                     let _ = engine.shutdown();
+                                    terminal = true;
+                                    break;
+                                }
+                                if state == voip_engine::EngineState::Stopped {
+                                    terminal = true;
                                     break;
                                 }
                             }
@@ -1160,9 +1213,13 @@ impl VoiceCallManager {
                                     access_hash,
                                 ));
                                 let _ = engine.shutdown();
+                                terminal = true;
                                 break;
                             }
                         }
+                    }
+                    if terminal {
+                        break;
                     }
                     match command_rx.recv_timeout(std::time::Duration::from_millis(20)) {
                         Ok(EngineCommand::Signaling(data)) => {
@@ -1171,8 +1228,9 @@ impl VoiceCallManager {
                         Ok(EngineCommand::Mute(muted)) => {
                             let _ = engine.set_muted(muted);
                         }
-                        Ok(EngineCommand::Stop) => {
+                        Ok(EngineCommand::Stop(done)) => {
                             let _ = engine.shutdown();
+                            let _ = done.send(());
                             break;
                         }
                         Err(RecvTimeoutError::Timeout) => {}
@@ -1181,6 +1239,9 @@ impl VoiceCallManager {
                             break;
                         }
                     }
+                }
+                if let Ok(mut all) = engines.lock() {
+                    all.remove(&call_id);
                 }
             })
             .map_err(UiError::internal)?;
@@ -1246,6 +1307,8 @@ impl VoiceCallManager {
         call_id: i64,
         error: String,
     ) -> Result<Option<VoiceCallEvent>, UiError> {
+        #[cfg(feature = "voip-engine-api")]
+        stop_engine(&self.engines, call_id);
         if let Ok(access_hash) = self.access_hash(call_id) {
             let request = tl::functions::phone::DiscardCall {
                 video: false,
@@ -1259,12 +1322,6 @@ impl VoiceCallManager {
                 connection_id: 0,
             };
             let _: Result<tl::enums::Updates, _> = client.invoke(&request).await;
-        }
-        #[cfg(feature = "voip-engine-api")]
-        if let Ok(mut engines) = self.engines.lock() {
-            if let Some(engine) = engines.remove(&call_id) {
-                let _ = engine.send(EngineCommand::Stop);
-            }
         }
         let mut calls = self.calls.lock().map_err(UiError::internal)?;
         let Some(record) = calls.get_mut(&call_id) else {
@@ -1367,6 +1424,10 @@ impl VoiceCallManager {
         reason: tl::enums::PhoneCallDiscardReason,
     ) -> Result<VoiceCallSnapshot, UiError> {
         let access_hash = self.access_hash(call_id)?;
+        // Stop local capture synchronously before waiting on Telegram. The
+        // RPC can fail or stall, but the microphone must not remain open.
+        #[cfg(feature = "voip-engine-api")]
+        stop_engine(&self.engines, call_id);
         let handles = tg.handles().await?;
         let request = tl::functions::phone::DiscardCall {
             video: false,
@@ -1380,12 +1441,6 @@ impl VoiceCallManager {
             connection_id: 0,
         };
         let _: tl::enums::Updates = handles.client.invoke(&request).await?;
-        #[cfg(feature = "voip-engine-api")]
-        if let Ok(mut engines) = self.engines.lock() {
-            if let Some(engine) = engines.remove(&call_id) {
-                let _ = engine.send(EngineCommand::Stop);
-            }
-        }
         let mut calls = self.calls.lock().map_err(UiError::internal)?;
         let record = calls
             .get_mut(&call_id)
@@ -1472,6 +1527,40 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[cfg(feature = "voip-engine-api")]
+    #[test]
+    fn stop_waits_for_simulated_engine_shutdown_and_removes_owner() {
+        let engines = std::sync::Arc::new(Mutex::new(HashMap::new()));
+        let (command_tx, command_rx) = std::sync::mpsc::channel();
+        engines.lock().unwrap().insert(42, command_tx);
+        let worker = std::thread::spawn(move || match command_rx.recv().unwrap() {
+            EngineCommand::Stop(done) => {
+                // Model the engine's synchronous device teardown.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let _ = done.send(());
+            }
+            _ => panic!("expected stop command"),
+        });
+
+        stop_engine(&engines, 42);
+
+        worker.join().unwrap();
+        assert!(!engines.lock().unwrap().contains_key(&42));
+    }
+
+    #[cfg(feature = "voip-engine-api")]
+    #[test]
+    fn event_burst_is_bounded_so_stop_gets_a_turn() {
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        for level in 0..MAX_ENGINE_EVENTS_PER_TICK + 8 {
+            events_tx.send(level).unwrap();
+        }
+        for _ in 0..MAX_ENGINE_EVENTS_PER_TICK {
+            assert!(events_rx.try_recv().is_ok());
+        }
+        assert_eq!(events_rx.try_iter().count(), 8);
     }
 
     #[test]
