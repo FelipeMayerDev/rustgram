@@ -581,6 +581,19 @@ mod tests {
             );
             a.shutdown().expect("stop A");
             b.shutdown().expect("stop B");
+            let stopped_a = a.native.synthetic_audio_counts();
+            let stopped_b = b.native.synthetic_audio_counts();
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                a.native.synthetic_audio_counts(),
+                stopped_a,
+                "cycle {cycle}: A synthetic ADM kept capturing/rendering after shutdown"
+            );
+            assert_eq!(
+                b.native.synthetic_audio_counts(),
+                stopped_b,
+                "cycle {cycle}: B synthetic ADM kept capturing/rendering after shutdown"
+            );
             drop(a);
             drop(b);
         }
