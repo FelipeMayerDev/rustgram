@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 
 pub const MIN_DIALOG_WIDTH: f32 = 260.0;
@@ -18,6 +18,27 @@ fn default_send_on_enter() -> bool {
 /// Saved preferences predating the per-event toggles keep them enabled.
 fn default_true() -> bool {
     true
+}
+
+/// Reads an alignment choice, treating an invalid value as missing so it
+/// cannot make the whole preferences file unreadable.
+fn lenient_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Valid(Option<bool>),
+        Invalid(serde::de::IgnoredAny),
+    }
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Valid(value) => value,
+        Value::Invalid(_) => None,
+    })
+}
+
+fn lenient_bool_or<'de, const DEFAULT: bool, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    Ok(lenient_bool(deserializer)?.unwrap_or(DEFAULT))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -285,12 +306,18 @@ pub struct Preferences {
     /// Send with Enter instead of Ctrl+Enter in the message composer.
     #[serde(default = "default_send_on_enter")]
     pub send_on_enter: bool,
-    /// Align incoming chat messages to the left (legacy preferences default to tdesktop).
-    #[serde(default = "default_true")]
+    /// Align incoming private-chat messages to the left (legacy preferences default to tdesktop).
+    #[serde(default = "default_true", deserialize_with = "lenient_bool_or::<true, _>")]
     pub incoming_messages_left: bool,
-    /// Align the account's own messages to the left; the normal right alignment is false.
-    #[serde(default)]
+    /// Align the account's own private-chat messages to the left; the normal right alignment is false.
+    #[serde(default, deserialize_with = "lenient_bool_or::<false, _>")]
     pub outgoing_messages_left: bool,
+    /// The same two choices for groups and channels. Preferences saved before
+    /// they existed have `None`, which follows the private-chat values.
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub group_incoming_messages_left: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub group_outgoing_messages_left: Option<bool>,
     /// Most recently used emoji from the composer picker, newest first.
     /// tdesktop keeps the recents list at roughly 18 entries.
     pub emoji_recents: Vec<String>,
@@ -346,6 +373,8 @@ impl Default for Preferences {
             send_on_enter: true,
             incoming_messages_left: true,
             outgoing_messages_left: false,
+            group_incoming_messages_left: None,
+            group_outgoing_messages_left: None,
             emoji_recents: Vec::new(),
             emoji_skin_tone: 0,
             interface_scale: None,
@@ -417,6 +446,32 @@ mod tests {
         let restored: Preferences = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
         assert!(!restored.incoming_messages_left);
         assert!(restored.outgoing_messages_left);
+    }
+
+    #[test]
+    fn invalid_or_missing_alignment_keeps_the_other_preferences() {
+        let json = r#"{"large_emoji":true,"incoming_messages_left":"x","outgoing_messages_left":3,
+            "group_incoming_messages_left":[1],"group_outgoing_messages_left":{"a":"b"}}"#;
+        let ron = r#"(large_emoji:true,incoming_messages_left:"x",outgoing_messages_left:3,group_incoming_messages_left:[1],group_outgoing_messages_left:Some("b"))"#;
+        struct Ron(&'static str);
+        impl eframe::Storage for Ron {
+            fn get_string(&self, _: &str) -> Option<String> { Some(self.0.to_owned()) }
+            fn set_string(&mut self, _: &str, _: String) {}
+            fn remove_string(&mut self, _: &str) {}
+            fn flush(&mut self) {}
+        }
+        let missing = r#"(large_emoji:true)"#;
+        for parsed in [
+            serde_json::from_str::<Preferences>(json).unwrap(),
+            eframe::get_value(&Ron(ron), PREFERENCES_KEY).unwrap(),
+            eframe::get_value(&Ron(missing), PREFERENCES_KEY).unwrap(),
+        ] {
+            assert!(parsed.large_emoji);
+            assert!(parsed.incoming_messages_left);
+            assert!(!parsed.outgoing_messages_left);
+            assert_eq!(parsed.group_incoming_messages_left, None);
+            assert_eq!(parsed.group_outgoing_messages_left, None);
+        }
     }
 
     #[test]
