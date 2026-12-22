@@ -177,6 +177,9 @@ fn wait_until_playing(picker: &mut Picker, tiles: usize) -> usize {
             return playing;
         }
         assert!(Instant::now() < deadline, "only {playing} of {tiles} tiles play");
+        // The six workers are process-wide: one freed by another test wakes
+        // that test's window, not this one.
+        picker.ctx.request_repaint();
     }
 }
 
