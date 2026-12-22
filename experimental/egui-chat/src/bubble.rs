@@ -295,15 +295,21 @@ fn sticker_size(row: &MessageRow, limit: f32, is_v2: bool) -> egui::Vec2 {
     vec2(side, side)
 }
 
-fn transparent_media(row: &MessageRow, is_v2: bool) -> bool {
+/// Stickers and round videos sit on the wallpaper, never inside a bubble.
+fn transparent_media(row: &MessageRow) -> bool {
     row.text.is_empty() && (row.kind == "sticker"
-        || (is_v2 && row.kind == "round" && (row.playable || (row.image_w > 0 && row.image_h > 0))))
+        || (row.kind == "round" && (row.playable || (row.image_w > 0 && row.image_h > 0))))
+}
+
+/// Width kept for the bare media itself, gap to the quote included.
+fn bare_media_reserve(row: &MessageRow) -> f32 {
+    if row.kind == "round" { ROUND_VIDEO_SIDE + 16.0 } else { 236.0 }
 }
 
 /// Reserve the transparent sticker canvas at one side and leave room for
 /// auxiliary content such as a reply quote, sender name, or reactions.
-fn v1_bare_sticker_width(content_width: f32, limit: f32) -> f32 {
-    (content_width + 236.0).max(220.0).min(limit).ceil()
+fn v1_bare_sticker_width(content_width: f32, reserve: f32, limit: f32) -> f32 {
+    (content_width + reserve).min(limit).ceil()
 }
 
 fn v1_bare_sticker_height(sender: f32, reply: f32, media: f32, reactions: f32) -> f32 {
@@ -2168,7 +2174,7 @@ impl Bubble {
         });
 
         let is_sticker = row.kind == "sticker";
-        let bare_sticker = transparent_media(row, is_v2);
+        let bare_sticker = transparent_media(row);
         let sticker_reply_stacked = bare_sticker && limit < V1_STICKER_STACK_BREAKPOINT;
         let (reply_name, reply_text, reply_color, reply_thumb, reply_thumb_sticker) = if let Some(reply_id) = row.reply_to_id {
             let target = rows
@@ -2238,7 +2244,7 @@ impl Bubble {
                 let quote_width = if sticker_reply_stacked {
                     limit
                 } else {
-                    (limit - 236.0).max(40.0)
+                    (limit - bare_media_reserve(row)).max(40.0)
                 };
                 v1_sticker_reply_text_width(quote_width, reply_thumb, reply_thumb_sticker)
             } else {
@@ -2593,7 +2599,7 @@ impl Bubble {
                 let label_width = if is_v2 { sender_line_w.max(forward_line_w) + 16.0 } else { 0.0 };
                 content_max_w.max(label_width).max(side).min(limit).ceil()
             } else {
-                v1_bare_sticker_width(content_max_w, limit)
+                v1_bare_sticker_width(content_max_w, bare_media_reserve(row), limit)
             }
         } else if standalone_media {
             if standalone_emoji {
@@ -3501,7 +3507,7 @@ impl Bubble {
                     self.paint_media_time_pill(ui, rect, row, read_outbox, theme);
             }
         } else {
-            let bare_sticker = transparent_media(row, is_v2);
+            let bare_sticker = transparent_media(row);
             if is_v2 && !bare_sticker {
                 paint_v2_bubble_shadow(p, rect, corners, self.tail.then_some(!self.left_aligned));
             }
@@ -3572,7 +3578,7 @@ impl Bubble {
                     if self.sticker_reply_stacked {
                         inner_w
                     } else {
-                        (inner_w - 236.0).max(40.0)
+                        (inner_w - bare_media_reserve(row)).max(40.0)
                     }
                 } else {
                     inner_w
@@ -5125,10 +5131,10 @@ mod tests {
 
     #[test]
     fn classic_bare_sticker_width_reserves_media_and_auxiliary_content() {
-        assert_eq!(super::v1_bare_sticker_width(190.0, 500.0), 426.0);
-        assert_eq!(super::v1_bare_sticker_width(400.0, 400.0), 400.0);
-        assert_eq!(super::v1_bare_sticker_width(20.0, 500.0), 256.0);
-        assert_eq!(super::v1_bare_sticker_width(0.0, 500.0), 236.0);
+        assert_eq!(super::v1_bare_sticker_width(190.0, 236.0, 500.0), 426.0);
+        assert_eq!(super::v1_bare_sticker_width(400.0, 236.0, 400.0), 400.0);
+        assert_eq!(super::v1_bare_sticker_width(20.0, 236.0, 500.0), 256.0);
+        assert_eq!(super::v1_bare_sticker_width(0.0, 236.0, 500.0), 236.0);
     }
 
     #[test]
@@ -5756,13 +5762,53 @@ mod tests {
                     ui, &rows, 1, 520.0, true, false, false, theme, 1.0, false,
                     None, None, &Default::default(),
                 );
-                assert!(super::transparent_media(&rows[1], true));
+                assert!(super::transparent_media(&rows[1]));
                 assert!(!bubble.sticker_reply_stacked);
                 assert!(bubble.width > bubble.media);
                 assert!(bubble.height > bubble.media);
             }
         });
         result.textures_delta.clear();
+    }
+
+    #[test]
+    fn round_video_never_gets_a_bubble() {
+        for v2 in [false, true] {
+            let ctx = egui::Context::default();
+            appearance::apply_theme(&ctx, theme::DEFAULT_THEME);
+            theme::set_visual_v2(&ctx, v2);
+            let theme = theme::current(&ctx);
+            for (outgoing, replied) in [(false, false), (false, true), (true, true)] {
+                let mut round = test_message(2, outgoing, 12, "Ana", "");
+                round.kind = "round".into();
+                round.playable = true;
+                round.reply_to_id = replied.then_some(1);
+                let rows = [test_message(1, false, 11, "Bia", "Mensagem original citada"), round];
+                let mut output = None;
+                let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let bubble = Bubble::measure(
+                        ui, &rows, 1, 520.0, true, false, false, theme, 1.0, false,
+                        None, None, &Default::default(),
+                    );
+                    output = Some(bubble.paint(
+                        ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 700.0)),
+                        0.0, &rows[1], None, None, 0, 0.0, theme, AudioDisplay::default(),
+                        None, None, false, false,
+                    ));
+                });
+                result.textures_delta.clear();
+                let output = output.unwrap();
+                let media = output.media_rect.unwrap();
+                assert_eq!(media.size(), vec2(240.0, 240.0));
+                let fill = if outgoing { theme.colors.msg_out_bg } else { theme.colors.msg_in_bg };
+                let boxed = result.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(r) if r.fill == fill && r.rect.contains_rect(media)));
+                assert!(!boxed, "v2={v2} outgoing={outgoing} replied={replied}");
+                if let Some(quote) = output.reply_rect {
+                    assert!(!quote.shrink(0.5).intersects(media), "quote {quote:?} over video {media:?}");
+                }
+            }
+        }
     }
 
     #[test]
