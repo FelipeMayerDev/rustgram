@@ -12,17 +12,19 @@
 //!    blocks on a render, and a per-sticker LRU keeps up to 64 decoded
 //!    frames or 16 MiB (whichever fills first) so loop passes replay from
 //!    the cache instead of re-rendering.
-//! 3. At most [`ACTIVE_LIMIT`] stickers animate at once. A one-slot round
+//! 3. At most [`ACTIVE_LIMIT`] workers run at once. A one-slot round
 //!    robin promotes visible waiters without bursts of worker creation; any
 //!    sticker whose fetch, parse or render fails keeps the static preview.
 //!    The first failure is logged once, then things fail quietly.
+//! 4. Small tiles ([`looped`]: picker stickers, standard and custom emoji)
+//!    do not hold a worker while they play. It renders the whole loop once,
+//!    stores it ([`Loop`]) and exits, so every visible tile plays at once
+//!    from memory, and again at once when its window reopens.
 //!
 //! Custom emoji ride the same machinery ([`emoji_frame`]): one document id,
-//! one player. Inline emoji render at the text line's size instead of the
-//! bubble size, so their frame LRU may hold a whole loop (the frames are a
-//! fraction of a sticker's); a still emoji decodes into a single frame and
-//! releases its worker right after. Entities with no document — or whose
-//! fetch, parse or render fails — keep the alt glyph, never blank.
+//! one player; a still emoji is a loop of one frame. Entities with no
+//! document — or whose fetch, parse or render fails — keep the alt glyph,
+//! never blank.
 //!
 //! Frame identity rides in [`MessageRow`] (`peer_id` + `id`) for history
 //! bubbles and in `ComposerMedia::id` for the sticker panel, so the render
@@ -60,11 +62,18 @@ const FRAME_CACHE_FRAMES: usize = 64;
 /// bubble size (~194 KB/frame) the 64-frame cap binds; at the 512 px max
 /// (1 MiB/frame) the byte cap does.
 const FRAME_CACHE_BYTES: usize = 16 * 1024 * 1024;
-/// Inline custom emoji render at the text line's size, so one frame costs a
-/// fraction of a sticker's — a 64 px frame is ~16 KiB — and their LRU may
-/// therefore hold a whole loop of a long animation. The byte budget above
-/// still bounds the memory.
+/// A small tile's frames cost a fraction of a sticker's, so its [`Loop`] may
+/// hold this many...
 const FRAME_CACHE_FRAMES_INLINE: usize = 256;
+/// ...within this many bytes; longer or larger loops drop to a lower rate.
+const LOOP_BYTES: usize = 5 * 1024 * 1024 / 2;
+/// All loops together stay within what [`ACTIVE_LIMIT`] frame LRUs may hold.
+/// Unseen loops leave first; past it, further tiles keep their static picture.
+const LOOPS_BYTES: usize = ACTIVE_LIMIT * FRAME_CACHE_BYTES;
+/// Longest side of a loop's frames, in physical pixels.
+const LOOP_SIDE: u32 = 96;
+/// How long an unseen loop stays ready for its window to reopen.
+const LOOP_KEEP: Duration = Duration::from_secs(300);
 /// A sticker nobody has painted for this long stops animating.
 const IDLE_SHUTDOWN: Duration = Duration::from_secs(10);
 /// Longest side we ever render at, in physical pixels.
@@ -93,13 +102,19 @@ enum Key {
     Message(i64, i32),
     Panel(i64),
     Emoji(i64),
-    HoverEmoji(i64),
+    StandardEmoji(i64),
     Fixture(u8),
     Single(i64, i32, i64),
 }
 
 fn key_is_emoji(key: Key) -> bool {
-    matches!(key, Key::Emoji(_) | Key::HoverEmoji(_) | Key::Single(..))
+    matches!(key, Key::Emoji(_) | Key::StandardEmoji(_) | Key::Single(..))
+}
+
+/// Small tiles, played from a prerendered [`Loop`]. History stickers and
+/// standalone emoji are few and large, and keep streaming from a worker.
+fn looped(key: Key) -> bool {
+    !matches!(key, Key::Message(..) | Key::Single(..))
 }
 
 /// Stops workers belonging to categories currently disabled by smart power
@@ -125,10 +140,12 @@ pub fn apply_power_policy(allow_stickers: bool, allow_emoji: bool) {
         if !allowed {
             if let Some(worker) = player.worker.take() {
                 worker.stop.store(true, Ordering::Relaxed);
+                // A resize cut short starts over on resume.
+                player.rendered_at = (0, 0);
             }
             player.active_since = None;
             player.demoted_until = None;
-            player.waiting_since = Some(now);
+            player.waiting_since = player.replay.is_none().then_some(now);
         }
     }
 }
@@ -154,10 +171,11 @@ fn paused_texture(key: Key) -> Option<TextureHandle> {
     let player = manager.players.get_mut(&key)?;
     if let Some(worker) = player.worker.take() {
         worker.stop.store(true, Ordering::Relaxed);
+        player.rendered_at = (0, 0);
     }
     player.active_since = None;
     player.demoted_until = None;
-    player.waiting_since = Some(Instant::now());
+    player.waiting_since = player.replay.is_none().then(Instant::now);
     player.texture.as_ref().map(|(texture, _)| texture.clone())
 }
 
@@ -179,9 +197,46 @@ struct Player {
     worker: Option<Arc<Worker>>,
     /// Last uploaded frame texture and its number.
     texture: Option<(TextureHandle, usize)>,
+    /// The whole animation, for [`looped`] keys once their worker is through.
+    replay: Option<Loop>,
     /// Render resolution the worker was spawned for, in physical pixels.
     rendered_at: (u32, u32),
     last_seen: Instant,
+}
+
+/// A prerendered animation, played by the UI thread without a worker.
+struct Loop {
+    /// Never empty, all of one size.
+    frames: Vec<Arc<ColorImage>>,
+    /// Frames per second, at most [`FPS_CAP`].
+    rate: f64,
+    /// [`shared_tick`] of the first frame.
+    start: u64,
+}
+
+impl Loop {
+    fn bytes(&self) -> usize {
+        self.frames.len() * self.frames[0].pixels.len() * 4
+    }
+}
+
+/// The [`FPS_CAP`] tick all loops advance on, and the time left in it. A
+/// shared beat keeps a full grid at one repaint per tick.
+fn shared_tick(now: Instant) -> (u64, Duration) {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let elapsed = now.saturating_duration_since(*EPOCH.get_or_init(|| now)).as_secs_f64();
+    let tick = (elapsed * FPS_CAP).floor();
+    // The margin keeps a wake-up from landing just short of the boundary.
+    (tick as u64, Duration::from_secs_f64(((tick + 1.0) / FPS_CAP - elapsed).max(0.0) + 0.001))
+}
+
+/// How many frames of an animation a [`Loop`] keeps, and their rate: the
+/// source's up to [`FPS_CAP`], lower when the whole loop would not fit.
+fn loop_plan(fps: f64, total: usize, size: (u32, u32)) -> (usize, f64) {
+    let limit = (LOOP_BYTES / (size.0 * size.1 * 4) as usize).clamp(1, FRAME_CACHE_FRAMES_INLINE);
+    let seconds = total.max(1) as f64 / fps;
+    let count = ((seconds * fps.min(FPS_CAP)).round() as usize).clamp(1, limit);
+    (count, count as f64 / seconds)
 }
 
 /// Shared between the UI thread and one worker thread.
@@ -306,6 +361,8 @@ struct Manager {
     standard: HashMap<String, Arc<ComposerMedia>>,
     pack_pending: bool,
     retry_pack: Option<Instant>,
+    /// Telegram asked to wait: no new fetches before this.
+    flood_until: Option<Instant>,
     last_rotation: Instant,
 }
 
@@ -329,6 +386,7 @@ fn manager() -> &'static Mutex<Manager> {
             standard: HashMap::new(),
             pack_pending: false,
             retry_pack: None,
+            flood_until: None,
             last_rotation: Instant::now(),
         })
     })
@@ -341,10 +399,23 @@ pub fn init(telegram: Arc<Telegram>, io: tokio::runtime::Handle) {
     let mut manager = manager().lock().unwrap();
     manager.telegram = Some(telegram);
     manager.io = Some(io);
+    // Document access hashes belong to the account that fetched the pack.
+    manager.standard.clear();
+    manager.retry_pack = None;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The fixture file for one test's UI thread; the environment is shared.
+    pub static TEST_FIXTURE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The demo file animates fixture stickers when one is configured.
 fn fixture_file() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_FIXTURE.with_borrow(Clone::clone) {
+        return Some(path);
+    }
     let path = PathBuf::from(std::env::var_os("RUSTGRAM_STICKER_FIXTURE_TGS")?);
     path.is_file().then_some(path)
 }
@@ -396,7 +467,9 @@ pub fn panel_frame(
     if !crate::power::stickers_allowed(ctx) {
         return paused_texture(key).or(fallback);
     }
-    let source = Source::Panel(media.id, media.clone());
+    let source = fixture_file()
+        .or_else(webm_fixture_file)
+        .map_or_else(|| Source::Panel(media.id, media.clone()), Source::Fixture);
     frame(ctx, key, source, side).or(fallback)
 }
 
@@ -459,25 +532,45 @@ fn standard_emoji(ctx: &Context, text: &str) -> Option<Arc<ComposerMedia>> {
         let entries = rustgram_core::actions::animated_emoji_pack(&telegram).await;
         let mut state = manager().lock().unwrap();
         state.pack_pending = false;
-        state.retry_pack = Some(Instant::now() + Duration::from_secs(30));
-        if let Ok(entries) = entries {
-            for (emoji, document) in entries {
-                state.standard.insert(emoji.replace('\u{fe0f}', ""), Arc::new(document));
+        let mut retry = 30u32;
+        match entries {
+            Ok(entries) => {
+                for (emoji, document) in entries {
+                    state.standard.insert(emoji.replace('\u{fe0f}', ""), Arc::new(document));
+                }
             }
+            Err(error) => retry = retry.max(error.wait_seconds.unwrap_or(0)),
         }
+        state.retry_pack = Some(Instant::now() + Duration::from_secs(retry.into()));
         drop(state);
         ctx.request_repaint();
     });
     None
 }
 
-pub fn hover_emoji(ctx: &Context, text: &str) -> Option<TextureHandle> {
+/// Loads the standard emoji's animation index ahead of the first picker.
+pub fn prefetch_standard_emoji(ctx: &Context) {
+    if crate::power::emoji_allowed(ctx) && crate::power::runtime_policy(ctx).allow_prefetch {
+        standard_emoji(ctx, "");
+    }
+}
+
+/// The animated frame for a standard emoji in a picker, or `None` to keep its
+/// glyph (Telegram animates only part of them).
+pub fn picker_emoji(ctx: &Context, text: &str) -> Option<TextureHandle> {
     if !crate::power::emoji_allowed(ctx) {
         return None;
     }
-    let media = standard_emoji(ctx, text)?;
-    let key = Key::HoverEmoji(media.id);
-    frame(ctx, key, Source::Panel(media.id, media), 30.0)
+    let (id, source) = if let Some(path) = fixture_file() {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        text.hash(&mut hash);
+        (hash.finish() as i64, Source::Fixture(path))
+    } else {
+        let media = standard_emoji(ctx, text)?;
+        (media.id, Source::Panel(media.id, media))
+    };
+    frame(ctx, Key::StandardEmoji(id), source, 30.0)
 }
 
 pub fn single_frame(ctx: &Context, row: &MessageRow, custom: Option<i64>, side: f32, replay: bool) -> Option<TextureHandle> {
@@ -537,7 +630,10 @@ fn is_webm(file_name: &str) -> bool {
 /// latest texture. The whole path is lock-and-upload; nothing renders here.
 fn frame(ctx: &Context, key: Key, source: Source, side: f32) -> Option<TextureHandle> {
     let ppp = ctx.pixels_per_point();
-    let wanted = render_size(side, ppp);
+    let mut wanted = render_size(side, ppp);
+    if looped(key) {
+        wanted = (wanted.0.min(LOOP_SIDE), wanted.1.min(LOOP_SIDE));
+    }
     let now = Instant::now();
     if PERF_LOG.load(Ordering::Relaxed) {
         PERF.add_ui_frame(ctx.input(|input| input.stable_dt) * 1000.0);
@@ -550,6 +646,13 @@ fn frame(ctx: &Context, key: Key, source: Source, side: f32) -> Option<TextureHa
         let mut manager = manager().lock().unwrap();
         if let Some(player) = manager.players.get_mut(&key) {
             player.last_seen = now;
+            if let Some((texture, wait)) = play_loop(ctx, player, wanted, now) {
+                drop(manager);
+                if let Some(wait) = wait {
+                    ctx.request_repaint_after(wait);
+                }
+                return Some(texture);
+            }
         } else {
             manager.players.insert(
                 key,
@@ -563,6 +666,7 @@ fn frame(ctx: &Context, key: Key, source: Source, side: f32) -> Option<TextureHa
                     active_since: None,
                     worker: None,
                     texture: None,
+                    replay: None,
                     rendered_at: (0, 0),
                     last_seen: now,
                 },
@@ -603,6 +707,43 @@ fn frame(ctx: &Context, key: Key, source: Source, side: f32) -> Option<TextureHa
     texture
 }
 
+/// The current frame of a ready loop and the time until the next one, if it
+/// moves. `None` without a loop rendered for about this size.
+fn play_loop(
+    ctx: &Context,
+    player: &mut Player,
+    wanted: (u32, u32),
+    now: Instant,
+) -> Option<(TextureHandle, Option<Duration>)> {
+    let replay = player.replay.as_ref()?;
+    if resized(replay.frames[0].size[0] as u32, wanted.0) {
+        return None;
+    }
+    let (tick, wait) = shared_tick(now);
+    let elapsed = tick.saturating_sub(replay.start) as f64 / FPS_CAP;
+    // The nudge keeps a whole number of frames from rounding down.
+    let number = (elapsed * replay.rate + 1e-6) as usize % replay.frames.len();
+    let image = &replay.frames[number];
+    match &mut player.texture {
+        Some((_, shown)) if *shown == number => {}
+        Some((texture, shown)) if texture.size() == image.size => {
+            texture.set_partial([0, 0], image.clone(), TextureOptions::LINEAR);
+            *shown = number;
+        }
+        texture => {
+            let name = format!("sticker anim {:?}", player.key);
+            *texture = Some((ctx.load_texture(name, image.clone(), TextureOptions::LINEAR), number));
+        }
+    }
+    let texture = player.texture.as_ref()?.0.clone();
+    Some((texture, (replay.frames.len() > 1).then_some(wait)))
+}
+
+/// Whether the size moved by a whole step and deserves new renders.
+fn resized(rendered: u32, wanted: u32) -> bool {
+    rendered.abs_diff(wanted) as f32 / wanted.max(1) as f32 >= 0.25
+}
+
 /// Retires idle stickers, enforces the worker budget and rotates one slot to
 /// the oldest visible waiter at a time.
 // Keep retiring invisible players even when the last panel or chat closed.
@@ -614,7 +755,10 @@ fn sweep(manager: &mut Manager, now: Instant) -> Option<Key> {
     let stale: Vec<Key> = manager
         .players
         .iter()
-        .filter(|(_, player)| now.duration_since(player.last_seen) > IDLE_SHUTDOWN)
+        .filter(|(_, player)| {
+            let keep = if player.replay.is_some() { LOOP_KEEP } else { IDLE_SHUTDOWN };
+            now.duration_since(player.last_seen) > keep
+        })
         .map(|(key, _)| *key)
         .collect();
     for key in stale {
@@ -623,6 +767,20 @@ fn sweep(manager: &mut Manager, now: Instant) -> Option<Key> {
         {
             worker.stop.store(true, Ordering::Relaxed);
         }
+    }
+    let mut loops: Vec<(Key, Instant, usize)> = manager
+        .players
+        .iter()
+        .filter_map(|(key, player)| Some((*key, player.last_seen, player.replay.as_ref()?.bytes())))
+        .collect();
+    loops.sort_unstable_by_key(|(_, seen, _)| *seen);
+    let mut loop_bytes: usize = loops.iter().map(|(_, _, bytes)| bytes).sum();
+    for (key, seen, bytes) in loops {
+        if loop_bytes <= LOOPS_BYTES || now.duration_since(seen) <= VISIBLE_GRACE {
+            break;
+        }
+        manager.players.remove(&key);
+        loop_bytes -= bytes;
     }
     let mut active: Vec<(Key, Instant)> = manager
         .players
@@ -635,6 +793,9 @@ fn sweep(manager: &mut Manager, now: Instant) -> Option<Key> {
         let (key, _) = active.remove(0);
         demote(manager, key, now);
     }
+    if manager.flood_until.is_some_and(|until| now < until) {
+        return None;
+    }
     let waiter = manager
         .players
         .iter()
@@ -645,8 +806,10 @@ fn sweep(manager: &mut Manager, now: Instant) -> Option<Key> {
                 && player.waiting_since.is_some()
                 && player.demoted_until.is_none_or(|until| now >= until)
                 && now.duration_since(player.last_seen) <= VISIBLE_GRACE
+                && !(looped(player.key) && loop_bytes >= LOOPS_BYTES)
         })
-        .min_by_key(|(_, player)| player.waiting_since)
+        // A loop needs its worker only briefly, a streaming sticker for good.
+        .min_by_key(|(_, player)| (!looped(player.key), player.waiting_since))
         .map(|(key, _)| *key);
     let occupied = manager
         .players
@@ -659,11 +822,23 @@ fn sweep(manager: &mut Manager, now: Instant) -> Option<Key> {
         }
         return waiter;
     }
-    if occupied != ACTIVE_LIMIT || now.duration_since(manager.last_rotation) < ACTIVE_SLICE {
+    let Some(waiter) = waiter else { return None };
+    // A window opening over animated history takes up to half of its workers
+    // right away, instead of one per slice.
+    let preempt = looped(waiter)
+        && manager
+            .players
+            .values()
+            .filter(|player| looped(player.key) && (player.worker.is_some() || player.fetching))
+            .count()
+            < ACTIVE_LIMIT / 2;
+    if occupied != ACTIVE_LIMIT
+        || (!preempt && now.duration_since(manager.last_rotation) < ACTIVE_SLICE)
+    {
         return None;
     }
-    let Some(waiter) = waiter else { return None };
-    let Some((oldest, _)) = active.first().copied() else {
+    // Loops finish by themselves; only streaming workers rotate.
+    let Some((oldest, _)) = active.iter().find(|(key, _)| !looped(*key)).copied() else {
         return None;
     };
     demote(manager, oldest, now);
@@ -709,11 +884,7 @@ fn start_if_needed(
     }
     let settled_texture = player.texture.is_some() && player.waiting_since.is_none();
     if player.worker.is_some() || settled_texture {
-        if player.rendered_at == wanted {
-            return;
-        }
-        // The bubble or tile moved by a whole step: re-render at the size.
-        if (player.rendered_at.0.abs_diff(wanted.0) as f32 / wanted.0.max(1) as f32) < 0.25 {
+        if !resized(player.rendered_at.0, wanted.0) {
             return;
         }
         if let Some(worker) = player.worker.take() {
@@ -724,12 +895,6 @@ fn start_if_needed(
     }
     player.rendered_at = wanted;
     let key = player.key;
-    // Inline emoji render a fraction of a sticker's size, so their whole
-    // loop fits the LRU without nearing the shared byte budget.
-    let max_frames = match key {
-        Key::Emoji(_) => FRAME_CACHE_FRAMES_INLINE,
-        _ => FRAME_CACHE_FRAMES,
-    };
     let task = match &player.source {
         Source::Fixture(path) => {
             let path = path.clone();
@@ -744,7 +909,7 @@ fn start_if_needed(
             player.active_since = Some(Instant::now());
             let spawned = std::thread::Builder::new()
                 .name(format!("sticker-anim-{key:?}"))
-                .spawn(move || run_worker(key, path, wanted, ctx, worker, max_frames));
+                .spawn(move || run_worker(key, path, wanted, ctx, worker));
             if let Err(error) = spawned {
                 log_once(&format!(
                     "sticker_anim: {key:?} worker spawn failed: {error}; staying on the static preview"
@@ -790,8 +955,20 @@ fn start_if_needed(
             unreachable!()
         };
         match outcome {
-            Ok(path) => spawn_worker(key, path, wanted, ctx, max_frames),
-            Err(error) => fail(key, &format!("fetch failed: {}", error.message)),
+            Ok(path) => spawn_worker(key, path, wanted, ctx),
+            Err(error) if error.wait_seconds.is_some() => {
+                // Every waiter holds off; this one retries afterwards.
+                let wait = Duration::from_secs(error.wait_seconds.unwrap_or(0).into());
+                let mut manager = manager().lock().unwrap();
+                manager.flood_until = Some(Instant::now() + wait);
+                if let Some(player) = manager.players.get_mut(&key) {
+                    player.fetching = false;
+                    player.waiting_since = Some(Instant::now());
+                }
+                drop(manager);
+                ctx.request_repaint_after(wait);
+            }
+            Err(error) => fail(&ctx, key, &format!("fetch failed: {}", error.message)),
         }
     });
 }
@@ -799,7 +976,7 @@ fn start_if_needed(
 /// Spawns the per-sticker render worker once the sticker file is on disk.
 /// The worker is registered before the thread starts, so no frame races
 /// the registration.
-fn spawn_worker(key: Key, path: PathBuf, size: (u32, u32), ctx: Context, max_frames: usize) {
+fn spawn_worker(key: Key, path: PathBuf, size: (u32, u32), ctx: Context) {
     let allowed = if key_is_emoji(key) {
         crate::power::emoji_allowed(&ctx)
     } else {
@@ -830,15 +1007,16 @@ fn spawn_worker(key: Key, path: PathBuf, size: (u32, u32), ctx: Context, max_fra
     player.active_since = Some(Instant::now());
     player.worker = Some(worker.clone());
     drop(manager);
+    let thread_ctx = ctx.clone();
     if let Err(error) = std::thread::Builder::new()
         .name(format!("sticker-anim-{key:?}"))
-        .spawn(move || run_worker(key, path, size, ctx, worker, max_frames))
+        .spawn(move || run_worker(key, path, size, thread_ctx, worker))
     {
-        fail(key, &format!("worker spawn failed: {error}"));
+        fail(&ctx, key, &format!("worker spawn failed: {error}"));
     }
 }
 
-fn fail(key: Key, message: &str) {
+fn fail(ctx: &Context, key: Key, message: &str) {
     log_once(&format!(
         "sticker_anim: {key:?} {message}; staying on the static preview"
     ));
@@ -846,6 +1024,9 @@ fn fail(key: Key, message: &str) {
     if let Some(player) = manager.players.get_mut(&key) {
         mark_failed(player);
     }
+    drop(manager);
+    // The slot is free: a waiting tile takes it on the next pass.
+    ctx.request_repaint();
 }
 
 /// Leaves the player on its preview and releases any scheduler slot after a
@@ -929,22 +1110,24 @@ fn run_worker(
     size: (u32, u32),
     ctx: Context,
     worker: Arc<Worker>,
-    max_frames: usize,
 ) {
     // Sealed cache files go through the vault, like every other media read.
     let bytes = match rustgram_core::vault::read_media(&path) {
         Ok(bytes) => bytes,
-        Err(error) => return fail(key, format!("read failed: {error}").as_str()),
+        Err(error) => return fail(&ctx, key, format!("read failed: {error}").as_str()),
     };
     // Video stickers: a webm container, decoded by libav on this thread.
     if crate::webm_decode::is_webm(&bytes) {
-        return run_webm_worker(key, bytes, size, ctx, worker, max_frames);
+        return run_webm_worker(key, bytes, size, ctx, worker);
     }
     let json = match gunzip(&bytes) {
         Ok(json) => json,
         // Not gzipped Lottie: a still emoji is its own picture.
         Err(_) => {
             return match still_frame(&bytes, size) {
+                Some(image) if looped(key) => {
+                    finish_loop(&ctx, key, &worker, vec![Arc::new(image)], 1.0);
+                }
                 Some(image) => {
                     let mut ring = worker.frames.lock().unwrap();
                     if ring.len() >= FRAME_RING {
@@ -959,31 +1142,37 @@ fn run_worker(
                     worker.done.store(true, Ordering::Relaxed);
                     ctx.request_repaint();
                 }
-                None => fail(key, "neither a Lottie file nor a decodable picture"),
+                None => fail(&ctx, key, "neither a Lottie file nor a decodable picture"),
             };
         }
     };
     // ponytail: rlottie binds Unix-only APIs; other platforms keep the static preview.
     #[cfg(not(unix))]
     {
-        let _ = (&json, size, &ctx, &worker, max_frames);
-        fail(key, "Lottie stickers are not supported on this platform");
+        let _ = (&json, size, &worker);
+        fail(&ctx, key, "Lottie stickers are not supported on this platform");
     }
     #[cfg(unix)]
     {
         let fps = head_framerate(&json).unwrap_or(FPS_CAP);
         let mut animation = match rlottie::Animation::from_data(json, "sticker", "") {
             Some(animation) => animation,
-            None => return fail(key, "rlottie could not parse the sticker"),
+            None => return fail(&ctx, key, "rlottie could not parse the sticker"),
         };
         let total = animation.totalframe().max(1);
         let mut surface = rlottie::Surface::new(rlottie::Size {
             width: size.0 as usize,
             height: size.1 as usize,
         });
+        if looped(key) {
+            return render_loop(&ctx, key, &worker, loop_plan(fps, total, size), fps, |number| {
+                animation.render(number.min(total - 1), &mut surface);
+                Ok(Some(to_color_image(&surface, size)))
+            });
+        }
         let started = Instant::now();
         let mut last = None;
-        let mut cache = FrameCache::new(max_frames);
+        let mut cache = FrameCache::new(FRAME_CACHE_FRAMES);
         while !worker.stop.load(Ordering::Relaxed)
             && manager().lock().unwrap().players.contains_key(&key)
         {
@@ -1027,6 +1216,51 @@ fn run_worker(
     }
 }
 
+/// Renders a whole loop as fast as the worker can and hands it to the player.
+fn render_loop(
+    ctx: &Context,
+    key: Key,
+    worker: &Arc<Worker>,
+    (count, rate): (usize, f64),
+    fps: f64,
+    mut render: impl FnMut(usize) -> Result<Option<ColorImage>, String>,
+) {
+    let mut frames = Vec::with_capacity(count);
+    for index in 0..count {
+        if worker.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let started = Instant::now();
+        match render((index as f64 * fps / rate + 1e-6) as usize) {
+            Ok(Some(image)) => frames.push(Arc::new(image)),
+            Ok(None) => break,
+            Err(error) => return fail(ctx, key, &error),
+        }
+        PERF.add(started.elapsed().as_secs_f64() * 1000.0, 0.0);
+    }
+    if frames.is_empty() {
+        return fail(ctx, key, "no frames");
+    }
+    finish_loop(ctx, key, worker, frames, rate);
+}
+
+/// Stores a rendered loop and frees its worker slot, painted or not.
+fn finish_loop(ctx: &Context, key: Key, worker: &Arc<Worker>, frames: Vec<Arc<ColorImage>>, rate: f64) {
+    let mut manager = manager().lock().unwrap();
+    if let Some(player) = manager.players.get_mut(&key)
+        && player.worker.as_ref().is_some_and(|current| Arc::ptr_eq(current, worker))
+    {
+        player.worker = None;
+        player.active_since = None;
+        player.waiting_since = None;
+        // Any texture so far belongs to the previous render.
+        player.texture = None;
+        player.replay = Some(Loop { frames, rate, start: shared_tick(Instant::now()).0 });
+    }
+    drop(manager);
+    ctx.request_repaint();
+}
+
 /// Decodes and paces a video sticker: same worker shape as the Lottie
 /// loop, but frames come from the libav pull decoder and the loop position
 /// is a frame index the decoder seeks to (rewinds included). The LRU fills
@@ -1038,20 +1272,28 @@ fn run_webm_worker(
     size: (u32, u32),
     ctx: Context,
     worker: Arc<Worker>,
-    max_frames: usize,
 ) {
     let mut decoder = match crate::webm_decode::StickerDecoder::open(bytes, size.0, size.1) {
         Ok(decoder) => decoder,
-        Err(error) => return fail(key, &error),
+        Err(error) => return fail(&ctx, key, &error),
     };
     let fps = if decoder.fps() > 0.0 {
         decoder.fps()
     } else {
         FPS_CAP
     };
+    if looped(key) {
+        let plan = loop_plan(fps, decoder.frames(), size);
+        return render_loop(&ctx, key, &worker, plan, fps, |number| {
+            let image = decoder.frame_at(number)?;
+            // The frame count is an estimate until the first pass ends; past
+            // the real end this was already the next pass.
+            Ok((!decoder.counted() || number < decoder.frames()).then_some(image))
+        });
+    }
     let started = Instant::now();
     let mut last = None;
-    let mut cache = FrameCache::new(max_frames);
+    let mut cache = FrameCache::new(FRAME_CACHE_FRAMES);
     while !worker.stop.load(Ordering::Relaxed)
         && manager().lock().unwrap().players.contains_key(&key)
     {
@@ -1072,7 +1314,7 @@ fn run_webm_worker(
                     Ok(image) => image,
                     // A mid-loop decode failure puts the sticker back on
                     // its static preview; nothing blocks, nothing panics.
-                    Err(error) => return fail(key, &error),
+                    Err(error) => return fail(&ctx, key, &error),
                 };
                 let render_ms = started_frame.elapsed().as_secs_f64() * 1000.0;
                 let image = Arc::new(image);
@@ -1167,7 +1409,7 @@ pub fn perf_totals() -> (u32, f64, f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use egui::Color32;
 
@@ -1190,32 +1432,33 @@ mod tests {
                 })
             }),
             texture: None,
+            replay: None,
             rendered_at: (64, 64),
             last_seen: now,
         };
         let mut players = HashMap::new();
         for offset in 0..ACTIVE_LIMIT {
             players.insert(
-                Key::Fixture(offset as u8),
+                Key::Message(0, offset as i32),
                 make_player(
-                    Key::Fixture(offset as u8),
+                    Key::Message(0, offset as i32),
                     Some(now - Duration::from_millis((ACTIVE_LIMIT - offset) as u64)),
                     None,
                 ),
             );
         }
         players.insert(
-            Key::Fixture(20),
+            Key::Message(0, 20),
             make_player(
-                Key::Fixture(20),
+                Key::Message(0, 20),
                 None,
                 Some(now - Duration::from_secs(2)),
             ),
         );
         players.insert(
-            Key::Fixture(21),
+            Key::Message(0, 21),
             make_player(
-                Key::Fixture(21),
+                Key::Message(0, 21),
                 None,
                 Some(now - Duration::from_secs(1)),
             ),
@@ -1227,19 +1470,20 @@ mod tests {
             standard: HashMap::new(),
             pack_pending: false,
             retry_pack: None,
+            flood_until: None,
             last_rotation: now - ACTIVE_SLICE,
         };
 
-        assert_eq!(sweep(&mut manager, now), Some(Key::Fixture(20)));
-        assert!(manager.players[&Key::Fixture(0)].worker.is_none());
-        assert!(manager.players[&Key::Fixture(20)].worker.is_none());
-        manager.players.get_mut(&Key::Fixture(20)).unwrap().worker = Some(Arc::new(Worker {
+        assert_eq!(sweep(&mut manager, now), Some(Key::Message(0, 20)));
+        assert!(manager.players[&Key::Message(0, 0)].worker.is_none());
+        assert!(manager.players[&Key::Message(0, 20)].worker.is_none());
+        manager.players.get_mut(&Key::Message(0, 20)).unwrap().worker = Some(Arc::new(Worker {
             stop: AtomicBool::new(false),
             done: AtomicBool::new(false),
             frames: Mutex::new(VecDeque::new()),
         }));
         {
-            let promoted = manager.players.get_mut(&Key::Fixture(20)).unwrap();
+            let promoted = manager.players.get_mut(&Key::Message(0, 20)).unwrap();
             promoted.active_since = Some(now);
             promoted.waiting_since = None;
         }
@@ -1248,16 +1492,16 @@ mod tests {
         for player in manager.players.values_mut() {
             player.last_seen = later;
         }
-        assert_eq!(sweep(&mut manager, later), Some(Key::Fixture(21)));
-        assert!(manager.players[&Key::Fixture(1)].worker.is_none());
-        assert!(manager.players[&Key::Fixture(20)].worker.is_some());
-        manager.players.get_mut(&Key::Fixture(21)).unwrap().worker = Some(Arc::new(Worker {
+        assert_eq!(sweep(&mut manager, later), Some(Key::Message(0, 21)));
+        assert!(manager.players[&Key::Message(0, 1)].worker.is_none());
+        assert!(manager.players[&Key::Message(0, 20)].worker.is_some());
+        manager.players.get_mut(&Key::Message(0, 21)).unwrap().worker = Some(Arc::new(Worker {
             stop: AtomicBool::new(false),
             done: AtomicBool::new(false),
             frames: Mutex::new(VecDeque::new()),
         }));
         {
-            let promoted = manager.players.get_mut(&Key::Fixture(21)).unwrap();
+            let promoted = manager.players.get_mut(&Key::Message(0, 21)).unwrap();
             promoted.active_since = Some(later);
             promoted.waiting_since = None;
         }
@@ -1300,7 +1544,17 @@ mod tests {
       ]
     }"##;
 
-    fn tgs_bytes() -> Vec<u8> {
+    /// Empties the picker's cache, as in a fresh process. Other tests' keys
+    /// stay: the manager is shared.
+    pub(crate) fn forget_players() {
+        manager()
+            .lock()
+            .unwrap()
+            .players
+            .retain(|key, _| !matches!(key, Key::Panel(_) | Key::StandardEmoji(_)));
+    }
+
+    pub(crate) fn tgs_bytes() -> Vec<u8> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut encoder, LOTTIE.as_bytes()).unwrap();
         encoder.finish().unwrap()
@@ -1337,6 +1591,7 @@ mod tests {
             active_since: Some(Instant::now()),
             worker: Some(worker),
             texture: None,
+            replay: None,
             rendered_at: (64, 64),
             last_seen: Instant::now(),
         };
@@ -1374,6 +1629,7 @@ mod tests {
             active_since: Some(Instant::now()),
             worker: Some(worker),
             texture: None,
+            replay: None,
             rendered_at: (32, 32),
             last_seen: Instant::now(),
         };
@@ -1407,6 +1663,7 @@ mod tests {
                 frames: Mutex::new(VecDeque::new()),
             })),
             texture: None,
+            replay: None,
             rendered_at: (64, 64),
             last_seen: now,
         };
@@ -1550,6 +1807,73 @@ mod tests {
     }
 
     #[test]
+    fn a_loop_keeps_its_duration_within_the_byte_budget() {
+        // Telegram's longest emoji and sticker, 3 s, at the source's pace.
+        assert_eq!(loop_plan(60.0, 180, (64, 64)), (90, 30.0));
+        assert_eq!(loop_plan(24.0, 48, (64, 64)), (48, 24.0));
+        // Larger frames lower the rate; the loop still lasts 3 s.
+        let (count, rate) = loop_plan(60.0, 180, (LOOP_SIDE, LOOP_SIDE));
+        assert!(count * (LOOP_SIDE * LOOP_SIDE * 4) as usize <= LOOP_BYTES);
+        assert!((20.0..30.0).contains(&rate) && (count as f64 / rate - 3.0).abs() < 1e-9);
+        assert_eq!(loop_plan(30.0, 1, (64, 64)).0, 1);
+    }
+
+    #[test]
+    fn opening_a_window_takes_half_of_the_streaming_workers_at_once() {
+        let now = Instant::now();
+        let player = |key, worker: bool| Player {
+            key,
+            source: Source::Fixture(PathBuf::new()),
+            fetching: false,
+            failed: false,
+            demoted_until: None,
+            waiting_since: (!worker).then_some(now),
+            active_since: worker.then_some(now),
+            worker: worker.then(|| {
+                Arc::new(Worker {
+                    stop: AtomicBool::new(false),
+                    done: AtomicBool::new(false),
+                    frames: Mutex::new(VecDeque::new()),
+                })
+            }),
+            texture: None,
+            replay: None,
+            rendered_at: (64, 64),
+            last_seen: now,
+        };
+        let mut manager = Manager {
+            telegram: None,
+            io: None,
+            players: HashMap::new(),
+            standard: HashMap::new(),
+            pack_pending: false,
+            retry_pack: None,
+            flood_until: None,
+            last_rotation: now,
+        };
+        for id in 0..ACTIVE_LIMIT as i32 {
+            let key = Key::Message(0, id);
+            manager.players.insert(key, player(key, true));
+        }
+        for id in 0..20 {
+            manager.players.insert(Key::Panel(id), player(Key::Panel(id), false));
+        }
+        let mut started = 0;
+        while let Some(key) = sweep(&mut manager, now) {
+            assert!(looped(key));
+            manager.players.insert(key, player(key, true));
+            started += 1;
+        }
+        assert_eq!(started, ACTIVE_LIMIT / 2);
+        // A flood wait holds every waiter back.
+        manager.players.retain(|key, _| *key == Key::Panel(0));
+        manager.players.insert(Key::Panel(0), player(Key::Panel(0), false));
+        assert_eq!(sweep(&mut manager, now), Some(Key::Panel(0)));
+        manager.flood_until = Some(now + Duration::from_secs(5));
+        assert_eq!(sweep(&mut manager, now), None);
+    }
+
+    #[test]
     fn power_policy_stops_sticker_and_emoji_workers_granularly() {
         let now = Instant::now();
         let sticker_key = Key::Message(990_001, 1);
@@ -1578,6 +1902,7 @@ mod tests {
                     active_since: Some(now),
                     worker: Some(sticker_worker.clone()),
                     texture: None,
+                    replay: None,
                     rendered_at: (64, 64),
                     last_seen: now,
                 },
@@ -1594,6 +1919,7 @@ mod tests {
                     active_since: Some(now),
                     worker: Some(emoji_worker.clone()),
                     texture: None,
+                    replay: None,
                     rendered_at: (32, 32),
                     last_seen: now,
                 },
@@ -1674,7 +2000,7 @@ mod tests {
             let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(128.0, 128.0));
             assert!(bubble_frame(ui.ctx(), area, &row).is_none());
             assert!(emoji_frame(ui.ctx(), 990_003, 24.0).is_none());
-            assert!(hover_emoji(ui.ctx(), "🔥").is_none());
+            assert!(picker_emoji(ui.ctx(), "🔥").is_none());
         });
         out.textures_delta.clear();
         let delay = out

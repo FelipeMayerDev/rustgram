@@ -978,7 +978,7 @@ fn v1_reactions_pill(
     popup.and_then(|popup| popup.inner)
 }
 
-fn v1_pill_reaction_button(
+pub(crate) fn v1_pill_reaction_button(
     ui: &mut Ui,
     emoji: &str,
     mine: &[rustgram_core::store::chats::Reaction],
@@ -1068,13 +1068,14 @@ fn v1_pill_control_button(
             );
         }
         let color = style.text.gamma_multiply(opacity);
-        if response.hovered()
-            && opacity > 0.98
-            && let Some(frame) = crate::sticker_anim::hover_emoji(ui.ctx(), label)
+        if ui.is_rect_visible(rect)
+            && let Some(frame) = crate::sticker_anim::picker_emoji(ui.ctx(), label)
         {
-            let side = size * (0.94 + 0.20 * hover);
+            let side = size * (0.80 + 0.34 * hover);
             let area = Rect::from_center_size(center, vec2(side, side));
-            egui::Image::new((frame.id(), area.size())).paint_at(ui, area);
+            egui::Image::new((frame.id(), area.size()))
+                .tint(egui::Color32::WHITE.gamma_multiply(opacity))
+                .paint_at(ui, area);
         } else {
             ui.painter().text(
                 center,
@@ -1190,7 +1191,7 @@ fn v2_reactions_pill(
     popup.and_then(|p| p.inner)
 }
 
-fn reaction_button(
+pub(crate) fn reaction_button(
     ui: &mut Ui,
     emoji: &str,
     mine: &[rustgram_core::store::chats::Reaction],
@@ -1198,11 +1199,22 @@ fn reaction_button(
 ) -> Option<String> {
     let selected = mine.iter().any(|entry| entry.mine && entry.emoji == emoji);
     let label = if emoji == "❤" { "❤️" } else { emoji };
-    let button = egui::Button::new(egui::RichText::new(label).size(size * 0.64))
+    let frame = ui
+        .is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(size, size)))
+        .then(|| crate::sticker_anim::picker_emoji(ui.ctx(), label))
+        .flatten();
+    let text = if frame.is_some() { "" } else { label };
+    let button = egui::Button::new(egui::RichText::new(text).size(size * 0.64))
         .selected(selected)
         .frame_when_inactive(selected)
         .corner_radius(8);
-    ui.add_sized([size; 2], button).clicked().then(|| {
+    let response = ui.add_sized([size; 2], button);
+    if let Some(frame) = frame {
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+        let area = Rect::from_center_size(response.rect.center(), vec2(size, size) * 0.75);
+        egui::Image::new((frame.id(), area.size())).paint_at(ui, area);
+    }
+    response.clicked().then(|| {
         if selected {
             String::new()
         } else {
