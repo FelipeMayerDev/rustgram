@@ -2306,8 +2306,8 @@ press_button true "Press a bot callback button using its hex payload" {peer:i64,
     a::press_button(tg,peer,id,&data)
 };
 report_message true "Report a message. Start with empty option and comment, then follow the returned steps" {peer:i64,id:i32,option:Vec<u8>,comment:String} => a::report_message(tg,peer,id,option,comment);
-get_privacy false "Read a privacy rule (lastSeen, profilePhoto, calls, forwards)" {key:String} => p::privacy_setting(tg,privacy_key(&key)?);
-set_privacy true "Replace a privacy rule (lastSeen, profilePhoto, calls, forwards) and both exception lists. Visibility: everybody, contacts or nobody" {key:String,visibility:String,always_allow:Vec<i64>,never_allow:Vec<i64>} => {
+get_privacy false "Read a privacy rule (lastSeen, profilePhoto, calls, forwards, birthday)" {key:String} => p::privacy_setting(tg,privacy_key(&key)?);
+set_privacy true "Replace a privacy rule (lastSeen, profilePhoto, calls, forwards, birthday) and both exception lists. Visibility: everybody, contacts or nobody" {key:String,visibility:String,always_allow:Vec<i64>,never_allow:Vec<i64>} => {
     let rule=match visibility.as_str(){
         "everybody"=>p::Visibility::Everybody,"contacts"=>p::Visibility::Contacts,"nobody"=>p::Visibility::Nobody,_=>return Err("Invalid visibility".into())
     };
@@ -2337,6 +2337,7 @@ fn privacy_key(key: &str) -> Result<p::PrivacyKey, String> {
         "profilePhoto" => Ok(p::PrivacyKey::ProfilePhoto),
         "calls" => Ok(p::PrivacyKey::Calls),
         "forwards" => Ok(p::PrivacyKey::Forwards),
+        "birthday" => Ok(p::PrivacyKey::Birthday),
         _ => Err("Unknown privacy rule".into()),
     }
 }

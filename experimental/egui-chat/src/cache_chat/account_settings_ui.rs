@@ -415,7 +415,8 @@ impl CacheChat {
         let opened = egui::Id::unique("account-edit-opened");
         let field = edit.field;
         let first_frame = ctx.data_mut(|data| data.get_temp_mut_or_default::<Option<AccountEditField>>(opened).replace(field)) != Some(field);
-        let modal = egui::Modal::new(egui::Id::unique("account-edit-box")).show(ctx, |ui| {
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(18);
+        let modal = egui::Modal::new(egui::Id::unique("account-edit-box")).frame(frame).show(ctx, |ui| {
             ui.set_width(320.0);
             ui.heading(tr(match field {
                 AccountEditField::Name => "Edit your name",

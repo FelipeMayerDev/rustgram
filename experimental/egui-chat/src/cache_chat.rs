@@ -4486,18 +4486,20 @@ enum PrivacyPane {
     ProfilePhoto,
     Calls,
     Forwards,
+    Birthday,
     Sessions,
     CloudPassword,
 }
 
 impl PrivacyPane {
-    /// The privacy rule this pane edits, for the four rule panes.
+    /// The privacy rule this pane edits, for the rule panes.
     fn key(self) -> Option<privacy::PrivacyKey> {
         match self {
             Self::LastSeen => Some(privacy::PrivacyKey::LastSeen),
             Self::ProfilePhoto => Some(privacy::PrivacyKey::ProfilePhoto),
             Self::Calls => Some(privacy::PrivacyKey::Calls),
             Self::Forwards => Some(privacy::PrivacyKey::Forwards),
+            Self::Birthday => Some(privacy::PrivacyKey::Birthday),
             Self::Sessions | Self::CloudPassword => None,
         }
     }
@@ -4508,6 +4510,7 @@ impl PrivacyPane {
             Self::ProfilePhoto => "Profile Photo",
             Self::Calls => "Calls",
             Self::Forwards => "Forwarded Messages",
+            Self::Birthday => "Date of Birth",
             Self::Sessions => "Sessions",
             Self::CloudPassword => "Cloud Password",
         }
@@ -4520,6 +4523,7 @@ impl PrivacyPane {
             Self::ProfilePhoto => "Who can see my profile photo?",
             Self::Calls => "Who can call me?",
             Self::Forwards => "Who can forward my messages?",
+            Self::Birthday => "Who can see my birthday?",
             Self::Sessions => "Signed-in devices for this account.",
             Self::CloudPassword => "The 2FA password for this account.",
         }
@@ -12777,6 +12781,7 @@ fn settings_text(source: &str, language: &str) -> String {
         "Who can see my profile photo?" => "Quem pode ver minha foto do perfil?",
         "Who can call me?" => "Quem pode me ligar?",
         "Who can forward my messages?" => "Quem pode encaminhar minhas mensagens?",
+        "Who can see my birthday?" => "Quem pode ver meu aniversário?",
         "Signed-in devices for this account." => "Dispositivos conectados a esta conta.",
         "The 2FA password for this account." => "A senha de verificação em duas etapas desta conta.",
         "Everybody" => "Todos",
@@ -19917,6 +19922,7 @@ impl CacheChat {
             privacy::PrivacyKey::ProfilePhoto,
             privacy::PrivacyKey::Calls,
             privacy::PrivacyKey::Forwards,
+            privacy::PrivacyKey::Birthday,
         ] {
             if self.request.send(Request::PrivacySetting(key)).is_ok() {
                 self.privacy_rules_pending.push(key);
@@ -20047,7 +20053,7 @@ impl CacheChat {
             });
     }
 
-    /// The Privacy & Security rows card, in tdesktop's order: the four
+    /// The Privacy & Security rows card, in tdesktop's order: the
     /// privacy rules, Sessions and Cloud Password, each opening its
     /// sub-window. Data Settings has no Rustgram backend yet, so its row is
     /// skipped.
@@ -20063,6 +20069,7 @@ impl CacheChat {
                     (PrivacyPane::ProfilePhoto, "privacy-photo", Icon::Photo, settings_text("Profile Photo", &self.language)),
                     (PrivacyPane::Calls, "privacy-calls", Icon::Voice, settings_text("Calls", &self.language)),
                     (PrivacyPane::Forwards, "privacy-forwards", Icon::Forward, settings_text("Forwarded Messages", &self.language)),
+                    (PrivacyPane::Birthday, "privacy-birthday", Icon::Birthday, settings_text("Date of Birth", &self.language)),
                     (PrivacyPane::Sessions, "privacy-sessions", Icon::InfoSidebar, settings_text("Sessions", &self.language)),
                     (PrivacyPane::CloudPassword, "privacy-password", Icon::Lock, settings_text("Cloud Password", &self.language)),
                 ];
@@ -20101,7 +20108,7 @@ impl CacheChat {
             PrivacyPane::LastSeen
             | PrivacyPane::ProfilePhoto
             | PrivacyPane::Calls
-            | PrivacyPane::Forwards => {
+            | PrivacyPane::Forwards | PrivacyPane::Birthday => {
                 let key = pane.key()?;
                 if self.privacy_rules_pending.contains(&key) {
                     return Some("…".into());
@@ -20169,7 +20176,7 @@ impl CacheChat {
                     PrivacyPane::LastSeen
                     | PrivacyPane::ProfilePhoto
                     | PrivacyPane::Calls
-                    | PrivacyPane::Forwards => {
+                    | PrivacyPane::Forwards | PrivacyPane::Birthday => {
                         self.privacy_rule_editor(ui, &theme, pane, &mut close, &mut save);
                     }
                     PrivacyPane::Sessions => {

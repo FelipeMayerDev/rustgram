@@ -40,6 +40,7 @@ pub enum PrivacyKey {
     ProfilePhoto,
     Calls,
     Forwards,
+    Birthday,
 }
 
 impl PrivacyKey {
@@ -49,6 +50,7 @@ impl PrivacyKey {
             Self::ProfilePhoto => tl::enums::InputPrivacyKey::ProfilePhoto,
             Self::Calls => tl::enums::InputPrivacyKey::PhoneCall,
             Self::Forwards => tl::enums::InputPrivacyKey::Forwards,
+            Self::Birthday => tl::enums::InputPrivacyKey::Birthday,
         }
     }
 }
