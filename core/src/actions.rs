@@ -1384,6 +1384,36 @@ pub struct ComposerStickerSet {
     pub items: Vec<ComposerMedia>,
 }
 
+/// How long a fetched pack is reused. Its file references expire on the server
+/// after some hours, so it is not kept for the whole session.
+const STICKER_PACK_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// An installed pack's stickers, from memory while it has not changed.
+async fn pack_documents(
+    tg: &Telegram,
+    client: &grammers_client::Client,
+    pack: &tl::types::StickerSet,
+) -> Option<Vec<tl::enums::Document>> {
+    let key = (pack.id, pack.hash);
+    if let Some((at, documents)) = tg.sticker_packs.lock().unwrap().get(&key)
+        && at.elapsed() < STICKER_PACK_TTL
+    {
+        return Some(documents.clone());
+    }
+    let request = tl::functions::messages::GetStickerSet {
+        stickerset: tl::types::InputStickerSetId { id: pack.id, access_hash: pack.access_hash }.into(),
+        hash: 0,
+    };
+    let Ok(tl::enums::messages::StickerSet::Set(set)) = client.invoke(&request).await else {
+        return None;
+    };
+    let mut packs = tg.sticker_packs.lock().unwrap();
+    // Older contents of the same pack go away with the new ones.
+    packs.retain(|(id, _), _| *id != pack.id);
+    packs.insert(key, (std::time::Instant::now(), set.documents.clone()));
+    Some(set.documents)
+}
+
 /// Favorite and recent stickers, then installed sets for the composer panel,
 /// capped at 72 documents. Archived sets follow, so the panel can restore them.
 pub async fn composer_sticker_sets(tg: &Telegram) -> Result<Vec<ComposerStickerSet>, UiError> {
@@ -1392,17 +1422,23 @@ pub async fn composer_sticker_sets(tg: &Telegram) -> Result<Vec<ComposerStickerS
     let mut sets = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut total = 0;
-    let recent_documents = match client.invoke(&tl::functions::messages::GetRecentStickers {
-        attached: false,
-        hash: 0,
-    }).await? {
+    // Asked for together: one after the other they cost four round trips.
+    let (recent, favorites, installed, archived) = tokio::join!(
+        client.invoke(&tl::functions::messages::GetRecentStickers { attached: false, hash: 0 }),
+        client.invoke(&tl::functions::messages::GetFavedStickers { hash: 0 }),
+        client.invoke(&tl::functions::messages::GetAllStickers { hash: 0 }),
+        client.invoke(&tl::functions::messages::GetArchivedStickers {
+            masks: false,
+            emojis: false,
+            offset_id: 0,
+            limit: 20,
+        }),
+    );
+    let recent_documents = match recent? {
         tl::enums::messages::RecentStickers::Stickers(recent) => recent.stickers,
         _ => Vec::new(),
     };
-    let favorite_documents = match client
-        .invoke(&tl::functions::messages::GetFavedStickers { hash: 0 })
-        .await
-    {
+    let favorite_documents = match favorites {
         Ok(tl::enums::messages::FavedStickers::Stickers(favorites)) => favorites.stickers,
         _ => Vec::new(),
     };
@@ -1437,7 +1473,7 @@ pub async fn composer_sticker_sets(tg: &Telegram) -> Result<Vec<ComposerStickerS
             items,
         });
     }
-    let installed = match client.invoke(&tl::functions::messages::GetAllStickers { hash: 0 }).await? {
+    let installed = match installed? {
         tl::enums::messages::AllStickers::Stickers(installed) => installed,
         _ => return Ok(sets),
     };
@@ -1450,21 +1486,14 @@ pub async fn composer_sticker_sets(tg: &Telegram) -> Result<Vec<ComposerStickerS
             pack
         })
         .collect();
-    let fetched = futures_util::future::join_all(packs.iter().map(|pack| {
-        let request = tl::functions::messages::GetStickerSet {
-            stickerset: tl::types::InputStickerSetId { id: pack.id, access_hash: pack.access_hash }.into(),
-            hash: 0,
-        };
-        async move { client.invoke(&request).await }
-    }))
-    .await;
+    let fetched = futures_util::future::join_all(packs.iter().map(|pack| pack_documents(tg, client, pack))).await;
     for (pack, result) in packs.into_iter().zip(fetched) {
         if total >= PICKER_STICKER_LIMIT {
             break;
         }
-        if let Ok(tl::enums::messages::StickerSet::Set(result)) = result {
+        if let Some(documents) = result {
             let items = composer_media_documents(
-                result.documents,
+                documents,
                 &mut seen,
                 picker_sticker_room(total),
             );
@@ -1481,16 +1510,9 @@ pub async fn composer_sticker_sets(tg: &Telegram) -> Result<Vec<ComposerStickerS
     }
     // Archived sets stay manageable: the panel lists them last with a
     // restore affordance instead of dropping them once archived.
-    let archived = client
-        .invoke(&tl::functions::messages::GetArchivedStickers {
-            masks: false,
-            emojis: false,
-            offset_id: 0,
-            limit: 20,
-        })
-        .await
-        .map_err(UiError::internal)?;
-    let tl::enums::messages::ArchivedStickers::Stickers(archived) = archived;
+    let Ok(tl::enums::messages::ArchivedStickers::Stickers(archived)) = archived else {
+        return Ok(sets);
+    };
     for covered in archived.sets {
         let (pack, items) = match covered {
             tl::enums::StickerSetCovered::Covered(covered) => {
@@ -1615,7 +1637,7 @@ pub async fn composer_thumbnail(tg: &Telegram, media: &ComposerMedia) -> Result<
         .ok_or_else(|| UiError::new("MEDIA_EMPTY", "the picture is not available"))?;
     let path = tg.cache_dir.join("picker").join(format!("{}.{}", media.id, source.ext));
     if !path.is_file() {
-        let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
+        let _permit = tg.picker_downloads.acquire().await.map_err(UiError::internal)?;
         if !path.is_file() {
             crate::media::fetch(&handles.client, &source, &path).await?;
         }

@@ -29,6 +29,7 @@ const LOCK_FILE: &str = "rustgram.lock";
 /// Thumbnails and avatars are small; 8 at a time keeps the first chat open
 /// fast without tripping flood limits.
 const PARALLEL_DOWNLOADS: usize = 8;
+const PARALLEL_PICKER_DOWNLOADS: usize = 16;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,6 +123,12 @@ pub struct Telegram {
     /// Downloaded thumbnails and avatars.
     pub cache_dir: PathBuf,
     pub downloads: Semaphore,
+    /// Small pictures of the emoji panel, which must not wait for chat media.
+    pub picker_downloads: Semaphore,
+    /// Sticker packs already fetched, by id and content hash.
+    pub sticker_packs: std::sync::Mutex<
+        std::collections::HashMap<(i64, i32), (std::time::Instant, Vec<grammers_client::tl::enums::Document>)>,
+    >,
     /// Where live events for the window go.
     pub ui: Arc<UiSink>,
     /// Shared call lifecycle between the update stream and worker requests.
@@ -193,6 +200,8 @@ impl Telegram {
             dialog_cursor: Mutex::new(None),
             cache_dir,
             downloads: Semaphore::new(PARALLEL_DOWNLOADS),
+            picker_downloads: Semaphore::new(PARALLEL_PICKER_DOWNLOADS),
+            sticker_packs: Default::default(),
             ui: Arc::new(UiSink::default()),
             voice_calls: Arc::new(crate::voice_call::VoiceCallManager::default()),
             uploads: Default::default(),

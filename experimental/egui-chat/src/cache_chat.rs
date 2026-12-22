@@ -14047,6 +14047,7 @@ struct PickerState {
     fixture_gif: Option<TextureHandle>,
     sticker_sets: Option<Vec<PickerStickerSet>>,
     sets_pending: bool,
+    sets_at: Option<Instant>,
     sent_tab: Option<PickerTab>,
     tone_row_open: bool,
     /// Preview mode: the sticker tab renders the server-backed set list
@@ -14074,6 +14075,9 @@ struct GifSearch {
     /// The `@gif` text whose panel Escape closed.
     dismissed: Option<String>,
 }
+
+/// The sticker packs are read again when the panel opens after this long.
+const STICKER_SETS_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Typing pause before a GIF search goes out.
 const GIF_SEARCH_DELAY: Duration = Duration::from_millis(400);
@@ -14279,6 +14283,7 @@ impl PickerState {
             fixture_gif: fixture_gif_texture(ctx),
             sticker_sets: None,
             sets_pending: false,
+            sets_at: None,
             sent_tab: None,
             tone_row_open: false,
             fixture_connected: false,
@@ -14298,12 +14303,7 @@ impl PickerState {
             return;
         }
         if tab == PickerTab::Stickers {
-            if self.sticker_sets.is_some() || self.sets_pending {
-                return;
-            }
-            if request.send(Request::PickerStickerSets).is_ok() {
-                self.sets_pending = true;
-            } else {
+            if self.sticker_sets.is_none() && !self.refresh_sets(request) {
                 self.error = Some("Não foi possível carregar a coleção.".into());
             }
             return;
@@ -14317,7 +14317,17 @@ impl PickerState {
         }
     }
 
+    /// Asks for the sticker packs; the ones on screen stay until the answer.
+    fn refresh_sets(&mut self, request: &mpsc::Sender<Request>) -> bool {
+        self.sets_pending = self.sets_pending || request.send(Request::PickerStickerSets).is_ok();
+        self.sets_pending
+    }
+
     fn open(&mut self, connected: bool, request: &mpsc::Sender<Request>) {
+        // Packs change on other devices and their file references expire.
+        if connected && self.sets_at.is_some_and(|at| at.elapsed() > STICKER_SETS_AGE) {
+            self.refresh_sets(request);
+        }
         if connected && self.tab.is_remote() && !self.loaded.contains(&self.tab) {
             self.select_tab(self.tab, connected, request);
         }
@@ -14620,7 +14630,7 @@ impl PickerState {
                             });
                         });
                 } else if self.pending.contains(&tab)
-                    || (tab == PickerTab::Stickers && self.sets_pending)
+                    || (tab == PickerTab::Stickers && self.sets_pending && self.sticker_sets.is_none())
                 {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -14732,7 +14742,7 @@ impl PickerState {
         }
         if self.tab == PickerTab::Stickers {
             let sets = self.sticker_sets.clone().unwrap_or_default();
-            self.show_sticker_nav(ui, &sets);
+            self.show_sticker_nav(ui, request, connected, &sets);
         }
         chosen_set_action
     }
@@ -14840,6 +14850,22 @@ impl PickerState {
         });
     }
 
+    /// Asks for a tile's still picture unless it is here or on its way.
+    fn request_thumbnail(
+        &mut self,
+        request: &mpsc::Sender<Request>,
+        asset: &Arc<actions::ComposerMedia>,
+        animate: bool,
+    ) {
+        if !self.thumbnails.contains_key(&asset.id)
+            && self.retry_thumbnail.get(&asset.id).is_none_or(|time| Instant::now() >= *time)
+            && self.pending_thumbnails.insert(asset.id)
+            && request.send(Request::PickerThumbnail(asset.clone(), animate)).is_err()
+        {
+            self.pending_thumbnails.remove(&asset.id);
+        }
+    }
+
     /// A picker tile's picture: cached thumbnail, animated GIF loop frame or
     /// sticker animation, requesting the thumbnail on first sight.
     fn tile_texture(
@@ -14879,14 +14905,8 @@ impl PickerState {
                 }
             }
         }
+        self.request_thumbnail(request, asset, tab == PickerTab::Gifs);
         let mut texture = self.thumbnails.get(&asset.id).cloned();
-        if texture.is_none()
-            && self.retry_thumbnail.get(&asset.id).is_none_or(|time| Instant::now() >= *time)
-            && self.pending_thumbnails.insert(asset.id)
-            && request.send(Request::PickerThumbnail(asset.clone(), tab == PickerTab::Gifs)).is_err()
-        {
-            self.pending_thumbnails.remove(&asset.id);
-        }
         if tab == PickerTab::Stickers {
             texture = crate::sticker_anim::panel_frame(
                 ctx,
@@ -14986,7 +15006,13 @@ impl PickerState {
         }
     }
 
-    fn show_sticker_nav(&mut self, ui: &mut Ui, sets: &[PickerStickerSet]) {
+    fn show_sticker_nav(
+        &mut self,
+        ui: &mut Ui,
+        request: &mpsc::Sender<Request>,
+        connected: bool,
+        sets: &[PickerStickerSet],
+    ) {
         let theme = crate::theme::current(ui.ctx());
         ui.add_space(4.0);
         ui.separator();
@@ -15015,11 +15041,15 @@ impl PickerState {
                         let selected = self.sticker_section == index;
                         let (rect, response) = ui.allocate_exact_size(vec2(30.0, height), egui::Sense::click());
                         if selected { ui.painter().rect_filled(rect.shrink(2.0), 5.0, theme.colors.dialogs_bg_active); }
+                        // Asked for as soon as the icon shows, not when the pack is scrolled to.
+                        if connected && ui.is_rect_visible(rect) && let Some(item) = set.items.first() {
+                            self.request_thumbnail(request, item, false);
+                        }
                         let texture = set.items.first().and_then(|item| self.thumbnails.get(&item.id));
                         if let Some(texture) = texture {
                             ui.painter().image(texture.id(), rect.shrink(3.0), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                         } else {
-                            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "✨", FontId::proportional(17.0), theme.colors.menu_icon_fg);
+                            ui.painter().rect_filled(rect.shrink(6.0), 5.0, theme.colors.dialogs_bg_over);
                         }
                         let response = response.on_hover_text(set.title.as_deref().unwrap_or("Usados recentemente"));
                         if response.clicked() { self.sticker_section = index; self.sticker_jump = Some(index); }
@@ -21889,6 +21919,11 @@ impl CacheChat {
                     }
                     self.replace_dialogs(dialogs);
                     self.dialogs_loaded = true;
+                    // With the chats here, get the packs ready before the
+                    // panel is opened for the first time.
+                    if self.live && self.connected && self.picker.sticker_sets.is_none() {
+                        self.picker.refresh_sets(&self.request);
+                    }
                 }
                 Update::MoreDialogs(Ok(page)) => {
                     self.dialogs_paging = false;
@@ -22604,8 +22639,11 @@ impl CacheChat {
                         Ok(sets) => {
                             self.picker.loaded.insert(PickerTab::Stickers);
                             self.picker.sticker_sets = Some(sets);
+                            self.picker.sets_at = Some(Instant::now());
                             self.picker.error = None;
                         }
+                        // A failed refresh keeps the packs already here.
+                        Err(_) if self.picker.sticker_sets.is_some() => {}
                         Err(_) => {
                             // Fall back to the flat saved-sticker list.
                             if self.picker.pending.insert(PickerTab::Stickers) {
@@ -23130,9 +23168,11 @@ impl CacheChat {
                     match result {
                         Ok(row) => {
                             if let Some(tab) = tab {
-                                self.picker.loaded.remove(&tab);
                                 if tab == PickerTab::Stickers {
-                                    self.picker.sticker_sets = None;
+                                    // The recent ones changed.
+                                    self.picker.refresh_sets(&self.request);
+                                } else {
+                                    self.picker.loaded.remove(&tab);
                                 }
                             }
                             self.advance_sent_dialog(&row);
@@ -23384,20 +23424,10 @@ impl CacheChat {
                     }
                     match result {
                         Ok(()) => {
-                            // The set list changed on the server; drop the
-                            // cached one so the panel refetches it.
-                            self.picker.sticker_sets = None;
+                            // The set list changed on the server. An answer
+                            // already on its way may predate the change.
                             self.picker.sets_pending = false;
-                            self.picker.loaded.remove(&PickerTab::Stickers);
-                            if matches!(self.settings_extra_page, Some(("stickers", _))) {
-                                self.load_settings_stickers();
-                            } else if self.picker.tab == PickerTab::Stickers {
-                                self.picker.select_tab(
-                                    PickerTab::Stickers,
-                                    self.connected,
-                                    &self.request,
-                                );
-                            }
+                            self.picker.refresh_sets(&self.request);
                         }
                         Err(error) => self.picker.error = Some(error),
                     }
@@ -33601,8 +33631,8 @@ impl CacheChat {
     }
 
     fn load_settings_stickers(&mut self) {
-        if self.connected && !self.picker.sets_pending && self.picker.sticker_sets.is_none() {
-            self.picker.sets_pending = self.request.send(Request::PickerStickerSets).is_ok();
+        if self.connected && self.picker.sticker_sets.is_none() {
+            self.picker.refresh_sets(&self.request);
         }
     }
 

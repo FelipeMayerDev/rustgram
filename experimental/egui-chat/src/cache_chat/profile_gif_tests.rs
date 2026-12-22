@@ -245,3 +245,57 @@ fn a_cursor_before_the_marker_completes_nothing() {
     }
     assert_eq!(autocomplete_token("@ana", (1, 1)).unwrap().query, "");
 }
+
+#[test]
+fn sticker_packs_load_ahead_and_stay_while_refreshing() {
+    let mut w = Window::new(false);
+    let (updates, receiver) = mpsc::channel();
+    w.app.updates = receiver;
+    let asked = |w: &Window| w.requests.try_iter().filter(|r| matches!(r, Request::PickerStickerSets)).count();
+    let packs = || {
+        (0..3)
+            .map(|pack| PickerStickerSet {
+                title: Some(format!("Pacote {pack}")),
+                short_name: format!("pack{pack}"),
+                archived: false,
+                items: gifs(pack * 100..pack * 100 + 60),
+            })
+            .collect::<Vec<_>>()
+    };
+    let dialogs = w.app.dialogs.clone();
+    for _ in 0..2 {
+        updates.send(Update::Dialogs(Ok(dialogs.clone()))).unwrap();
+        w.app.receive(&w.ctx.clone());
+    }
+    assert_eq!(asked(&w), 1, "asked once, before the panel opens");
+    updates.send(Update::PickerStickerSets(Ok(packs()))).unwrap();
+    w.app.receive(&w.ctx.clone());
+
+    // Every icon of the bar is asked for, also of packs far below.
+    w.app.picker.tab = PickerTab::Stickers;
+    w.app.picker_fixture_popup = true;
+    for _ in 0..4 {
+        w.frame(vec![]);
+    }
+    let icons: HashSet<i64> = w.requests.try_iter().filter_map(|r| match r {
+        Request::PickerThumbnail(asset, false) => Some(asset.id),
+        _ => None,
+    }).collect();
+    assert!([0, 100, 200].iter().all(|id| icons.contains(id)), "{icons:?}");
+    assert!(!icons.contains(&259), "tiles out of view wait");
+
+    // Sending refreshes the recent ones without emptying the panel, and a
+    // refresh that fails changes nothing.
+    w.app.picker.sent_tab = Some(PickerTab::Stickers);
+    let mut row = w.app.history.first().cloned().expect("fixture message");
+    row.peer_id = 7;
+    row.id = 900_000;
+    updates.send(Update::Sent { peer: 7, reply: None, result: Ok(row) }).unwrap();
+    w.app.receive(&w.ctx.clone());
+    assert_eq!(asked(&w), 1);
+    assert!(w.app.picker.sticker_sets.is_some());
+    updates.send(Update::PickerStickerSets(Err("sem rede".into()))).unwrap();
+    w.app.receive(&w.ctx.clone());
+    assert_eq!(w.app.picker.sticker_sets.as_ref().map(Vec::len), Some(3));
+    assert!(!w.app.picker.sets_pending && w.app.picker.pending.is_empty());
+}
