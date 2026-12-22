@@ -66,7 +66,7 @@ const FRAME_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// hold this many...
 const FRAME_CACHE_FRAMES_INLINE: usize = 256;
 /// ...within this many bytes; longer or larger loops drop to a lower rate.
-const LOOP_BYTES: usize = 5 * 1024 * 1024 / 2;
+const LOOP_BYTES: usize = 2 * 1024 * 1024;
 /// All loops together stay within what [`ACTIVE_LIMIT`] frame LRUs may hold.
 /// Unseen loops leave first; past it, further tiles keep their static picture.
 const LOOPS_BYTES: usize = ACTIVE_LIMIT * FRAME_CACHE_BYTES;
@@ -1814,7 +1814,7 @@ pub(crate) mod tests {
         // Larger frames lower the rate; the loop still lasts 3 s.
         let (count, rate) = loop_plan(60.0, 180, (LOOP_SIDE, LOOP_SIDE));
         assert!(count * (LOOP_SIDE * LOOP_SIDE * 4) as usize <= LOOP_BYTES);
-        assert!((20.0..30.0).contains(&rate) && (count as f64 / rate - 3.0).abs() < 1e-9);
+        assert!((15.0..30.0).contains(&rate) && (count as f64 / rate - 3.0).abs() < 1e-9);
         assert_eq!(loop_plan(30.0, 1, (64, 64)).0, 1);
     }
 

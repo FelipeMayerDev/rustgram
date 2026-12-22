@@ -233,6 +233,8 @@ fn power_saving_and_a_hidden_window_keep_the_picker_static() {
             picker.app.power_saving.enabled = false;
             picker.app.apply_power_settings_change(&ctx);
             picker.app.update_window_power_state(&ctx, true, false, false);
+            // A hidden window draws nothing, which closes the popup.
+            picker.app.picker_fixture_popup = true;
             picker.ctx.request_repaint();
             assert!(moving(&mut picker, Duration::from_millis(600)) >= 40, "v2={v2}: resumes");
         }

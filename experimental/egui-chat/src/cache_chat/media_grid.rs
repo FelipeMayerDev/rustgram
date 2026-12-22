@@ -12,7 +12,7 @@ pub(super) const HEADER_HEIGHT: f32 = 30.0;
 pub(super) const SECTION_GAP: f32 = 6.0;
 
 /// Year and month (1..=12) in the local time zone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct MonthKey {
     pub year: i32,
     pub month: u32,

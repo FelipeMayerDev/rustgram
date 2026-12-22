@@ -41797,9 +41797,18 @@ impl CacheChat {
         {
             area = area.vertical_scroll_offset(state.unclamped_offset().y + shift);
         }
+        // An animated target only applies a pass after the discarded one.
+        let landing = ui.data(|data| {
+            data.get_temp::<media_grid::MonthKey>(egui::Id::new(("gallery-land", peer, tab))).is_some()
+        });
+        if landing || shift != 0.0 {
+            // egui still knows the shorter content and would spring back to it.
+            ui.spacing_mut().scroll.kinetic.rubber_band = false;
+        }
         area
             .id_salt(salt)
             .auto_shrink(false)
+            .animated(!landing)
             .show(ui, |ui| {
                 if v2 {
                     crate::visual_v2::section_card_frame(&colors, 24).show(ui, |ui| {
@@ -43486,7 +43495,7 @@ impl CacheChat {
         let history_area_rect = ui.available_rect_before_wrap();
         // Once a touch screen was used egui also scrolls by dragging the content
         // with the mouse; the mouse selects messages instead.
-        let content_drag = ui.make_persistent_id(self.peer).with("area");
+        let content_drag = ui.make_persistent_id(egui::IdSalt::new(self.peer)).with("area");
         if ui.ctx().is_being_dragged(content_drag) && !ui.input(|input| input.any_touches()) {
             ui.ctx().stop_dragging();
         }
@@ -43603,7 +43612,8 @@ impl CacheChat {
             // ponytail: if the unread boundary is older than the first page
             // there is no unread_index and the chat opens at the bottom.
             scroll = scroll.vertical_scroll_offset(self.offsets[index].min((total - viewport_height).max(0.0)));
-        } else if force_latest {
+        } else if force_latest || (resize && self.at_bottom && drag_scroll == 0.0) {
+            // egui sticks to the previous frame's height: a reflow would lag behind.
             scroll = scroll.vertical_scroll_offset((total - ui.available_height()).max(0.0));
         } else if let Some((index, fraction)) = resize_anchor {
             let from = self.offsets[index];
@@ -43614,12 +43624,17 @@ impl CacheChat {
                 self.previous_top + self.offsets[self.prepend] + drag_scroll,
             );
         }
+        // egui still knows the previous content height and would spring back to it.
+        let explicit_offset = self.prepend > 0 || resize || force_latest;
         self.prepend = 0;
         let mut jump_to_reply = None;
         let mut open_comments = None;
         let mut retry_send = None;
         let mut first_visible_date = None;
         let previous_style = ui.style().clone();
+        if explicit_offset {
+            ui.spacing_mut().scroll.kinetic.rubber_band = false;
+        }
         scroll = scroll.scroll_bar_visibility(
             egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
         );
@@ -47366,6 +47381,14 @@ impl eframe::App for CacheChat {
                 ui.set_max_width(ui.available_width() + ((1.0 - side) * panel_width).round());
             }
         };
+        // A sliding panel is measured at fractional positions, which rounds its
+        // width up; its own width is put back so it does not grow each time.
+        let sliding = (side < 1.0 && (show_info || show_contacts)).then(|| {
+            ["chat-info", "chat-info-v2", "contacts-window"].map(|name| {
+                let id = ui.make_persistent_id(name);
+                (id, egui::PanelState::load(ui.ctx(), id))
+            })
+        });
         let contacts_width = egui::PanelState::load(ui.ctx(), ui.make_persistent_id("contacts-window"))
             .map(|state| state.size().x)
             .unwrap_or(info_width)
@@ -47741,6 +47764,12 @@ impl eframe::App for CacheChat {
             if !visual_v2 {
                 edge_shadow(ui.painter(), rect, false, theme.colors.shell_shadow_fg);
             }
+        }
+        for (id, state) in sliding.into_iter().flatten() {
+            ui.data_mut(|data| match state {
+                Some(state) => data.insert_persisted(id, state),
+                None => data.remove::<egui::PanelState>(id),
+            });
         }
         self.info_modal_layer(ui.ctx());
         self.action_windows(ui.ctx());
@@ -56196,6 +56225,11 @@ mod info_media_page_tests {
         app.viewer_gallery = Some(key);
         app.navigate_media_viewer((key.0, first));
         viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, vec![]);
+        // The viewer waits for a photo before it paints.
+        let no_photo = |id| Update::FullImage { key: (key.0, id), cached_only: false, image: None };
+        server.updates.send(no_photo(first)).unwrap();
+        app.receive(&ctx);
+        viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, vec![]);
         let texts = viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, vec![]);
         let label = format!("Foto {first} de 1000");
         assert!(texts.iter().any(|(text, _)| *text == label), "{label}: {texts:?}");
@@ -56203,6 +56237,8 @@ mod info_media_page_tests {
         let right = vec![Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
         viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, right);
         assert_eq!(app.media_viewer, Some((key.0, first + 1)));
+        server.updates.send(no_photo(first + 1)).unwrap();
+        app.receive(&ctx);
         let texts = viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, vec![]);
         let label = format!("Foto {} de 1000", first + 1);
         assert!(texts.iter().any(|(text, _)| *text == label), "{label}: {texts:?}");
@@ -58435,8 +58471,9 @@ mod side_panel_slide_tests {
             .reduce(f32::max).expect("a message on screen")
     }
 
+    /// Without the date pill: its language is process-wide, and other tests change it.
     fn places(texts: &[Text]) -> Vec<(String, i32, i32)> {
-        texts.iter().map(|text| (text.text.clone(), text.pos.x.round() as i32, text.pos.y.round() as i32)).collect()
+        texts.iter().filter(|text| !text.text.contains("2023")).map(|text| (text.text.clone(), text.pos.x.round() as i32, text.pos.y.round() as i32)).collect()
     }
 
     fn cases() -> impl Iterator<Item = (bool, bool)> {
@@ -58475,7 +58512,7 @@ mod side_panel_slide_tests {
                 assert!(((x - history) - (end - history_end)).abs() <= 1.5, "{label}: {track:?}");
             }
             assert_eq!(places(&d.settle()), opened, "{label}");
-            assert!(d.delay >= idle, "{label}: still repainting");
+            assert!(d.delay >= idle, "{label}: still repainting {:?}", d.ctx.repaint_causes());
 
             // Close, reverse midway, then close for good.
             d.toggle(contacts, false);
@@ -58489,7 +58526,7 @@ mod side_panel_slide_tests {
             assert_eq!(places(&d.settle()), opened, "{label}");
             d.toggle(contacts, false);
             assert_eq!(places(&d.settle()), reclosed, "{label}");
-            assert!(d.delay >= idle, "{label}: still repainting");
+            assert!(d.delay >= idle, "{label}: still repainting {:?}", d.ctx.repaint_causes());
         }
     }
 
@@ -58504,6 +58541,8 @@ mod side_panel_slide_tests {
             let texts = d.frame(DT, escape());
             assert!(find(&texts, "Fotos").is_some(), "v2={v2}");
             assert_eq!(d.app.info_media_page, Some(SharedMediaTab::Photos), "v2={v2}: took Esc");
+            // Escape went to the chat, as with no panel at all.
+            d.app.peer = Some(7);
             d.app.info_media_page = None;
             d.settle();
 
@@ -58513,7 +58552,8 @@ mod side_panel_slide_tests {
             d.app.peer = None;
             d.app.info_open = false;
             d.frame(DT, vec![]);
-            assert!(find(&d.frame(DT, vec![]), "Sobre este grupo 7").is_some(), "v2={v2}");
+            let texts = d.frame(DT, vec![]);
+            assert!(find(&texts, "Sobre este grupo 7").is_some(), "v2={v2}");
             assert!(d.app.peer.is_none() && !d.app.info_open, "v2={v2}");
 
             d.app.peer = Some(7);
@@ -58634,7 +58674,7 @@ mod side_panel_slide_tests {
                 let before = d.settle();
                 let wide = d.app.layout_width;
                 if scrolled {
-                    let over = before.iter().find(|text| text.text.contains("palavra comum")).unwrap().pos;
+                    let over = before.iter().find(|text| text.text.contains("palavra comum") && text.pos.y > 300.0).unwrap().pos;
                     d.frame(DT, vec![Event::PointerMoved(over)]);
                     for _ in 0..12 {
                         d.frame(DT, vec![Event::MouseWheel {
@@ -58665,7 +58705,8 @@ mod side_panel_slide_tests {
                     d.settle();
                     assert_eq!(d.app.layout_width < wide, open, "{label}: the test must reflow the bubbles");
                 }
-                assert!((top(&d.app) - place).abs() < 0.1, "{label}");
+                // At the bottom the first visible row depends on the width.
+                assert!(!scrolled || (top(&d.app) - place).abs() < 0.1, "{label}: {place} -> {}", top(&d.app));
             }
         }
     }
