@@ -7118,13 +7118,13 @@ fn extend_selection_range(
     let (low, high) = (anchor.min(target), anchor.max(target));
     for row in history
         .iter()
-        .filter(|row| row.kind != "service" && row.id >= low && row.id <= high)
+        .filter(|row| row.kind != "service" && row.send_state.is_sent() && row.id >= low && row.id <= high)
     {
         selection.insert(row.id);
     }
     if !history
         .iter()
-        .any(|row| row.id == target && row.kind == "service")
+        .any(|row| row.id == target && (row.kind == "service" || row.send_state.is_transient()))
     {
         selection.insert(target);
     }
@@ -14929,6 +14929,9 @@ pub struct CacheChat {
     sending: Option<i64>,
     /// Texts sending or refused, in send order, across every chat.
     text_sends: Vec<TextSend>,
+    /// The refused text whose menu is open. Bubble ids shift when messages
+    /// arrive, so the menu acts on this instead of the row.
+    text_menu: Option<u64>,
     /// Cloud draft each chat or topic held when its text was sent: an answer
     /// that still carries it is stale.
     sent_drafts: HashMap<(i64, Option<i32>), String>,
@@ -16275,6 +16278,7 @@ impl CacheChat {
             draft_pending: None,
             sending: None,
             text_sends: Vec::new(),
+            text_menu: None,
             sent_drafts: HashMap::new(),
             poll_composer: None,
             voice: None,
@@ -23411,7 +23415,11 @@ impl CacheChat {
     /// The failed "!" click: sends the same text and reply again, turning the
     /// bubble back into the pending clock. If the request cannot be issued the
     /// bubble stays failed and a toast explains.
-    fn retry_failed_send(&mut self, (peer, row_id): MediaKey) {
+    fn retry_text_send(&mut self, id: u64) {
+        let Some(index) = self.text_sends.iter().position(|send| send.id == id && send.failed()) else {
+            return;
+        };
+        let peer = self.text_sends[index].row.peer_id;
         if !self
             .dialogs
             .iter()
@@ -23420,14 +23428,6 @@ impl CacheChat {
             self.notify("O envio de texto está restrito nesta conversa.");
             return;
         }
-        let topic = self.active_topic.as_ref().map(|active| active.id);
-        let Some(index) = self
-            .text_sends
-            .iter()
-            .position(|send| send.failed() && send.row.id == row_id && send.shown_in(peer, topic))
-        else {
-            return;
-        };
         let scheduled = self.text_sends[index].schedule_date.is_some();
         if !scheduled && let Some(left) = self.slowmode_left(peer) {
             self.notify(format!("Modo lento: aguarde {}.", slowmode_label(left)));
@@ -23443,6 +23443,21 @@ impl CacheChat {
         send.landed = false;
         send.slowmode_until = slowmode_until;
         self.sync_pending_rows();
+    }
+
+    /// Drops one refused text and its bubble. Nothing goes to the server.
+    fn discard_text_send(&mut self, id: u64) {
+        self.text_sends.retain(|send| send.id != id || !send.failed());
+        self.sync_pending_rows();
+    }
+
+    /// The refused text behind a bubble of the open chat or topic.
+    fn failed_text(&self, (peer, row): MediaKey) -> Option<u64> {
+        let topic = self.active_topic.as_ref().map(|active| active.id);
+        self.text_sends
+            .iter()
+            .find(|send| send.failed() && send.row.id == row && send.shown_in(peer, topic))
+            .map(|send| send.id)
     }
 
     /// Dialog rows loaded from the cache carry no user status; ask for it once per open chat.
@@ -24407,8 +24422,27 @@ impl CacheChat {
         ) {
             return;
         }
+        // An unsent bubble has a made-up id: only local actions may use it.
+        if row.send_state.is_transient()
+            && !matches!(
+                action,
+                Action::Retry | Action::Discard | Action::CopyText | Action::CopyFormatted | Action::OpenUrl | Action::CopyUrl
+            )
+        {
+            return;
+        }
         let key = (row.peer_id, row.id);
         match action {
+            Action::Retry => {
+                if let Some(id) = self.text_menu.take() {
+                    self.retry_text_send(id);
+                }
+            }
+            Action::Discard => {
+                if let Some(id) = self.text_menu.take() {
+                    self.discard_text_send(id);
+                }
+            }
             Action::Reply => begin_composer_reply(
                 &mut self.composing,
                 &mut self.composer_focus_pending,
@@ -42982,7 +43016,7 @@ impl CacheChat {
             if overlay.is_none() && !selection_mode && self.connected && let Some(pos) = pointer {
                 for (index, output, _) in &interaction_targets {
                     let row = &self.history[*index];
-                    if row.kind == "service" { continue; }
+                    if row.kind == "service" || row.send_state.is_transient() { continue; }
                     let key = (row.peer_id, row.id);
                     let bounds = output.bounds;
                     let since = self.hover_overlay_since.filter(|(k, _)| *k == key);
@@ -43048,6 +43082,9 @@ impl CacheChat {
                     }
                 }
                 if selection_mode {
+                    if row.send_state.is_transient() {
+                        continue;
+                    }
                     let allow_drag = !crate::theme::is_visual_v2(ui.ctx());
                     let response = ui.interact(
                         bounds,
@@ -43676,7 +43713,12 @@ impl CacheChat {
             {
                 jump_to_reply = Some((key, reply_id));
             }
+            let failed_text = self.failed_text(key);
+            if failed_text.is_some() && response.secondary_clicked() {
+                self.text_menu = failed_text;
+            }
             if self.connected
+                || failed_text.is_some()
                 || self.message_context_menu_fixture
                     || self.reaction_picker_fixture
                     || self.selection_mode_fixture
@@ -43720,6 +43762,7 @@ impl CacheChat {
                             .map_or(&[], Vec::as_slice)
                     };
                     let options = photo_menu::Options {
+                        failed_text: failed_text.is_some(),
                         reply: (can_post && regular) || fixture_select_only,
                         // Plain text messages and captions of own media; the
                         // edit path re-parses markup, so formatted text is
@@ -43772,7 +43815,7 @@ impl CacheChat {
                             && !row.protected
                             && !row.text.is_empty()
                             && round_trips_markdown(row),
-                        translate: !fixture_select_only && translatable(row),
+                        translate: !fixture_select_only && regular && translatable(row),
                         delete: !fixture_select_only && regular && !channel,
                         // `can_post` does not grant permission to remove other
                         // authors' posts; admin delete rights come from the
@@ -43826,7 +43869,7 @@ impl CacheChat {
                                 ),
                                 _ => {}
                             }
-                        } else if self.connected {
+                        } else if self.connected || failed_text.is_some() {
                             // Following an internal link may replace the history.
                             let follows_link = matches!(action, photo_menu::Action::OpenUrl);
                             let row = self.history[index].clone();
@@ -43836,19 +43879,23 @@ impl CacheChat {
                             }
                         }
                     }
-                    if response.secondary_clicked() && self.connected {
+                    if response.secondary_clicked() && self.connected && regular {
                         self.load_photo_reactions(key.0);
                     }
                     continue;
                 }
                 let web_url = preview_url(row);
+                let regular = !row.send_state.is_transient();
+                if !regular && row.text.is_empty() {
+                    continue;
+                }
                 response.context_menu(|ui| {
-                    if ui.button("Selecionar").clicked() {
+                    if regular && ui.button("Selecionar").clicked() {
                         self.selection.insert(row.id);
                         self.selection_anchor = Some(row.id);
                         ui.close();
                     }
-                    if ui.button("Selecionar até aqui").clicked() {
+                    if regular && ui.button("Selecionar até aqui").clicked() {
                         if let Some(anchor) = select_until_anchor(&self.selection, &self.history) {
                             extend_selection_range(
                                 &mut self.selection,
@@ -44230,7 +44277,11 @@ impl CacheChat {
         if let Some(key) = retry_send {
             match self.upload_job(key).map(|job| job.id) {
                 Some(job) => self.retry_attachment_job(job),
-                None => self.retry_failed_send(key),
+                None => {
+                    if let Some(id) = self.failed_text(key) {
+                        self.retry_text_send(id);
+                    }
+                }
             }
         }
     }
@@ -52805,7 +52856,7 @@ mod tests {
             .collect()
     }
 
-    fn bubbles(app: &CacheChat) -> Vec<(String, chats::SendState, Option<i32>)> {
+    pub(super) fn bubbles(app: &CacheChat) -> Vec<(String, chats::SendState, Option<i32>)> {
         app.history
             .iter()
             .filter(|row| row.send_state.is_transient())
@@ -52843,6 +52894,12 @@ mod tests {
             assert_eq!(sent.len(), 1, "{sent:?}");
             assert_eq!(sent[0].2, text);
             sent[0].0
+        }
+
+        fn retry(&mut self, row: i32) {
+            if let Some(id) = self.app.failed_text((self.peer, row)) {
+                self.app.retry_text_send(id);
+            }
         }
 
         fn next_id(&self) -> i32 {
@@ -52929,8 +52986,8 @@ mod tests {
 
             // The retry click carries the text and the reply again.
             let row = d.app.history.iter().find(|row| row.text == "dois").unwrap().id;
-            d.app.retry_failed_send((d.peer, row));
-            d.app.retry_failed_send((d.peer, row));
+            d.retry(row);
+            d.retry(row);
             assert_eq!(text_requests(&d.requests), [(second, None, "dois".to_owned(), Some(12))], "once, v2={v2}");
             assert_eq!(bubbles(&d.app), [pending("dois", Some(12))], "v2={v2}");
             d.app.finish_text_send(second, Ok(delivered(d.peer, id + 2, "dois")));
@@ -53053,7 +53110,7 @@ mod tests {
         assert_eq!(bubbles(&d.app), [("amanhã".to_owned(), chats::SendState::Failed, Some(12))]);
         text_requests(&d.requests);
         let row = d.app.history.last().unwrap().id;
-        d.app.retry_failed_send((d.peer, row));
+        d.retry(row);
         assert!(
             d.requests.try_iter().any(|request| matches!(request, Request::Send { schedule_date: Some(2_000_000_000), .. })),
             "the retry stays scheduled"
@@ -53077,12 +53134,12 @@ mod tests {
 
             // A refusal by slow mode itself keeps the server's countdown.
             let row = d.app.history.last().unwrap().id;
-            d.app.retry_failed_send((d.peer, row));
+            d.retry(row);
             d.app.slowmode_until.insert(d.peer, crate::stories_viewer::now_secs() + 20);
             d.app.finish_text_send(first, Err("SLOWMODE_WAIT".into()));
             assert!(d.app.slowmode_left(d.peer).is_some(), "v2={v2}");
             text_requests(&d.requests);
-            d.app.retry_failed_send((d.peer, row));
+            d.retry(row);
             assert!(text_requests(&d.requests).is_empty(), "the retry waits too, v2={v2}");
             assert_eq!(bubbles(&d.app).len(), 1, "v2={v2}");
         }
@@ -53536,7 +53593,7 @@ mod scheduled_message_tests {
 
 #[cfg(test)]
 mod attachment_caption_tests {
-    use super::tests::make_visual_v2_test_app;
+    use super::tests::{bubbles, make_visual_v2_test_app};
     use super::*;
     use eframe::egui::{Pos2, Rect, vec2};
 
@@ -53911,6 +53968,117 @@ mod attachment_caption_tests {
         d.paste_with_typed_text(caption);
         d.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert!(!d.box_open(), "the box closes on send");
+    }
+
+    #[test]
+    fn a_refused_text_can_be_discarded_from_its_menu() {
+        use chats::SendState::{Failed, Pending, Sent};
+        for v2 in [false, true] {
+            for topic in [None, Some(71)] {
+                for connected in [true, false] {
+                    let case = format!("v2={v2} topic={topic:?} connected={connected}");
+                    let mut d = BoxDriver::new(v2, true);
+                    let peer = d.peer;
+                    if let Some(topic) = topic {
+                        d.app.open_topic(topic, "Ajuda".into(), false, None);
+                        d.app.history = vec![fixture_message(peer, topic, "raiz", 1)];
+                        d.app.pending = false;
+                    }
+                    let mut ids = Vec::new();
+                    for text in ["primeira", "segunda"] {
+                        let send = TextSend::new(peer, topic, text.into(), None, None);
+                        ids.push(send.id);
+                        assert!(d.app.send_text(send));
+                        d.app.finish_text_send(ids[ids.len() - 1], Err("recusada".into()));
+                    }
+                    d.app.connected = connected;
+                    d.frames(5);
+                    d.requests();
+
+                    let open_menu = |d: &mut BoxDriver, text: &str| {
+                        let pos = d.texts.iter().rfind(|(shown, _)| shown.contains(text)).expect("bubble").1;
+                        let button = |pressed| egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Secondary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        };
+                        d.frame(vec![egui::Event::PointerMoved(pos)]);
+                        d.frame(vec![button(true), button(false)]);
+                        d.frames(30);
+                    };
+                    open_menu(&mut d, "primeira");
+                    let shown = |d: &BoxDriver, label: &str| d.texts.iter().any(|(text, _)| text == label);
+                    for label in ["Tentar novamente", "Descartar"] {
+                        assert!(shown(&d, label), "{label} {case}");
+                    }
+                    for label in ["Responder", "Editar", "Fixar", "Traduzir", "Encaminhar…", "Selecionar", "Selecionar até aqui", "Excluir para mim", "Excluir para todos", "Excluir…"] {
+                        assert!(!shown(&d, label), "{label} {case}");
+                    }
+                    // A message landing under the open menu shifts the bubble
+                    // ids: the menu still drops the text it was opened on.
+                    let landed = last_sent_id(&d.app.history).unwrap() + 1;
+                    d.app.upsert(fixture_message(peer, landed, "nova", 2));
+                    d.app.sync_pending_rows();
+                    assert_ne!(d.app.failed_text((peer, landed + 1)), Some(ids[1]), "{case}");
+                    let row = d.app.history.iter().find(|row| row.text == "segunda").unwrap().clone();
+                    d.requests.try_iter().count();
+                    d.app.photo_action(&row, photo_menu::Action::Discard, &d.ctx.clone());
+                    assert_eq!(bubbles(&d.app), [("segunda".to_owned(), Failed, None)], "{case}");
+                    assert_eq!(d.requests.try_iter().count(), 0, "nothing is sent, {case}");
+                    assert_eq!(d.app.dialog_send_state(peer), Failed, "{case}");
+
+                    // The other one still retries, from the menu itself.
+                    d.frame(vec![egui::Event::PointerGone]);
+                    d.key(egui::Key::Escape, egui::Modifiers::NONE);
+                    d.frames(5);
+                    open_menu(&mut d, "segunda");
+                    d.click_label("Tentar novamente");
+                    let sent = d.requests();
+                    assert!(matches!(&sent[..], [Request::Send { id, text, .. }] if *id == ids[1] && text == "segunda"), "{} {case}", sent.len());
+                    assert_eq!(bubbles(&d.app), [("segunda".to_owned(), Pending, None)], "{case}");
+                    // A text still leaving cannot be dropped.
+                    d.app.discard_text_send(ids[1]);
+                    assert_eq!(bubbles(&d.app).len(), 1, "{case}");
+                    d.app.finish_text_send(ids[1], Err("recusada".into()));
+                    d.frames(5);
+                    open_menu(&mut d, "segunda");
+                    d.click_label("Descartar");
+                    assert!(d.requests().is_empty(), "{case}");
+                    assert!(bubbles(&d.app).is_empty(), "{case}");
+                    assert_eq!(d.app.dialog_send_state(peer), Sent, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsent_bubbles_refuse_actions_that_need_a_message_id() {
+        let mut d = BoxDriver::new(true, true);
+        assert!(d.app.send_text(TextSend::new(d.peer, None, "saindo".into(), None, None)));
+        let row = d.app.history.last().unwrap().clone();
+        d.requests.try_iter().count();
+        let ctx = d.ctx.clone();
+        for action in [
+            photo_menu::Action::Reply,
+            photo_menu::Action::Edit,
+            photo_menu::Action::Pin,
+            photo_menu::Action::CopyLink,
+            photo_menu::Action::Forward,
+            photo_menu::Action::Translate,
+            photo_menu::Action::Select,
+            photo_menu::Action::SelectUntil,
+            photo_menu::Action::Delete,
+            photo_menu::Action::DeleteEveryone,
+            photo_menu::Action::React("👍".into()),
+        ] {
+            d.app.photo_action(&row, action, &ctx);
+        }
+        assert_eq!(d.requests.try_iter().count(), 0);
+        assert!(d.app.composing.is_none() && d.app.selection.is_empty() && d.app.confirm_delete.is_none());
+        let first = d.app.history[0].id;
+        extend_selection_range(&mut d.app.selection, &d.app.history, first, row.id);
+        assert!(!d.app.selection.is_empty() && !d.app.selection.contains(&row.id));
     }
 
     #[test]

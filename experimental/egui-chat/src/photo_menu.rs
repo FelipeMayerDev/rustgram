@@ -10,6 +10,9 @@ use crate::theme::{self, PhotoMenuStyle};
 use crate::visual_v2::WebV2Metrics;
 
 pub enum Action {
+    /// A refused text: send it again, or drop it. Neither has a message id.
+    Retry,
+    Discard,
     Reply,
     Edit,
     Pin,
@@ -48,6 +51,8 @@ enum Group {
 }
 
 pub struct Options<'a> {
+    /// A text the server refused: retry and discard.
+    pub failed_text: bool,
     pub reply: bool,
     pub edit: bool,
     pub pin: bool,
@@ -304,6 +309,13 @@ pub fn show(response: &Response, options: Options<'_>, force_open: bool) -> Opti
                 None
             };
             let mut action = None;
+            if options.failed_text {
+                if item(ui, "Tentar novamente", Icon::Refresh, false, style) {
+                    action = Some(Action::Retry);
+                } else if item(ui, "Descartar", Icon::Delete, true, style) {
+                    action = Some(Action::Discard);
+                }
+            }
             if options.reply && action.is_none() {
                 action = item(ui, "Responder", Icon::Reply, false, style)
                     .then_some(Action::Reply);
@@ -1755,6 +1767,7 @@ mod tests {
                     action = show(
                         &response,
                         Options {
+                            failed_text: false,
                             reply: true,
                             edit: false,
                             pin: false,
@@ -1833,6 +1846,7 @@ mod tests {
                     show(
                         &response,
                         Options {
+                            failed_text: false,
                             reply: true,
                             edit: false,
                             pin: false,
@@ -1944,6 +1958,7 @@ mod tests {
                         show(
                             &response,
                             Options {
+                                failed_text: false,
                                 reply: true,
                                 edit: false,
                                 pin: true,
@@ -2054,6 +2069,7 @@ mod tests {
                     if let Some(chosen) = show(
                         &response,
                         Options {
+                            failed_text: false,
                             reply: false,
                             edit: false,
                             pin: false,
@@ -2141,6 +2157,7 @@ mod tests {
                     if let Some(chosen) = show(
                         &response,
                         Options {
+                            failed_text: false,
                             reply: false,
                             edit: false,
                             pin: false,
@@ -2471,6 +2488,7 @@ mod tests {
 
     fn plain_options() -> Options<'static> {
         Options {
+            failed_text: false,
             reply: true,
             edit: true,
             pin: false,
