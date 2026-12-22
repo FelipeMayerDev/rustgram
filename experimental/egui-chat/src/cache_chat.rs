@@ -34,6 +34,8 @@ use crate::composer_format::{Draft as ComposerDraft, Format as ComposerFormat};
 use crate::photo_menu;
 
 mod media_grid;
+#[cfg(test)]
+mod picker_animation_tests;
 mod proxy_settings_ui;
 mod saved_messages_ui;
 mod theme_settings_ui;
@@ -13769,9 +13771,8 @@ impl PickerState {
                                     if response.hovered() {
                                         ui.painter().rect_filled(rect.shrink(1.0), 7, theme.colors.dialogs_bg_over);
                                     }
-                                    if response.hovered()
-                                        && connected
-                                        && let Some(frame) = crate::sticker_anim::hover_emoji(ui.ctx(), emoji)
+                                    if connected
+                                        && let Some(frame) = crate::sticker_anim::picker_emoji(ui.ctx(), emoji)
                                     {
                                         let area = Rect::from_center_size(rect.center(), vec2(30.0, 30.0));
                                         egui::Image::new((frame.id(), area.size())).paint_at(ui, area);
@@ -45817,6 +45818,9 @@ impl eframe::App for CacheChat {
         let has_user_input = ctx.input(|input| !input.events.is_empty());
         self.repaint_diagnostics.record_frame(has_user_input);
         crate::sticker_anim::retire_idle();
+        if self.connected && !self.dialogs.is_empty() {
+            crate::sticker_anim::prefetch_standard_emoji(ctx);
+        }
         self.receive(ctx);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         self.animate_audio(ctx);
