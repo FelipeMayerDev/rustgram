@@ -5236,6 +5236,17 @@ fn dialog_has_group_members(
         || peer_info.is_some_and(|info| info.is_group)
 }
 
+/// One-to-one chats, bots and Saved Messages; every other chat is a group for
+/// message alignment. Peer ids are positive only for users, which covers a
+/// dialog that has not loaded yet.
+fn private_chat(dialog: Option<&DialogRow>, peer: Option<i64>) -> bool {
+    match dialog.map(|row| row.kind.as_str()) {
+        Some("user" | "saved") => true,
+        Some("group" | "supergroup" | "channel") => false,
+        _ => peer.is_some_and(|peer| peer > 0),
+    }
+}
+
 fn v2_topbar_rect_id(peer: Option<i64>) -> egui::Id {
     egui::Id::unique(("v2-topbar-pill-rect", peer))
 }
@@ -11925,6 +11936,31 @@ fn drawer_sun_glyph(painter: &egui::Painter, center: Pos2, radius: f32, color: C
 }
 
 
+/// The painted switch at the right edge of a main-menu row.
+fn drawer_toggle(ui: &Ui, rect: Rect, opacity: f32, on: bool) {
+    let colors = crate::theme::current(ui.ctx()).colors;
+    let toggle = Rect::from_center_size(
+        pos2(rect.right() - 30.0, rect.center().y),
+        vec2(34.0, 18.0),
+    );
+    let track = if on {
+        colors.window_active_text_fg.gamma_multiply(opacity * 0.6)
+    } else {
+        colors.slider_bg_inactive.gamma_multiply(opacity)
+    };
+    ui.painter().rect_filled(toggle, 9, track);
+    let knob_center = if on {
+        pos2(toggle.right() - 9.0, toggle.center().y)
+    } else {
+        pos2(toggle.left() + 9.0, toggle.center().y)
+    };
+    ui.painter().circle_filled(
+        knob_center,
+        7.0,
+        colors.active_button_fg.gamma_multiply(opacity * 0.9),
+    );
+}
+
 /// tdesktop's main-menu Night mode row with its toggle at the right edge.
 /// The whole row flips the persisted theme; the glyph follows the active
 /// palette (moon at night, sun in the light theme).
@@ -11970,26 +12006,7 @@ fn drawer_night_mode_row(ui: &mut Ui, opacity: f32, night: bool) -> egui::Respon
         appearance::themed_font(ui.ctx(), appearance::STYLE_MENU),
         colors.window_fg.gamma_multiply(opacity),
     );
-    let toggle = Rect::from_center_size(
-        pos2(rect.right() - 30.0, rect.center().y),
-        vec2(34.0, 18.0),
-    );
-    let track = if night {
-        colors.window_active_text_fg.gamma_multiply(opacity * 0.6)
-    } else {
-        colors.slider_bg_inactive.gamma_multiply(opacity)
-    };
-    ui.painter().rect_filled(toggle, 9, track);
-    let knob_center = if night {
-        pos2(toggle.right() - 9.0, toggle.center().y)
-    } else {
-        pos2(toggle.left() + 9.0, toggle.center().y)
-    };
-    ui.painter().circle_filled(
-        knob_center,
-        7.0,
-        colors.active_button_fg.gamma_multiply(opacity * 0.9),
-    );
+    drawer_toggle(ui, rect, opacity, night);
     response
 }
 
@@ -12064,7 +12081,7 @@ fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
 fn rustgram_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static str)] {
     &[
         ("themes", Icon::Wallpaper, "Themes", "theme rustgram omarchy light dark system high contrast tema temas claro escuro sistema alto contraste conversa"),
-        ("appearance", Icon::AllChats, "Appearance", "visual v2 v1 layout message alignment incoming outgoing left right alinhamento esquerda direita mensagens"),
+        ("appearance", Icon::AllChats, "Appearance", "message alignment incoming outgoing left right private chats groups alinhamento esquerda direita mensagens conversas privadas grupos"),
         ("performance", Icon::Animations, "Performance and diagnostics", "texturas textura memória cache texture repaint diagnóstico"),
         ("mcp", Icon::Bot, "MCP · Telegram", "mcp integrations servidor integrações permissões escopo ferramentas"),
         ("settings-nav-about", Icon::InfoSidebar, "About", "about version help sobre versão"),
@@ -12249,9 +12266,6 @@ fn settings_text(source: &str, language: &str) -> String {
         }
         "System language: {}." => "Idioma do sistema: {}.",
         "Visual v2" => "Visual v2",
-        "Telegram Web A layout with floating rounded panels." => {
-            "Layout do Telegram Web A com painéis arredondados flutuantes."
-        }
         "Visual v2: On" => "Visual v2: ativado",
         "Visual v2: Off" => "Visual v2: desativado",
         "Interface Scale" => "Escala da interface",
@@ -14768,6 +14782,8 @@ pub struct CacheChat {
     message_text_size: crate::layout::MessageTextSize,
     incoming_messages_left: bool,
     outgoing_messages_left: bool,
+    group_incoming_messages_left: bool,
+    group_outgoing_messages_left: bool,
     auto_lock_duration: crate::layout::AutoLockDuration,
     auto_download: crate::layout::AutoDownloadSettings,
     power_saving: crate::power::PowerSavingSettings,
@@ -16104,6 +16120,12 @@ impl CacheChat {
             message_text_size: preferences.message_text_size,
             incoming_messages_left: preferences.incoming_messages_left,
             outgoing_messages_left: preferences.outgoing_messages_left,
+            group_incoming_messages_left: preferences
+                .group_incoming_messages_left
+                .unwrap_or(preferences.incoming_messages_left),
+            group_outgoing_messages_left: preferences
+                .group_outgoing_messages_left
+                .unwrap_or(preferences.outgoing_messages_left),
             auto_lock_duration,
             auto_download: preferences.auto_download,
             power_saving,
@@ -33001,31 +33023,36 @@ impl CacheChat {
         let outgoing_label = settings_text("Your messages", &self.language);
         let left_label = settings_text("Left", &self.language);
         let right_label = settings_text("Right", &self.language);
-        for (label, align_left) in [
-            (incoming_label, &mut self.incoming_messages_left),
-            (outgoing_label, &mut self.outgoing_messages_left),
+        for (title, incoming, outgoing) in [
+            ("Private chats", &mut self.incoming_messages_left, &mut self.outgoing_messages_left),
+            ("Groups", &mut self.group_incoming_messages_left, &mut self.group_outgoing_messages_left),
         ] {
-            ui.label(label);
-            ui.horizontal(|ui| {
-                let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0)
-                    .clamp(1.0, 140.0);
-                for (side, left) in [
-                    (left_label.as_str(), true),
-                    (right_label.as_str(), false),
-                ] {
-                    let selected = *align_left == left;
-                    if ui.add_sized(
-                        vec2(width, 32.0),
-                        egui::Button::new(side)
-                            .selected(selected)
-                            .corner_radius(7),
-                    ).clicked() && !selected {
-                        *align_left = left;
-                        message_alignment_changed = true;
+            ui.strong(settings_text(title, &self.language));
+            ui.add_space(4.0);
+            for (label, align_left) in [(&incoming_label, incoming), (&outgoing_label, outgoing)] {
+                ui.label(label);
+                ui.horizontal(|ui| {
+                    let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0)
+                        .clamp(1.0, 140.0);
+                    for (side, left) in [
+                        (left_label.as_str(), true),
+                        (right_label.as_str(), false),
+                    ] {
+                        let selected = *align_left == left;
+                        if ui.add_sized(
+                            vec2(width, 32.0),
+                            egui::Button::new(side)
+                                .selected(selected)
+                                .corner_radius(7),
+                        ).clicked() && !selected {
+                            *align_left = left;
+                            message_alignment_changed = true;
+                        }
                     }
-                }
-            });
-            ui.add_space(8.0);
+                });
+                ui.add_space(8.0);
+            }
+            ui.add_space(6.0);
         }
         if message_alignment_changed {
             self.save_now = true;
@@ -33127,19 +33154,6 @@ impl CacheChat {
             } else if section == "themes" {
                 self.rustgram_theme_settings(ui, ctx);
             } else if section == "appearance" {
-                let mut visual_v2 = self.visual_v2;
-                if notification_option(
-                    ui,
-                    &mut visual_v2,
-                    "Visual v2",
-                    &settings_text("Telegram Web A layout with floating rounded panels.", &self.language),
-                    theme.colors.dialogs_text_fg,
-                ) {
-                    self.set_visual_v2(ctx, visual_v2);
-                    self.save_now = true;
-                }
-                ui.separator();
-                ui.add_space(12.0);
                 self.alignment_controls(ui, theme);
             }
         });
@@ -34125,6 +34139,23 @@ impl CacheChat {
                                 {
                                     self.open_settings_menu(true);
                                 }
+                                let row = main_menu_row(
+                                    ui,
+                                    "drawer-visual-v2",
+                                    Icon::Fullscreen,
+                                    "Visual v2",
+                                    can_interact,
+                                    None,
+                                    false,
+                                    opacity,
+                                    None,
+                                );
+                                row.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, can_interact, self.visual_v2, "Visual v2"));
+                                drawer_toggle(ui, row.rect, opacity, self.visual_v2);
+                                if row.clicked() {
+                                    self.set_visual_v2(ui.ctx(), !self.visual_v2);
+                                    self.save_now = true;
+                                }
                                 // tdesktop's Night mode row: the switch flips
                                 // between the night and day palettes at runtime.
                                 if drawer_night_mode_row(ui, opacity, self.night_mode).clicked() {
@@ -34132,9 +34163,9 @@ impl CacheChat {
                                 }
 
                                 // Push the logout/version footer to the bottom when
-                                // there is spare vertical room, without hiding rows
-                                // on a normal 1176×704 window.
-                                let primary_h = 9.0 * row_h + 6.0;
+                                // there is spare vertical room; in shorter windows
+                                // (1176×704 at 150% included) it scrolls into view.
+                                let primary_h = 10.0 * row_h + 6.0;
                                 let footer_h = 6.0 + row_h + 15.0;
                                 let spare = (scroll_h - primary_h - footer_h - 1.0).max(0.0);
                                 if spare > 0.0 {
@@ -34577,6 +34608,24 @@ impl CacheChat {
                             .clicked()
                         {
                             self.open_settings_menu(true);
+                        }
+
+                        let row = v2_row(ui, "v2-visual-v2", Icon::Fullscreen, "Visual v2", true, false, None);
+                        row.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, self.visual_v2, "Visual v2"));
+                        let mut enabled = self.visual_v2;
+                        // A child `Ui` leaves the menu cursor below the row.
+                        let switch = crate::visual_v2::v2_toggle_switch(
+                            &mut ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                                pos2(row.rect.right() - 48.0, row.rect.center().y - 12.0),
+                                vec2(42.0, 24.0),
+                            ))),
+                            &mut enabled,
+                            colors.window_bg_active,
+                            colors.slider_bg_inactive,
+                        );
+                        if row.clicked() || switch.changed() {
+                            self.set_visual_v2(ui.ctx(), !self.visual_v2);
+                            self.save_now = true;
                         }
 
                         // Night mode row with Web K toggle switch.
@@ -42326,6 +42375,11 @@ impl CacheChat {
         // limit. PeerInfo carries that distinction.
         let group =
             dialog.is_some_and(|row| dialog_has_group_members(row, self.peer_info.get(&row.id)));
+        let (incoming_left, outgoing_left) = if private_chat(dialog, self.peer) {
+            (self.incoming_messages_left, self.outgoing_messages_left)
+        } else {
+            (self.group_incoming_messages_left, self.group_outgoing_messages_left)
+        };
         let read_outbox = effective_read_outbox(dialog, &self.history);
         let can_post = can_reply_in_dialog(dialog);
         let can_report = dialog.is_some_and(|row| channel_peer(row.id) || row.bot);
@@ -42354,8 +42408,8 @@ impl CacheChat {
             || self.layout_theme != Some(theme)
             || self.layout_message_text_size != self.message_text_size
             || self.layout_large_emoji != self.large_emoji
-            || self.layout_incoming_messages_left != self.incoming_messages_left
-            || self.layout_outgoing_messages_left != self.outgoing_messages_left;
+            || self.layout_incoming_messages_left != incoming_left
+            || self.layout_outgoing_messages_left != outgoing_left;
         let resize_anchor = if resize && !self.layout.is_empty() && !self.at_bottom {
             let index = self
                 .offsets
@@ -42378,8 +42432,8 @@ impl CacheChat {
             self.layout_theme = Some(theme);
             self.layout_message_text_size = self.message_text_size;
             self.layout_large_emoji = self.large_emoji;
-            self.layout_incoming_messages_left = self.incoming_messages_left;
-            self.layout_outgoing_messages_left = self.outgoing_messages_left;
+            self.layout_incoming_messages_left = incoming_left;
+            self.layout_outgoing_messages_left = outgoing_left;
             let revealed = &self.revealed_spoilers;
             let replies = crate::bubble::ReplyLookup {
                 deleted: self.deleted_ids.get(&self.peer.unwrap_or_default()),
@@ -42431,8 +42485,8 @@ impl CacheChat {
                         end,
                         width,
                         group,
-                        self.incoming_messages_left,
-                        self.outgoing_messages_left,
+                        incoming_left,
+                        outgoing_left,
                         revealed,
                         theme,
                         message_scale,
@@ -42452,8 +42506,8 @@ impl CacheChat {
                         index,
                         width,
                         group,
-                        self.incoming_messages_left,
-                        self.outgoing_messages_left,
+                        incoming_left,
+                        outgoing_left,
                         revealed.contains(&(row.peer_id, row.id)),
                         theme,
                         message_scale,
@@ -46750,6 +46804,8 @@ impl eframe::App for CacheChat {
                 send_on_enter: self.send_on_enter,
                 incoming_messages_left: self.incoming_messages_left,
                 outgoing_messages_left: self.outgoing_messages_left,
+                group_incoming_messages_left: Some(self.group_incoming_messages_left),
+                group_outgoing_messages_left: Some(self.group_outgoing_messages_left),
                 emoji_recents: self.emoji_recents.clone(),
                 emoji_skin_tone: self.emoji_skin_tone,
                 interface_scale: self.interface_scale_preference,
@@ -48735,9 +48791,9 @@ mod tests {
         }
 
         let old_multiplier = super::MESSAGE_HISTORY_TRACKPAD_SCROLL_MULTIPLIER;
-        let old_wheel_result = offset_after_scroll(egui::MouseWheelSource::Wheel, old_multiplier);
+        let old_wheel_result = offset_after_scroll(egui::MouseWheelSource::Unknown, old_multiplier);
         let new_wheel_result = offset_after_scroll(
-            egui::MouseWheelSource::Wheel,
+            egui::MouseWheelSource::Unknown,
             super::MESSAGE_HISTORY_WHEEL_SCROLL_MULTIPLIER,
         );
         assert!(
@@ -48770,7 +48826,7 @@ mod tests {
             unit: egui::MouseWheelUnit::Point,
             delta: vec2(0.0, -40.0),
             phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Wheel,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         }];
         let wheel_multiplier = super::MESSAGE_HISTORY_WHEEL_SCROLL_MULTIPLIER;
@@ -50138,7 +50194,9 @@ mod tests {
             .iter()
             .find(|(id, _, _, _)| *id == "settings-nav-chat")
             .expect("settings-nav-chat item");
-        assert!(super::rustgram_nav_items().iter().any(|item| item.3.contains("visual v2")));
+        for item in super::rustgram_nav_items().iter().chain(settings_nav_items()) {
+            assert!(!item.2.to_lowercase().contains("visual v2") && !item.3.contains("visual v2"), "{}: Visual v2 is in the main menu", item.0);
+        }
         assert!(!chat_item.3.contains("alignment"), "Rustgram-only options stay out of Settings");
         assert!(super::rustgram_nav_items().iter().any(|item| item.3.contains("message alignment")));
     }
@@ -50160,11 +50218,7 @@ mod tests {
             app.settings_extra_page = Some(("appearance", "Appearance"));
             app.language = language.to_owned();
             crate::rich_text::set_language(language);
-            let screen = if visual_v2 {
-                Rect::from_min_size(Pos2::ZERO, vec2(390.0, 520.0))
-            } else {
-                Rect::from_min_size(Pos2::ZERO, vec2(600.0, 520.0))
-            };
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(390.0, 900.0));
             let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             for _ in 0..2 {
                 let mut warmup = ctx.run_ui(input.clone(), |ui| app.settings_window(ui.ctx()));
@@ -50175,15 +50229,136 @@ mod tests {
             let mut texts = Vec::new();
             for shape in &output.shapes { collect(&shape.shape, &mut texts); }
             let expected = if language == "pt-BR" {
-                ["Alinhamento das mensagens", "Mensagens recebidas", "Suas mensagens", "Esquerda", "Direita"]
+                ["Alinhamento das mensagens", "Conversas privadas", "Grupos", "Mensagens recebidas", "Suas mensagens", "Esquerda", "Direita"]
             } else {
-                ["Message Alignment", "Incoming messages", "Your messages", "Left", "Right"]
+                ["Message Alignment", "Private chats", "Groups", "Incoming messages", "Your messages", "Left", "Right"]
             };
             for label in expected {
                 assert!(texts.iter().any(|text| text == label), "v2={visual_v2} lang={language}: missing {label}: {texts:?}");
             }
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape && expected.contains(&text.galley.text()) {
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(shape.clip_rect.intersect(screen).expand(0.5).contains_rect(rect), "v2={visual_v2} lang={language}: {} is cut", text.galley.text());
+                }
+            }
             assert_eq!(app.incoming_messages_left, true);
             assert_eq!(app.outgoing_messages_left, false);
+        }
+    }
+
+    #[test]
+    fn four_alignment_choices_are_independent_saved_and_restored() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let mut app = make_visual_v2_test_app(&ctx, true, true);
+        app.settings_open = true;
+        app.settings_home = false;
+        app.settings_extra_page = Some(("appearance", "Appearance"));
+        app.language = "en".into();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(390.0, 900.0));
+        let frame = |app: &mut CacheChat, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.settings_window(ui.ctx()));
+            out.textures_delta.clear();
+            out
+        };
+        let state = |app: &CacheChat| [
+            app.incoming_messages_left, app.outgoing_messages_left,
+            app.group_incoming_messages_left, app.group_outgoing_messages_left,
+        ];
+        let mut expected = [true, false, true, false];
+        assert_eq!(state(&app), expected);
+        for index in [2, 3, 0, 1] {
+            let side = if expected[index] { "Right" } else { "Left" };
+            for _ in 0..3 { frame(&mut app, vec![]); }
+            let mut spots: Vec<Pos2> = frame(&mut app, vec![]).shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == side => Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            }).collect();
+            spots.sort_by(|a, b| a.y.total_cmp(&b.y));
+            assert_eq!(spots.len(), 4);
+            app.save_now = false;
+            let pos = spots[index];
+            let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            frame(&mut app, vec![press(true)]);
+            frame(&mut app, vec![press(false)]);
+            expected[index] = !expected[index];
+            assert_eq!(state(&app), expected, "only choice {index} changes");
+            assert!(app.save_now);
+
+            let mut storage = MapStorage::default();
+            eframe::App::save(&mut app, &mut storage);
+            let saved: crate::layout::Preferences =
+                eframe::get_value(&storage, crate::layout::PREFERENCES_KEY).expect("saved preferences");
+            assert_eq!([
+                saved.incoming_messages_left, saved.outgoing_messages_left,
+                saved.group_incoming_messages_left.unwrap(), saved.group_outgoing_messages_left.unwrap(),
+            ], expected);
+            assert_eq!(state(&visual_v2_app_with(&ctx, saved)), expected, "restored");
+        }
+    }
+
+    #[test]
+    fn groups_follow_the_old_alignment_until_they_have_their_own() {
+        let ctx = egui::Context::default();
+        let old: crate::layout::Preferences =
+            serde_json::from_str(r#"{"incoming_messages_left":false,"outgoing_messages_left":true}"#).unwrap();
+        let app = visual_v2_app_with(&ctx, old);
+        assert!(!app.group_incoming_messages_left);
+        assert!(app.group_outgoing_messages_left);
+    }
+
+    #[test]
+    fn private_chat_kinds_exclude_groups_and_channels() {
+        let row = |kind: &str| super::folder_fixture_dialog(1, kind, "x", 0, false, false, false, 0);
+        for (kind, private) in [("user", true), ("saved", true), ("group", false), ("supergroup", false), ("channel", false)] {
+            assert_eq!(super::private_chat(Some(&row(kind)), Some(1)), private, "{kind}");
+        }
+        assert!(super::private_chat(None, Some(7)));
+        assert!(!super::private_chat(None, Some(-7)));
+        assert!(!super::private_chat(None, Some(-1_000_000_000_042)));
+    }
+
+    #[test]
+    fn private_chat_and_group_lay_out_with_their_own_alignment() {
+        for v2 in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, v2, true);
+            let group = -1_000_000_000_042;
+            app.dialogs = vec![
+                super::folder_fixture_dialog(7, "user", "Ana", 0, false, false, true, 0),
+                super::folder_fixture_dialog(group, "supergroup", "Equipe", 0, false, false, true, 0),
+            ];
+            app.group_incoming_messages_left = false;
+            app.group_outgoing_messages_left = true;
+            // The layout is deliberately kept across the switch: the settings
+            // alone must rebuild it.
+            let now = Local::now().timestamp();
+            app.history = vec![super::fixture_message(7, 1, "recebida", now), super::fixture_message(7, 2, "enviada", now)];
+            app.history[1].outgoing = true;
+            let sides = |app: &mut CacheChat, peer| {
+                app.peer = Some(peer);
+                for _ in 0..2 {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+                        ..Default::default()
+                    }, |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| app.conversation(ui, false, false));
+                    });
+                    out.textures_delta.clear();
+                }
+                app.layout.iter().map(|bubble| bubble.left_aligned).collect::<Vec<_>>()
+            };
+            assert_eq!(sides(&mut app, 7), [true, false], "v2={v2}");
+            assert_eq!(sides(&mut app, group), [false, true], "v2={v2}");
+            assert_eq!(sides(&mut app, 7), [true, false], "v2={v2}");
+            app.incoming_messages_left = false;
+            assert_eq!(sides(&mut app, 7), [false, false], "a changed choice rebuilds the layout");
+            assert_eq!(sides(&mut app, group), [false, true]);
+            app.dialogs.clear();
+            assert_eq!(sides(&mut app, group), [false, true], "group dialog not loaded yet");
         }
     }
 
@@ -51007,11 +51182,14 @@ mod tests {
         let mut fonts = egui::FontDefinitions::default();
         appearance::configure(ctx, &mut fonts);
         ctx.set_fonts(fonts);
-        let prefs = crate::layout::Preferences {
+        visual_v2_app_with(ctx, crate::layout::Preferences {
             visual_v2,
             night_mode,
             ..Default::default()
-        };
+        })
+    }
+
+    fn visual_v2_app_with(ctx: &egui::Context, prefs: crate::layout::Preferences) -> CacheChat {
         CacheChat::new(
             ctx,
             false,
@@ -54685,6 +54863,7 @@ mod main_menu_drawer_tests {
         ctx: egui::Context,
         app: CacheChat,
         time: f64,
+        size: Option<egui::Vec2>,
         requests: mpsc::Receiver<Request>,
     }
 
@@ -54698,7 +54877,7 @@ mod main_menu_drawer_tests {
             app.my_account = Some(AccountProfile::synthetic());
             let (tx, requests) = mpsc::channel();
             app.request = tx;
-            Self { ctx, app, time: 0.0, requests }
+            Self { ctx, app, time: 0.0, size: None, requests }
         }
 
         fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
@@ -54707,7 +54886,7 @@ mod main_menu_drawer_tests {
             // (`ctx.set_zoom_factor(1.5)` → 784×469.33 egui design points).
             let scale = crate::theme::current(&self.ctx)
                 .scale_factor(crate::theme::current(&self.ctx).metrics.interface_scale);
-            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1176.0 / scale, 704.0 / scale));
+            let screen = Rect::from_min_size(Pos2::ZERO, self.size.unwrap_or(vec2(1176.0 / scale, 704.0 / scale)));
             let input = egui::RawInput {
                 screen_rect: Some(screen),
                 events,
@@ -54798,6 +54977,7 @@ mod main_menu_drawer_tests {
             "Mensagens salvas",
             "Configurações",
             "Rustgram",
+            "Visual v2",
             "Modo noturno",
         ] {
             let pos = at(&texts, label);
@@ -54861,7 +55041,8 @@ mod main_menu_drawer_tests {
     }
 
     #[test]
-    fn rustgram_row_opens_box_with_mcp_and_visual_v2() {
+    fn rustgram_row_opens_box_with_mcp_and_without_visual_v2() {
+        let absent = |texts: &[(String, Pos2)]| assert!(texts.iter().all(|(text, _)| text != "Visual v2"), "{texts:?}");
         let mut d = Driver::new();
         d.click(d.hamburger());
         let texts = d.settle();
@@ -54870,13 +55051,85 @@ mod main_menu_drawer_tests {
         assert!(d.app.rustgram_open, "Rustgram row opens its box");
         let texts = d.settle();
         at(&texts, "MCP · Telegram");
+        absent(&texts);
+        for rustgram in [true, false] {
+            d.app.open_settings_menu(rustgram);
+            for query in ["", "visual v2", "layout"] {
+                d.app.settings_search = query.into();
+                absent(&d.settle());
+            }
+        }
+        d.app.open_settings_menu(true);
+        let texts = d.settle();
         let appearance = settings_text("Appearance", &d.app.language);
         d.click(at(&texts, &appearance));
         let texts = d.settle();
-        at(&texts, "Visual v2");
-        assert!(!d.app.visual_v2);
+        at(&texts, &settings_text("Message Alignment", &d.app.language));
+        absent(&texts);
         d.escape();
         assert!(!d.app.rustgram_open);
+    }
+
+    #[test]
+    fn visual_v2_switch_works_from_both_main_menus() {
+        let mut d = Driver::new();
+        d.click(d.hamburger());
+        // Two full round trips: V1 → V2 → V1 → V2 → V1, by row and by switch.
+        for (step, on_switch) in [false, false, true, true].into_iter().enumerate() {
+            let before = d.app.visual_v2;
+            assert_eq!(before, step % 2 == 1);
+            let texts = d.settle();
+            let row = at(&texts, "Visual v2");
+            let night = at(&texts, "Modo noturno");
+            assert!((night.y - row.y - if before { 32.0 } else { crate::theme::current(&d.ctx).metrics.menu_row_height }).abs() < 6.0, "next to Night mode: {row:?} {night:?}");
+            let x = match (on_switch, before) {
+                (false, _) => row.x,
+                (true, false) => DRAWER_WIDTH - 30.0,
+                // The V2 panel's switch sits 27 px from its content's right edge.
+                (true, true) => {
+                    let theme = crate::theme::current(&d.ctx);
+                    let v2 = crate::visual_v2::WebV2Metrics::from_theme(&theme);
+                    v2.page_padding + 8.0 + v2.menu_width - 31.0
+                }
+            };
+            d.app.save_now = false;
+            d.click(pos2(x, row.y));
+            assert_eq!(d.app.visual_v2, !before, "step {step}");
+            assert_eq!(crate::theme::is_visual_v2(&d.ctx), !before);
+            assert!(d.app.drawer_open, "the menu stays open");
+            assert!(d.app.save_now, "the choice is saved");
+        }
+        // Still usable: another row works after toggling.
+        let texts = d.settle();
+        d.click(at(&texts, "Rustgram"));
+        assert!(!d.app.drawer_open && d.app.rustgram_open);
+    }
+
+    #[test]
+    fn main_menu_reaches_every_row_in_a_short_window() {
+        for v2 in [false, true] {
+            let mut d = Driver::new();
+            d.app.set_visual_v2(&d.ctx, v2);
+            d.size = Some(vec2(420.0, 260.0));
+            d.click(d.hamburger());
+            assert!(d.app.drawer_open);
+            let first = d.settle();
+            assert!(first.iter().all(|(text, _)| text != "Sair"), "the window is too short for every row");
+            d.frame(vec![Event::PointerMoved(pos2(120.0, 200.0))]);
+            let mut seen = Vec::new();
+            for _ in 0..30 {
+                seen.extend(d.frame(vec![Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -20.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                }]));
+            }
+            at(&seen, "Visual v2");
+            at(&seen, "Modo noturno");
+            at(&d.settle(), "Sair");
+        }
     }
 
     #[test]
