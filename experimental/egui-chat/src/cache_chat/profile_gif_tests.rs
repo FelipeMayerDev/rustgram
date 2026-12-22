@@ -237,3 +237,11 @@ fn other_profiles_only_show_their_photos() {
     w.key(egui::Key::Escape);
     assert!(w.app.profile_viewer.is_none());
 }
+
+#[test]
+fn a_cursor_before_the_marker_completes_nothing() {
+    for (text, cursor) in [("@ana", 0), ("oi #tag", 3), (":smile", 0), ("/start", 0), ("", 0)] {
+        assert_eq!(autocomplete_token(text, (cursor, cursor)), None, "{text}");
+    }
+    assert_eq!(autocomplete_token("@ana", (1, 1)).unwrap().query, "");
+}

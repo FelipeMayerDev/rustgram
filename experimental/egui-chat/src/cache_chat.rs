@@ -13490,6 +13490,10 @@ fn autocomplete_token(text: &str, selection: (usize, usize)) -> Option<Autocompl
     while start > 0 && !chars[start - 1].is_whitespace() {
         start -= 1;
     }
+    // The cursor sits before the marker: nothing is being completed yet.
+    if start == cursor {
+        return None;
+    }
     let marker = *chars.get(start)?;
     let kind = match marker {
         '@' => AutocompleteKind::Mention,
