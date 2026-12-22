@@ -138,7 +138,7 @@ pub fn apply_theme(ctx: &Context, theme: Theme) {
                 .insert(TextStyle::Name(name.into()), font);
         }
 
-        // Telegram overlay scrollbar: idle `historyScrollBarBg` rail, 10 wide when hovered.
+        // One scrollbar everywhere: a thin translucent handle over the content, no rail.
         let mut scroll = egui::style::ScrollStyle::floating();
         scroll.bar_width = theme.metrics.history_scrollbar_width;
         scroll.floating_width = theme.metrics.history_scrollbar_idle_width;
@@ -146,10 +146,14 @@ pub fn apply_theme(ctx: &Context, theme: Theme) {
         scroll.bar_inner_margin = 2.0;
         scroll.bar_outer_margin = 2.0;
         scroll.handle_min_length = 28.0;
-        scroll.foreground_color = false;
+        // Text color keeps the handle visible on any theme.
+        scroll.foreground_color = true;
+        scroll.interact_handle_opacity = 0.55;
+        scroll.active_background_opacity = 0.0;
+        scroll.interact_background_opacity = 0.0;
         style.spacing.scroll = scroll;
         // Round caps like tdesktop come for free: epaint clamps the corner
-        // radius to half the bar width, so the 10 pt handle bends fully.
+        // radius to half the bar width, so the handle bends fully.
     });
     install_scrollbar_idle_hide(ctx);
 }
@@ -162,9 +166,8 @@ const SCROLLBAR_HIDE_AFTER: Duration = Duration::from_millis(1000);
 /// Fade speeds in seconds: a quick fade-in, a slower fade-out.
 const SCROLLBAR_FADE_IN: f32 = 0.12;
 const SCROLLBAR_FADE_OUT: f32 = 0.30;
-/// egui's `ScrollStyle::floating()` opacities while the area is hovered.
-const SCROLLBAR_HANDLE_OPACITY: f32 = 0.6;
-const SCROLLBAR_BACKGROUND_OPACITY: f32 = 0.4;
+/// Handle opacity while the area scrolls.
+const SCROLLBAR_HANDLE_OPACITY: f32 = 0.35;
 
 struct ScrollbarIdleState {
     fade: f32,
@@ -212,8 +215,6 @@ fn install_scrollbar_idle_hide(ctx: &Context) {
             let fade = state.fade;
             ctx.all_styles_mut(|style| {
                 style.spacing.scroll.active_handle_opacity = SCROLLBAR_HANDLE_OPACITY * fade;
-                style.spacing.scroll.active_background_opacity =
-                    SCROLLBAR_BACKGROUND_OPACITY * fade;
             });
             if effects_on && fade != target {
                 // Keep fading while nothing else repaints the window.

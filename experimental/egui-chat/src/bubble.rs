@@ -28,10 +28,10 @@ const V2_REPLY_RADIUS: u8 = 4;
 const V2_REPLY_BAR_WIDTH: f32 = 2.0;
 const V2_DATE_PILL_PAD_X: f32 = 10.0;
 const V2_DATE_PILL_PAD_Y: f32 = 4.5;
-const V2_DATE_PILL_CENTER_Y: f32 = 19.0;
-const V2_DATE_PILL_SLOT_HEIGHT: f32 = 44.0;
-const V1_DATE_PILL_CENTER_Y: f32 = 16.0;
-const V1_DATE_PILL_SLOT_HEIGHT: f32 = 38.0;
+const V2_DATE_PILL_CENTER_Y: f32 = 25.0;
+const V2_DATE_PILL_SLOT_HEIGHT: f32 = 50.0;
+const V1_DATE_PILL_CENTER_Y: f32 = 22.0;
+const V1_DATE_PILL_SLOT_HEIGHT: f32 = 44.0;
 const V1_STICKER_STACK_BREAKPOINT: f32 = 420.0;
 
 /// Returns the centered chat bubble column (`max-width: 696px`) when Visual v2 is active,

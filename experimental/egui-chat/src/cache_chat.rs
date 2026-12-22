@@ -13111,6 +13111,19 @@ fn mention_row(
 
 const MENTION_ROW_HEIGHT: f32 = 46.0;
 
+/// `icon_button` inside a cell the composer row already allocated. A child ui
+/// keeps the button from advancing the row again, which spaced icons unevenly.
+fn composer_row_button(
+    ui: &mut Ui,
+    rect: Rect,
+    id: &'static str,
+    icon: Icon,
+    color: Color32,
+    enabled: bool,
+) -> egui::Response {
+    icon_button(&mut ui.new_child(egui::UiBuilder::new().id_salt(id)), rect, id, icon, color, enabled)
+}
+
 fn bot_command_button(
     ui: &mut Ui,
     rect: Option<Rect>,
@@ -25721,7 +25734,7 @@ impl CacheChat {
                 egui::Sense::hover(),
             );
             let attach = appearance::on_hover_text(
-                icon_button(
+                composer_row_button(
                     ui,
                     Rect::from_center_size(attach_rect.center(), vec2(36.0, 36.0)),
                     "composer-attach",
@@ -26128,7 +26141,7 @@ impl CacheChat {
                     egui::Sense::hover(),
                 );
                 let silent = appearance::on_hover_text(
-                    icon_button(
+                    composer_row_button(
                         ui,
                         Rect::from_center_size(silent_rect.center(), vec2(36.0, 36.0)),
                         "composer-send-silent",
@@ -26155,7 +26168,7 @@ impl CacheChat {
                     egui::Sense::hover(),
                 );
                 let schedule = appearance::on_hover_text(
-                    icon_button(
+                    composer_row_button(
                         ui,
                         Rect::from_center_size(schedule_rect.center(), vec2(36.0, 36.0)),
                         "composer-schedule-message",
@@ -26201,7 +26214,7 @@ impl CacheChat {
             let (emoji_rect, _) =
                 ui.allocate_exact_size(vec2(button_size, button_size), egui::Sense::hover());
             let emoji_button = appearance::on_hover_text(
-                icon_button(
+                composer_row_button(
                     ui,
                     Rect::from_center_size(emoji_rect.center(), vec2(36.0, 36.0)),
                     "composer-emoji",
@@ -26314,7 +26327,7 @@ impl CacheChat {
                 false
             } else if empty_composer {
                 let mic = appearance::on_hover_text(
-                    icon_button(
+                    composer_row_button(
                         ui,
                         Rect::from_center_size(button.center(), vec2(36.0, 36.0)),
                         "composer-voice-record",
@@ -36677,19 +36690,6 @@ impl CacheChat {
             && self.chat_context_menu_preview_pending;
         self.chat_context_menu_preview_pending = false;
 
-        let widgets = &mut ui.visuals_mut().widgets;
-        for widget in [
-            &mut widgets.noninteractive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-        ] {
-            widget.fg_stroke.color = colors.history_scroll_bar_bg;
-        }
-        ui.spacing_mut().scroll.foreground_color = true;
-        ui.spacing_mut().scroll.dormant_handle_opacity = 0.4;
-        ui.spacing_mut().scroll.active_handle_opacity = 1.0;
-        ui.spacing_mut().scroll.interact_handle_opacity = 1.0;
-
         // Leave `row_inset_x` (`8px`) breathing room at the bottom so scrolled
         // `16px`-radius rows stay concentrically inside the `24px` sidebar card.
         let scroll_height = (ui.available_height() - v2_metrics.row_inset_x).max(0.0);
@@ -38053,19 +38053,6 @@ impl CacheChat {
             (self.chat_context_actions_fixture || self.mute_durations_fixture)
             && self.chat_context_menu_preview_pending;
         self.chat_context_menu_preview_pending = false;
-        // tdesktop's list scrollbar: a `historyScrollBarBg` handle, thin while idle.
-        let widgets = &mut ui.visuals_mut().widgets;
-        for widget in [
-            &mut widgets.noninteractive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-        ] {
-            widget.fg_stroke.color = colors.history_scroll_bar_bg;
-        }
-        ui.spacing_mut().scroll.foreground_color = true;
-        ui.spacing_mut().scroll.dormant_handle_opacity = 0.0;
-        ui.spacing_mut().scroll.active_handle_opacity = 1.0;
-        ui.spacing_mut().scroll.interact_handle_opacity = 1.0;
         egui::ScrollArea::vertical()
             .id_salt(("dialogs", self.archived))
             .wheel_scroll_multiplier(vec2(1.0, DIALOG_LIST_WHEEL_MULTIPLIER))
@@ -42614,19 +42601,6 @@ impl CacheChat {
         let mut selection_drag_start = None;
         let mut selection_drag_target = None;
         let previous_style = ui.style().clone();
-        let style = ui.style_mut();
-        style.spacing.scroll.floating = true;
-        style.spacing.scroll.bar_width = metrics.history_scrollbar_width;
-        style.spacing.scroll.floating_width = metrics.history_scrollbar_idle_width;
-        style.spacing.scroll.floating_allocated_width = 0.0;
-        style.spacing.scroll.bar_inner_margin = 0.0;
-        style.spacing.scroll.bar_outer_margin = 0.0;
-        style.spacing.scroll.foreground_color = true;
-        style.visuals.widgets.noninteractive.fg_stroke.color = colors.history_scroll_bar_bg;
-        style.visuals.widgets.inactive.fg_stroke.color = colors.history_scroll_bar_bg;
-        style.visuals.widgets.hovered.fg_stroke.color = colors.history_scroll_bar_bg;
-        style.visuals.widgets.active.fg_stroke.color = colors.history_scroll_bar_bg;
-        style.visuals.extreme_bg_color = colors.history_scroll_bg;
         scroll = scroll.scroll_bar_visibility(
             egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
         );
@@ -52731,6 +52705,32 @@ mod tests {
             d.type_text("dois");
             assert_eq!(d.draft(), "dois", "v2={visual_v2}");
         }
+    }
+
+    #[test]
+    fn classic_composer_buttons_are_evenly_spaced() {
+        let mut d = ComposerDriver::new(false);
+        d.app.bot_commands.insert(d.peer, vec![("/start".into(), "Iniciar".into())]);
+        d.frames(3);
+        let shapes = d.frame_output(vec![]).shapes;
+        // The slash is the only slanted stroke on the row.
+        let slash = shapes.iter().rev().find_map(|shape| match &shape.shape {
+            egui::Shape::LineSegment { points: [a, b], .. } if a.x != b.x && a.y != b.y => Some(a.lerp(*b, 0.5)),
+            _ => None,
+        }).expect("slash button");
+        let mut icons: Vec<f32> = shapes.iter()
+            .filter(|shape| match &shape.shape {
+                egui::Shape::Mesh(_) => true,
+                egui::Shape::Rect(r) => r.brush.is_some(),
+                _ => false,
+            })
+            .map(|shape| shape.shape.visual_bounding_rect())
+            .filter(|r| (r.center().y - slash.y).abs() < 1.0 && r.width() < 40.0 && r.center().x > slash.x)
+            .map(|r| r.center().x)
+            .collect();
+        icons.sort_by(f32::total_cmp);
+        let [emoji, mic] = icons[..] else { panic!("emoji and mic after the slash: {icons:?}") };
+        assert!(((emoji - slash.x) - (mic - emoji)).abs() < 0.5, "{} then {}", emoji - slash.x, mic - emoji);
     }
 
     #[test]
