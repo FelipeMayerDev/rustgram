@@ -12,7 +12,7 @@ pub(super) const HEADER_HEIGHT: f32 = 30.0;
 pub(super) const SECTION_GAP: f32 = 6.0;
 
 /// Year and month (1..=12) in the local time zone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct MonthKey {
     pub year: i32,
     pub month: u32,
@@ -27,6 +27,19 @@ pub(super) fn month_key<Tz: TimeZone>(unix: i64, tz: &Tz) -> MonthKey {
 
 pub(super) fn local_month_key(unix: i64) -> MonthKey {
     month_key(unix, &chrono::Local)
+}
+
+/// First instant after the month: midnight of the next one, or 1:00 where
+/// daylight saving skips it.
+pub(super) fn month_end<Tz: TimeZone>(key: MonthKey, tz: &Tz) -> i64 {
+    let (year, month) = if key.month == 12 { (key.year + 1, 1) } else { (key.year, key.month + 1) };
+    (0..2)
+        .find_map(|hour| tz.with_ymd_and_hms(year, month, 1, hour, 0, 0).earliest())
+        .map_or(i64::MAX, |date| date.timestamp())
+}
+
+pub(super) fn local_month_end(key: MonthKey) -> i64 {
+    month_end(key, &chrono::Local)
 }
 
 pub(super) fn month_name(month: u32) -> &'static str {
@@ -79,6 +92,11 @@ pub(super) struct GridLayout {
 
 pub(super) fn tile_size(width: f32) -> f32 {
     ((width - GAP * (COLUMNS as f32 - 1.0)) / COLUMNS as f32).floor().max(1.0)
+}
+
+/// A width whose tiles are `tile` wide.
+pub(super) fn width_of(tile: f32) -> f32 {
+    tile * COLUMNS as f32 + GAP * (COLUMNS as f32 - 1.0)
 }
 
 /// Rows arrive newest first, so consecutive equal keys form one section, even
@@ -184,6 +202,24 @@ mod tests {
         let unix = 1_767_229_200;
         assert_eq!(month_key(unix, &FixedOffset::west_opt(3 * 3600).unwrap()), key(2025, 12));
         assert_eq!(month_key(unix, &FixedOffset::east_opt(0).unwrap()), key(2026, 1));
+    }
+
+    #[test]
+    fn month_end_is_local_midnight_of_the_next_month() {
+        let west = FixedOffset::west_opt(3 * 3600).unwrap();
+        for (month, next) in [(key(2025, 12), key(2026, 1)), (key(2024, 2), key(2024, 3))] {
+            let end = month_end(month, &west);
+            assert_eq!(month_key(end, &west), next);
+            assert_eq!(month_key(end - 1, &west), month);
+        }
+        assert_eq!(month_end(key(2025, 12), &west), 1_767_225_600 + 3 * 3600);
+    }
+
+    #[test]
+    fn width_of_a_tile_gives_the_tile_back() {
+        for width in [120.0, 302.0, 391.0] {
+            assert_eq!(tile_size(width_of(tile_size(width))), tile_size(width));
+        }
     }
 
     #[test]
