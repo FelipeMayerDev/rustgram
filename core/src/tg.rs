@@ -1128,6 +1128,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn an_opened_photo_does_not_wait_behind_queued_downloads() {
+        use crate::chats;
+        let dir = std::env::temp_dir().join(format!("rg-photo-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        tg.inner.lock().await.keys = None;
+        // No keys, no network: getting past the queue means failing at once.
+        let busy = tg.downloads.acquire_many(tg.downloads.available_permits() as u32).await.unwrap();
+        let brief = Duration::from_millis(200);
+        let prefetch = tokio::time::timeout(brief, chats::message_photo_full(&tg, 7, 1, Some(1))).await;
+        assert!(prefetch.is_err(), "a prefetch takes its turn");
+        // The queued prefetch of a photo must not hold up a click on it either.
+        let (queued, opened) = tokio::join!(
+            tokio::time::timeout(brief * 2, chats::message_photo_full(&tg, 7, 1, Some(1))),
+            tokio::time::timeout(brief, chats::message_photo_full(&tg, 7, 1, None)),
+        );
+        assert!(queued.is_err());
+        assert!(opened.expect("no waiting").is_err());
+        drop(busy);
+
+        let path = chats::photo_full_path(&tg.cache_dir, 7, 1);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"photo").unwrap();
+        assert_eq!(chats::message_photo_full(&tg, 7, 1, Some(1)).await.unwrap(), path.to_string_lossy());
+        drop(tg);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn wrong_passcodes_wait_longer() {
         assert_eq!(passcode_delay(2), 0);

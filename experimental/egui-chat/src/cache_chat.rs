@@ -37,6 +37,8 @@ mod media_grid;
 mod proxy_settings_ui;
 mod saved_messages_ui;
 mod theme_settings_ui;
+#[cfg(test)]
+mod viewer_photo_tests;
 
 const PAGE_SIZE: usize = 80;
 /// Byte budget for decoded picture textures (RGBA pixels), following
@@ -57,6 +59,12 @@ const CLIP_PREFETCH_IN_FLIGHT: usize = 2;
 const GIF_PLAYERS_MAX: usize = 6;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 const GIF_CLIP_IN_FLIGHT: usize = 2;
+/// Background full-size photo downloads at once (see `prefetch_photos`).
+const PHOTO_PREFETCH_IN_FLIGHT: usize = 2;
+const PHOTO_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the viewer waits for a photo to be decoded from disk before it
+/// falls back to the dimmed thumbnail and a spinner.
+const VIEWER_DECODE_HOLD: Duration = Duration::from_millis(200);
 /// Newest thumbnails prefetched when a history page lands, so the first
 /// paint finds them already decoded (issue #174: first-open pop-in).
 const THUMB_PREFETCH: usize = 24;
@@ -3542,9 +3550,13 @@ pub(crate) enum Request {
     /// Chat-list preview thumbnail: decoded from media already on disk only,
     /// so the list never competes with bubbles for downloads.
     PreviewImage(MediaKey),
-    /// Full-size photo for the media viewer (downloaded, cached separately
-    /// from the bubble thumbnail).
-    FullImage(MediaKey),
+    /// Full-size photo for the media viewer (cached separately from the
+    /// bubble thumbnail). `cached_only` decodes a neighbour ahead from disk;
+    /// otherwise it is the photo on screen, downloaded if needed.
+    FullImage { key: MediaKey, cached_only: bool },
+    /// Downloads a full-size photo of at most `limit` bytes to the disk cache
+    /// ahead of a click. Answers `PhotoPrefetched`.
+    PrefetchPhoto { key: MediaKey, limit: u64 },
     /// Resolves the discussion group of a channel post via
     /// `chats::discussion`: (discussion chat, thread-root message).
     Discussion {
@@ -4262,7 +4274,13 @@ pub(crate) enum Update {
     },
     Image(MediaKey, Option<ColorImage>),
     PreviewImage(MediaKey, Option<ColorImage>),
-    FullImage(MediaKey, Option<ColorImage>),
+    FullImage {
+        key: MediaKey,
+        cached_only: bool,
+        image: Option<ColorImage>,
+    },
+    /// A background photo download ended; seconds to wait on a flood limit.
+    PhotoPrefetched(MediaKey, Option<u32>),
     Avatar((i64, i64), Option<ColorImage>),
     PickedAttachment {
         peer: i64,
@@ -7821,7 +7839,6 @@ fn worker(
                 | Request::UpdateAccountProfile { .. }
                 | Request::EmojiStatuses
                 | Request::SetEmojiStatus { .. }
-                | Request::FullImage(_)
                 | Request::ImportContact { .. }
                 | Request::ManageSaveInfo { .. }
                 | Request::ManageSetPhoto { .. }
@@ -7837,6 +7854,15 @@ fn worker(
                         .ok()
                         .and_then(|profile| thumbnail(&profile.media, key, original)),
                 ),
+                Request::PrefetchPhoto { key, .. } => Update::PhotoPrefetched(key, None),
+                Request::FullImage { key, cached_only } => Update::FullImage {
+                    key,
+                    cached_only,
+                    image: profile
+                        .as_ref()
+                        .ok()
+                        .and_then(|profile| full_image(&profile.media, key)),
+                },
                 Request::PreviewImage(key) => Update::PreviewImage(
                     key,
                     profile
@@ -7861,10 +7887,17 @@ fn viewer_filmstrip_image_worker(
     let (outgoing, updates) = mpsc::channel();
     std::thread::spawn(move || {
         while let Ok(request) = incoming.recv() {
-            let Request::Image { key, original } = request else {
-                continue;
+            let update = match request {
+                Request::Image { key, original } => {
+                    Update::Image(key, thumbnail(&root, key, original))
+                }
+                Request::FullImage { key, cached_only } => Update::FullImage {
+                    key,
+                    cached_only,
+                    image: full_image(&root, key),
+                },
+                _ => continue,
             };
-            let update = Update::Image(key, thumbnail(&root, key, original));
             if outgoing.send(update).is_err() {
                 break;
             }
@@ -8212,6 +8245,8 @@ fn online_worker(
     });
     let attachment_cancellations: Arc<Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    // Download of the photo open in the viewer.
+    let mut viewer_fetch: Option<tokio::task::JoinHandle<()>> = None;
     for request in requests {
         let request = match request {
             Request::CancelAttachments { job_id } => {
@@ -10076,20 +10111,44 @@ fn online_worker(
                     sink.publish(Update::Image(key, image));
                 });
             }
-            Request::FullImage(key) => {
+            Request::FullImage { key, cached_only } => {
+                let root = profile.media.clone();
+                let sink = sink.clone();
+                let telegram = telegram.clone();
+                let task = runtime.spawn(async move {
+                    if !cached_only {
+                        // A failure leaves no file, so the decode answers `None`.
+                        let _ = tokio::time::timeout(
+                            PHOTO_FETCH_TIMEOUT,
+                            online::message_photo_full(&telegram, key.0, key.1, None),
+                        )
+                        .await;
+                    }
+                    let image = tokio::task::spawn_blocking(move || full_image(&root, key))
+                        .await
+                        .ok()
+                        .flatten();
+                    sink.publish(Update::FullImage { key, cached_only, image });
+                });
+                // The viewer moved on: stop downloading the photo it left.
+                if !cached_only && let Some(left) = viewer_fetch.replace(task) {
+                    left.abort();
+                }
+            }
+            Request::PrefetchPhoto { key, limit } => {
                 let sink = sink.clone();
                 let telegram = telegram.clone();
                 runtime.spawn(async move {
-                    let image = match online::message_photo_full(&telegram, key.0, key.1).await {
-                        Ok(path) => tokio::task::spawn_blocking(move || {
-                            decode_photo(Path::new(&path), FULL_PHOTO_SIDE, 256 * 1024 * 1024)
-                        })
-                        .await
-                        .ok()
-                        .flatten(),
-                        Err(_) => None,
+                    let result = tokio::time::timeout(
+                        PHOTO_FETCH_TIMEOUT,
+                        online::message_photo_full(&telegram, key.0, key.1, Some(limit)),
+                    )
+                    .await;
+                    let wait = match result {
+                        Ok(Err(error)) => error.wait_seconds,
+                        _ => None,
                     };
-                    sink.publish(Update::FullImage(key, image));
+                    sink.publish(Update::PhotoPrefetched(key, wait));
                 });
             }
             Request::PreviewImage(key) => {
@@ -10776,6 +10835,12 @@ fn thumbnail(root: &Path, (peer, id): MediaKey, original: bool) -> Option<ColorI
 /// Longest side the media viewer decodes a full-size photo at.
 const FULL_PHOTO_SIDE: (u32, u32) = (4096, 4096);
 
+/// The full-size photo of a message, when it is in the disk cache.
+fn full_image(root: &Path, (peer, id): MediaKey) -> Option<ColorImage> {
+    let path = online::photo_full_path(root, peer, id);
+    decode_photo(&path, FULL_PHOTO_SIDE, 256 * 1024 * 1024)
+}
+
 /// Reads and decodes a cached picture, downscaled to fit `fit` (never up).
 fn decode_photo(path: &Path, fit: (u32, u32), max_alloc: u64) -> Option<ColorImage> {
     if !path.metadata().is_ok_and(|meta| meta.len() <= 24 * 1024 * 1024) {
@@ -10790,8 +10855,12 @@ fn decode_photo(path: &Path, fit: (u32, u32), max_alloc: u64) -> Option<ColorIma
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(max_alloc);
     reader.limits(limits);
-    let image = reader.decode().ok()?;
-    Some(color_image(image.thumbnail(fit.0, fit.1).into_rgba8()))
+    let mut image = reader.decode().ok()?;
+    // `thumbnail` also enlarges, which cost more than the decode itself.
+    if image.width() > fit.0 || image.height() > fit.1 {
+        image = image.thumbnail(fit.0, fit.1);
+    }
+    Some(color_image(image.into_rgba8()))
 }
 
 /// True when the file starts with a GIF signature (`GIF87a`/`GIF89a`).
@@ -11390,6 +11459,16 @@ fn paint_transcript_panel(ui: &Ui, bubble: Rect, text: &str, loading: bool) -> R
     );
     painter.galley(rect.min + vec2(10.0, 8.0), galley, color);
     rect
+}
+
+/// A full-size photo of the media viewer.
+struct ViewerPhoto {
+    key: MediaKey,
+    asked: Instant,
+    /// Asked for as a neighbour, from disk only: a miss is not a failure.
+    cached_only: bool,
+    /// `None` until the worker answers, then the texture or a miss.
+    result: Option<Option<TextureHandle>>,
 }
 
 struct Pictures {
@@ -14870,9 +14949,14 @@ pub struct CacheChat {
     /// Timestamp used for the short lightbox entrance and exit fade.
     viewer_transition_at: Option<Instant>,
     viewer_closing_at: Option<Instant>,
-    /// Full-resolution texture of the open viewer photo (`None` until it
-    /// downloads); dropped when the viewer closes or moves on.
-    viewer_full: Option<(MediaKey, Option<TextureHandle>)>,
+    /// Full-size photos of the open viewer: the one on screen and its two
+    /// neighbours, dropped when the viewer closes or moves on.
+    viewer_full: Vec<ViewerPhoto>,
+    /// Photos already sent for background download this session, how many
+    /// are in flight, and until when a flood wait holds the next ones.
+    photo_prefetched: HashSet<MediaKey>,
+    photo_prefetch_inflight: usize,
+    photo_prefetch_hold: Option<Instant>,
     media_viewer_transform: MediaViewerTransform,
     /// Last pointer position and when it moved, driving the lightbox
     /// controls auto-hide (tdesktop's media viewer).
@@ -16190,7 +16274,10 @@ impl CacheChat {
             viewer_gallery: None,
             viewer_transition_at: None,
             viewer_closing_at: None,
-            viewer_full: None,
+            viewer_full: Vec::new(),
+            photo_prefetched: HashSet::new(),
+            photo_prefetch_inflight: 0,
+            photo_prefetch_hold: None,
             media_viewer_transform: MediaViewerTransform::default(),
             viewer_last_motion: None,
             viewer_info_open: false,
@@ -21186,6 +21273,7 @@ impl CacheChat {
                     self.media_cache_breakdown = Some(rustgram_core::media::CacheUsage::default());
                     self.media_cache_loading = false;
                     self.media_cache_clearing = false;
+                    self.photo_prefetched.clear();
                     self.notify(format!(
                         "Media cache cleared · {} remaining",
                         format_cache_size(size)
@@ -21791,14 +21879,28 @@ impl CacheChat {
                 }
                 Update::Image(key, image) => self.pictures.finish(ctx, key, image),
                 Update::PreviewImage(key, image) => self.previews.finish(ctx, key, image),
-                Update::FullImage(key, image) => {
-                    if let Some((wanted, texture)) = &mut self.viewer_full
-                        && *wanted == key
+                Update::FullImage { key, cached_only, image } => {
+                    // A disk miss must not pass for the answer of the download.
+                    if let Some(photo) = self.viewer_full.iter_mut().find(|photo| {
+                        photo.key == key && (image.is_some() || photo.cached_only == cached_only)
+                    }) && !matches!(photo.result, Some(Some(_)))
                     {
-                        *texture = image.map(|image| {
+                        photo.result = Some(image.map(|image| {
                             ctx.load_texture("foto do visualizador", image, TextureOptions::LINEAR)
-                        });
+                        }));
                     }
+                }
+                Update::PhotoPrefetched(key, wait) => {
+                    self.photo_prefetch_inflight = self.photo_prefetch_inflight.saturating_sub(1);
+                    if let Some(wait) = wait {
+                        self.photo_prefetched.remove(&key);
+                        self.photo_prefetch_hold =
+                            Some(Instant::now() + Duration::from_secs(u64::from(wait)));
+                    }
+                    // Now on disk: let the viewer decode the neighbour it missed.
+                    self.viewer_full.retain(|photo| {
+                        photo.key != key || !photo.cached_only || !matches!(photo.result, Some(None))
+                    });
                 }
                 Update::DownloadProgress(key, received) => {
                     if let Some(received) = received {
@@ -30077,10 +30179,77 @@ impl CacheChat {
             {
                 self.silence_viewer_clip(key);
             }
-            self.viewer_transition_at = None;
             self.viewer_closing_at = None;
             self.media_viewer_transform.key = None;
             self.media_viewer = Some(destination);
+        }
+    }
+
+    /// Asks for the full-size photo on screen, then has its neighbours decoded
+    /// from disk and downloaded in the background, so a step to either side
+    /// starts in full quality.
+    fn load_viewer_photos(&mut self, key: MediaKey, nearby: &[MediaKey]) {
+        // The worker drops the download of a photo the viewer left.
+        self.viewer_full.retain(|photo| {
+            nearby.contains(&photo.key)
+                && (photo.key == key || photo.cached_only || matches!(photo.result, Some(Some(_))))
+        });
+        let ahead = self.power_saving.allows_prefetch(self.window_state);
+        for &near in nearby {
+            let cached_only = near != key;
+            if cached_only && !ahead {
+                continue;
+            }
+            let known = self.viewer_full.iter().position(|photo| photo.key == near);
+            if let Some(index) = known {
+                let photo = &self.viewer_full[index];
+                if cached_only || !photo.cached_only || !matches!(photo.result, Some(None)) {
+                    continue;
+                }
+                // It was not on disk as a neighbour: download it now.
+                self.viewer_full.remove(index);
+            }
+            let sent = self.request.send(Request::FullImage { key: near, cached_only }).is_ok();
+            self.viewer_full.push(ViewerPhoto {
+                key: near,
+                asked: Instant::now(),
+                cached_only,
+                result: (!sent).then_some(None),
+            });
+        }
+        self.prefetch_photos(nearby.iter().copied().filter(|near| *near != key));
+    }
+
+    /// Downloads full-size photos to the disk cache before they are opened.
+    /// Only the photos passed now are considered, so leaving the chat or
+    /// scrolling on drops whatever was not started.
+    fn prefetch_photos(&mut self, photos: impl Iterator<Item = MediaKey>) {
+        if !self.connected
+            || !self.auto_download.photos
+            || !self.power_saving.allows_prefetch(self.window_state)
+            // Messages, thumbnails and the opened photo come first.
+            || self.pending
+            || !self.pictures.pending.is_empty()
+            || self.viewer_full.iter().any(|photo| !photo.cached_only && photo.result.is_none())
+            || self.photo_prefetch_hold.is_some_and(|until| Instant::now() < until)
+            || self.prefetch_usage.is_some_and(|(_, usage)| !prefetch_cache_ok(usage))
+        {
+            return;
+        }
+        let limit = match self.auto_download.limit_mb {
+            0 => u64::MAX,
+            megabytes => u64::from(megabytes) * 1_000_000,
+        };
+        for key in photos {
+            if self.photo_prefetch_inflight >= PHOTO_PREFETCH_IN_FLIGHT {
+                break;
+            }
+            if !self.photo_prefetched.contains(&key)
+                && self.request.send(Request::PrefetchPhoto { key, limit }).is_ok()
+            {
+                self.photo_prefetched.insert(key);
+                self.photo_prefetch_inflight += 1;
+            }
         }
     }
 
@@ -30101,14 +30270,15 @@ impl CacheChat {
             .max(0.0);
         let Some(key) = self.media_viewer else {
             self.viewer_gallery = None;
-            self.viewer_full = None;
+            self.viewer_full.clear();
             self.viewer_transition_at = None;
             self.viewer_closing_at = None;
             return;
         };
         let closing = self.viewer_closing_at.is_some();
         let now = Instant::now();
-        if self.viewer_transition_at.is_none() {
+        let opening = self.viewer_transition_at.is_none();
+        if opening {
             self.viewer_transition_at = Some(now);
         }
         let mut transition_alpha = self
@@ -30125,7 +30295,7 @@ impl CacheChat {
             transition_alpha *= 1.0 - crate::motion::ease(progress);
             if progress >= 1.0 {
                 self.media_viewer = None;
-                self.viewer_full = None;
+                self.viewer_full.clear();
                 self.viewer_transition_at = None;
                 self.viewer_closing_at = None;
                 self.media_viewer_transform.reset(None);
@@ -30157,6 +30327,17 @@ impl CacheChat {
             .and_then(|(source, _)| self.media_count_for(source.0, source.1))
             .map_or(0, |total| usize::try_from(total).unwrap_or(0).saturating_sub(media.len()));
         let gallery_source = gallery.map(|(source, _)| source);
+        // The photo on screen first, then the ones a step away.
+        let nearby: Vec<MediaKey> = media
+            .iter()
+            .position(|media_key| *media_key == key)
+            .into_iter()
+            .flat_map(|at| [Some(at), at.checked_add(1), at.checked_sub(1)])
+            .filter_map(|at| media.get(at?).copied())
+            .filter(|near| {
+                source.iter().any(|row| (row.peer_id, row.id) == *near && row.kind == "photo")
+            })
+            .collect();
         drop(source);
         let Some(position) = media.iter().position(|media_key| *media_key == key) else {
             self.close_media_viewer();
@@ -30175,18 +30356,32 @@ impl CacheChat {
         };
         #[allow(unused_mut)]
         let mut image = self.pictures.get(&self.request, &row).cloned();
-        // The bubble thumbnail shows at once; the full photo replaces it
-        // when downloaded.
-        if row.kind == "photo" {
-            if self.viewer_full.as_ref().is_none_or(|(wanted, _)| *wanted != key) {
-                self.viewer_full = Some((key, None));
-                let _ = self.request.send(Request::FullImage(key));
+        if !closing {
+            self.load_viewer_photos(key, &nearby);
+        }
+        // A photo opens in full quality. While it loads its size is already
+        // final: nothing is drawn for the moment a disk read takes, then the
+        // thumbnail, dimmed under a spinner. A failure leaves the thumbnail.
+        let mut loading = false;
+        let mut held = false;
+        if let Some(photo) = self.viewer_full.iter().find(|photo| photo.key == key) {
+            match &photo.result {
+                Some(Some(full)) => image = Some(full.clone()),
+                Some(None) if photo.cached_only => loading = true,
+                Some(None) => {}
+                None => {
+                    loading = true;
+                    let left = VIEWER_DECODE_HOLD.saturating_sub(photo.asked.elapsed());
+                    held = !left.is_zero();
+                    if held {
+                        ctx.request_repaint_after(left);
+                    }
+                }
             }
-            if let Some((_, Some(full))) = &self.viewer_full {
-                image = Some(full.clone());
-            }
-        } else {
-            self.viewer_full = None;
+        }
+        if held && opening {
+            self.viewer_transition_at = None;
+            return;
         }
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let video_viewer = row.playable && matches!(row.kind.as_str(), "video" | "round");
@@ -30572,9 +30767,13 @@ impl CacheChat {
                 // fit the window; zoom multiplies that.
                 let area = screen;
                 let quarter_turns = rotation % 4;
+                let known_size = row.image_w > 0 && row.image_h > 0;
                 let natural = image.as_ref().map(|image| {
                     let texture = image.size_vec2().max(vec2(1.0, 1.0));
-                    let natural = if row.image_w > 0 {
+                    let natural = if row.kind == "photo" && known_size {
+                        // The same for the thumbnail and the full photo.
+                        vec2(row.image_w as f32, row.image_h as f32)
+                    } else if row.image_w > 0 {
                         texture * (row.image_w as f32 / texture.x)
                     } else {
                         texture
@@ -30645,6 +30844,7 @@ impl CacheChat {
                     };
                     let mut mesh = egui::Mesh::default();
                     mesh.texture_id = image.id();
+                    let tint = if loading { Color32::from_gray(110) } else { Color32::WHITE };
                     for &(dx, dy, u, v) in &[
                         (-half_w, -half_h, 0.0, 0.0),
                         (half_w, -half_h, 1.0, 0.0),
@@ -30654,11 +30854,14 @@ impl CacheChat {
                         mesh.vertices.push(egui::epaint::Vertex {
                             pos: center + vec2(dx * cos - dy * sin, dx * sin + dy * cos),
                             uv: pos2(if flipped { 1.0 - u } else { u }, v),
-                            color: Color32::WHITE,
+                            color: tint,
                         });
                     }
                     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-                    painter.add(mesh);
+                    // Of unknown size, the thumbnail would jump when replaced.
+                    if !loading || (!held && known_size) {
+                        painter.add(mesh);
+                    }
                     if response.dragged() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     } else if response.hovered() && overflow != egui::Vec2::ZERO {
@@ -30682,13 +30885,19 @@ impl CacheChat {
                         appearance::themed_font(ui.ctx(), appearance::STYLE_BODY),
                         viewer_fg,
                     );
-                } else {
+                } else if !loading {
                     painter.text(
                         area.center(),
                         Align2::CENTER_CENTER,
                         "Carregando mídia do histórico local…",
                         appearance::themed_font(ui.ctx(), appearance::STYLE_BODY),
                         viewer_fg,
+                    );
+                }
+                if loading && !held {
+                    egui::Spinner::new().color(viewer_fg).paint_at(
+                        ui,
+                        Rect::from_center_size(area.center(), egui::Vec2::splat(40.0)),
                     );
                 }
 
@@ -42683,6 +42892,19 @@ impl CacheChat {
                 }
                 self.animate(ui.ctx(), visible_rows.start..animation_end);
             }
+            if self.media_viewer.is_none() {
+                // Albums are laid out as one row: include their other photos.
+                let end = visible_rows
+                    .clone()
+                    .map(|index| album_end(&self.history, index))
+                    .fold(visible_rows.end, usize::max);
+                let photos: Vec<MediaKey> = self.history[visible_rows.start..end]
+                    .iter()
+                    .filter(|row| row.kind == "photo" && !row.send_state.is_transient())
+                    .map(|row| (row.peer_id, row.id))
+                    .collect();
+                self.prefetch_photos(photos.into_iter());
+            }
             let selection_active = self.selection_active();
             let mut interaction_targets = Vec::new();
             for layout_index in visible_rows {
@@ -45712,7 +45934,10 @@ impl eframe::App for CacheChat {
             self.window_hidden
         };
         self.update_window_power_state(ctx, focused, minimized, hidden);
-        match (self.media_viewer.is_some(), self.viewer_fullscreen_restore) {
+        // Not before the viewer paints: it waits for the photo to be decoded.
+        let viewer_shown = self.media_viewer.is_some()
+            && (self.viewer_transition_at.is_some() || self.viewer_fullscreen_restore.is_some());
+        match (viewer_shown, self.viewer_fullscreen_restore) {
             (true, None) => {
                 let was = ctx.input(|input| input.viewport().fullscreen).unwrap_or(false);
                 if !was {
@@ -53827,6 +54052,13 @@ mod info_media_page_tests {
         ]);
         assert_eq!(app.media_viewer, Some((peer, 5020)));
         assert!(app.history.iter().all(|row| row.id != 5020));
+        // The viewer waits for the photo before it paints, and egui draws
+        // its area invisibly the first time, to measure it.
+        updates
+            .send(Update::FullImage { key: (peer, 5020), cached_only: false, image: None })
+            .unwrap();
+        app.receive(&ctx);
+        viewer_frame(&ctx, &mut app, &mut time, peer, tab, vec![]);
         (ctx, app, requests, updates, peer, tab, time)
     }
 
