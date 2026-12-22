@@ -12026,7 +12026,7 @@ fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
             "settings-nav-chat",
             Icon::AllChats,
             "Chat Settings",
-            "chat settings theme light dark system telegram themes wallpaper interface scale message text size tema claro escuro sistema papel de parede escala",
+            "chat settings telegram themes wallpaper interface scale message text size tema temas papel de parede escala",
         ),
         ("stickers", Icon::Sticker, "Stickers and Emoji", "stickers large emoji emojis grandes figurinhas pacotes coleções"),
         (
@@ -12063,7 +12063,7 @@ fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
 
 fn rustgram_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static str)] {
     &[
-        ("themes", Icon::Wallpaper, "Themes", "theme rustgram omarchy high contrast tema temas alto contraste conversa"),
+        ("themes", Icon::Wallpaper, "Themes", "theme rustgram omarchy light dark system high contrast tema temas claro escuro sistema alto contraste conversa"),
         ("appearance", Icon::AllChats, "Appearance", "visual v2 v1 layout message alignment incoming outgoing left right alinhamento esquerda direita mensagens"),
         ("performance", Icon::Animations, "Performance and diagnostics", "texturas textura memória cache texture repaint diagnóstico"),
         ("mcp", Icon::Bot, "MCP · Telegram", "mcp integrations servidor integrações permissões escopo ferramentas"),
@@ -12275,14 +12275,25 @@ fn settings_text(source: &str, language: &str) -> String {
         "Hint" => "Dica",
         "A password reset requested from another device takes effect on" => "Uma redefinição de senha pedida em outro dispositivo vale a partir de",
         "Theme" => "Tema",
+        "Telegram light" => "Telegram claro",
+        "Telegram dark" => "Telegram escuro",
+        "Rustgram dark" => "Rustgram escuro",
+        "Rustgram light" => "Rustgram claro",
+        "Rustgram system" => "Rustgram sistema",
+        "A Rustgram theme is active. Choosing one here replaces it." => "Um tema do Rustgram está ativo. Escolher um aqui o substitui.",
+        "A Telegram theme is active. Choosing one here replaces it." => "Um tema do Telegram está ativo. Escolher um aqui o substitui.",
+        "To go back to the Rustgram themes, open Rustgram → Themes." => "Para voltar aos temas do Rustgram, abra Rustgram → Temas.",
+        "How are you?" => "Tudo bem?",
+        "See you there" => "Até lá",
+        "Photo" => "Foto",
+        "Message" => "Mensagem",
+        "What do you think of this theme?" => "O que achou deste tema?",
+        "I like these colors!" => "Gostei das cores!",
         "Themes" => "Temas",
-        "System" => "Sistema",
         "Default" => "Padrão",
         "No theme" => "Sem tema",
-        "The Omarchy theme is active. Choosing one here replaces it." => "O tema Omarchy está ativo. Escolher um aqui o substitui.",
         "Both of you see this theme in Telegram." => "Você e a outra pessoa veem este tema no Telegram.",
         "Follows your desktop colors, including light and dark." => "Segue as cores do seu desktop, inclusive claro e escuro.",
-        "Light, dark or system is chosen in Settings → Chat Settings." => "Claro, escuro ou sistema: escolha em Configurações → Configurações de conversa.",
         "Strengthens text colors in any theme." => "Reforça as cores do texto em qualquer tema.",
         "Only in this conversation" => "Só nesta conversa",
         "Changes this device only. Nobody else sees it." => "Muda só neste dispositivo. Ninguém mais vê.",
@@ -15421,10 +15432,18 @@ impl CacheChat {
         }).flatten();
         let follow_system_theme = preferences.follow_system_theme && live;
         let system_theme_mode = follow_system_theme.then(|| crate::system_theme::mode(ctx.system_theme())).flatten();
-        if !follow_omarchy && let Some(night) = system_theme_mode {
+        let telegram_theme = preferences.account_telegram_theme_id.as_deref() == Some(theme_settings_ui::TELEGRAM_BUILTIN);
+        if !follow_omarchy && (telegram_theme || system_theme_mode.is_some()) {
+            let night = system_theme_mode.unwrap_or(preferences.night_mode);
             crate::theme::set_night(ctx, night);
-            let mut themed = crate::theme::resolve_theme(night, preferences.visual_v2);
+            let mut themed = crate::theme::current(ctx);
+            if telegram_theme {
+                let scale = themed.metrics.interface_scale;
+                themed = crate::telegram_palettes::resolve(night, preferences.visual_v2);
+                themed.metrics.interface_scale = scale;
+            }
             if preferences.high_contrast { themed = crate::theme::high_contrast(themed); }
+            crate::theme::update(ctx, |theme| *theme = themed);
             crate::theme::apply(ctx, themed);
         }
         let interface_scale = interface_scale_preference
@@ -39341,7 +39360,12 @@ impl CacheChat {
         });
         let night = selected_settings.map(|settings| settings.dark).unwrap_or(fallback_night);
         crate::theme::set_night(ctx, night);
-        let mut manual = crate::theme::resolve_theme(night, self.visual_v2);
+        // Telegram's accents are tuned for Telegram's palettes.
+        let mut manual = if selected_settings.is_some() {
+            crate::telegram_palettes::resolve(night, self.visual_v2)
+        } else {
+            self.base_theme(night)
+        };
         manual.metrics.interface_scale = scale;
         if let Some(settings) = selected_settings {
             manual = apply_telegram_theme_settings(manual, settings);
@@ -53185,6 +53209,7 @@ mod attachment_caption_tests {
         }
 
         fn click_label(&mut self, label: &str) {
+            self.settle_previews();
             let pos = self
                 .texts
                 .iter()

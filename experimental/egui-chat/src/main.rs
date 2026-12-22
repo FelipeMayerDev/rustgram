@@ -35,6 +35,7 @@ mod voice_call_ui;
 mod rich_text;
 mod sticker_anim;
 mod system_theme;
+mod telegram_palettes;
 mod theme_sync;
 mod webm_decode;
 #[path = "../../../native/src/voice_recording.rs"]

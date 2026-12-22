@@ -1377,6 +1377,8 @@ pub fn apply(ctx: &Context, theme: Theme) {
         visuals.widgets.noninteractive.fg_stroke = base.widgets.noninteractive.fg_stroke;
         visuals.widgets.inactive.fg_stroke = base.widgets.inactive.fg_stroke;
         visuals.widgets.hovered.fg_stroke = base.widgets.hovered.fg_stroke;
+        // egui paints every `strong()` label with the pressed-widget color.
+        visuals.widgets.active.fg_stroke.color = theme.colors.window_fg;
         visuals.widgets.open.bg_fill = base.widgets.open.bg_fill;
         visuals.widgets.open.weak_bg_fill = base.widgets.open.weak_bg_fill;
         visuals.widgets.open.fg_stroke = base.widgets.open.fg_stroke;
@@ -1795,6 +1797,22 @@ mod tests {
         assert_eq!(restored.colors.window_bg, Color32::from_rgb(12, 34, 56));
         assert_eq!(restored.metrics.dialog_row_height, 61.0);
         assert_eq!(restored.typography.message, 19.0);
+    }
+
+    #[test]
+    fn strong_labels_stay_readable_in_every_theme() {
+        let ctx = Context::default();
+        for visual_v2 in [false, true] {
+            set_visual_v2(&ctx, visual_v2);
+            for night in [false, true] {
+                for theme in [resolve_theme(night, visual_v2), crate::telegram_palettes::resolve(night, visual_v2)] {
+                    set_night(&ctx, night);
+                    apply(&ctx, theme);
+                    let strong = ctx.global_style().visuals.strong_text_color();
+                    assert!(contrast(strong, theme.colors.window_bg) >= 7.0, "night={night} v2={visual_v2}: {strong:?}");
+                }
+            }
+        }
     }
 
     #[test]

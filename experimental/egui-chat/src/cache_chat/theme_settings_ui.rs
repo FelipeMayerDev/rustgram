@@ -4,6 +4,9 @@
 use super::*;
 use crate::theme::Theme;
 
+/// Stored theme id of Telegram's built-in light/dark pair; `night_mode` picks the side.
+pub(super) const TELEGRAM_BUILTIN: &str = "telegram";
+
 /// A miniature chat painted with `themes` side by side, its name below.
 /// `System` passes both palettes; every other card passes one.
 fn theme_card(ui: &mut Ui, width: f32, label: &str, selected: bool, themes: &[Theme]) -> egui::Response {
@@ -22,7 +25,9 @@ fn theme_card(ui: &mut Ui, width: f32, label: &str, selected: bool, themes: &[Th
         let c = theme.colors;
         p.rect_filled(preview, 9, c.history_bg);
         let bubble = vec2(preview.width() * 0.52, 14.0);
-        p.rect_filled(Rect::from_min_size(preview.min + vec2(8.0, 9.0), bubble), 6, c.msg_in_bg);
+        let incoming = Rect::from_min_size(preview.min + vec2(8.0, 9.0), bubble);
+        p.rect_filled(incoming, 6, c.msg_in_bg);
+        if c.msg_in_bg == c.history_bg { p.rect_stroke(incoming, 6, egui::Stroke::new(1.0, c.border), egui::StrokeKind::Inside); }
         let out = Rect::from_min_size(pos2(preview.right() - 8.0 - bubble.x, preview.top() + 29.0), bubble);
         p.rect_filled(out, 6, c.msg_out_bg);
         p.circle_filled(pos2(preview.left() + 15.0, out.center().y), 5.0, c.window_active_text_fg);
@@ -50,7 +55,84 @@ fn theme_card(ui: &mut Ui, width: f32, label: &str, selected: bool, themes: &[Th
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
     let galley = ui.painter().layout_job(job);
     ui.painter().galley(pos2(rect.center().x - galley.size().x * 0.5, rect.top() + 63.0), galley, color);
+    // Keyboard focus previews too, not just the pointer.
+    if response.hovered() || response.has_focus() {
+        hover_preview(ui, preview, themes);
+    }
     response
+}
+
+/// A larger sample chat floating beside the hovered card. It never takes
+/// input and changes nothing until the card is clicked.
+fn hover_preview(ui: &Ui, card: Rect, themes: &[Theme]) {
+    let ctx = ui.ctx();
+    let size = vec2(320.0, 208.0);
+    let screen = ctx.content_rect();
+    let below = card.bottom() + 28.0;
+    let y = if below + size.y <= screen.bottom() - 8.0 { below } else { card.top() - 10.0 - size.y };
+    let x = (card.center().x - size.x * 0.5).clamp(screen.left() + 8.0, (screen.right() - size.x - 8.0).max(screen.left() + 8.0));
+    egui::Area::new(egui::Id::unique("theme-hover-preview"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(pos2(x, y.max(screen.top() + 8.0)))
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let border = crate::theme::current(ui.ctx()).colors.window_active_text_fg;
+            for (index, theme) in themes.iter().enumerate() {
+                let part = size.x / themes.len() as f32;
+                let clip = Rect::from_min_size(rect.min + vec2(part * index as f32, 0.0), vec2(part, size.y));
+                sample_chat(&ui.painter().with_clip_rect(clip), rect, theme);
+            }
+            ui.painter().rect_stroke(rect, 10, egui::Stroke::new(1.5, border), egui::StrokeKind::Outside);
+        });
+}
+
+fn sample_chat(p: &egui::Painter, rect: Rect, theme: &Theme) {
+    let c = theme.colors;
+    let font = egui::FontId::proportional(12.0);
+    let small = egui::FontId::proportional(10.0);
+    let text = |source: &str| settings_text(source, "");
+    p.rect_filled(rect, 10, c.history_bg);
+    // Chat list.
+    let list = Rect::from_min_size(rect.min, vec2(104.0, rect.height()));
+    p.rect_filled(list, egui::CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 }, c.window_bg);
+    for (row, (name, preview)) in [("Ana", "How are you?"), ("Bia", "See you there"), ("Leo", "Photo")].into_iter().enumerate() {
+        let area = Rect::from_min_size(list.min + vec2(0.0, 8.0 + 44.0 * row as f32), vec2(list.width(), 40.0));
+        let active = row == 0;
+        if active { p.rect_filled(area, 0, c.dialogs_bg_active); }
+        p.circle_filled(area.left_center() + vec2(18.0, 0.0), 11.0, c.peer_name_fg[row]);
+        let name_color = if active { c.window_fg_active } else { c.dialogs_name_fg };
+        let text_color = if active { c.window_fg_active } else { c.dialogs_text_fg };
+        let left = area.left() + 34.0;
+        p.text(pos2(left, area.top() + 13.0), Align2::LEFT_CENTER, name, font.clone(), name_color);
+        let list_clip = p.with_clip_rect(p.clip_rect().intersect(area));
+        list_clip.text(pos2(left, area.top() + 27.0), Align2::LEFT_CENTER, text(preview), small.clone(), text_color);
+        if row == 1 {
+            let badge = pos2(area.right() - 12.0, area.top() + 13.0);
+            p.circle_filled(badge, 7.0, c.dialogs_unread_bg);
+            p.text(badge, Align2::CENTER_CENTER, "3", small.clone(), c.dialogs_unread_fg);
+        }
+    }
+    // Messages.
+    let chat = Rect::from_min_max(pos2(list.right(), rect.top()), rect.max);
+    let bubble = |source: &str, top: f32, outgoing: bool, bg: Color32, fg: Color32| {
+        let galley = p.layout(text(source), font.clone(), fg, chat.width() - 60.0);
+        let size = galley.size() + vec2(18.0, 12.0);
+        let x = if outgoing { chat.right() - 10.0 - size.x } else { chat.left() + 10.0 };
+        let area = Rect::from_min_size(pos2(x, chat.top() + top), size);
+        p.rect_filled(area, 9, bg);
+        // White bubbles on a white history would vanish without an edge.
+        if bg == c.history_bg { p.rect_stroke(area, 9, egui::Stroke::new(1.0, c.border), egui::StrokeKind::Inside); }
+        p.galley(pos2(x + 9.0, chat.top() + top + 6.0), galley, fg);
+    };
+    bubble("What do you think of this theme?", 12.0, false, c.msg_in_bg, c.history_text_in_fg);
+    bubble("I like these colors!", 60.0, true, c.msg_out_bg, c.history_text_out_fg);
+    bubble("telegram.org", 96.0, false, c.msg_in_bg, c.history_link_in_fg);
+    // Composer.
+    let composer = Rect::from_min_max(pos2(chat.left(), chat.bottom() - 36.0), chat.max);
+    p.rect_filled(composer, egui::CornerRadius { se: 10, ..egui::CornerRadius::ZERO }, c.window_bg);
+    p.text(composer.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, text("Message"), font, c.placeholder_fg);
+    p.circle_filled(composer.right_center() - vec2(20.0, 0.0), 11.0, c.active_button_bg);
 }
 
 /// Lays cards out three per row and returns the clicked index.
@@ -88,7 +170,7 @@ impl CacheChat {
     fn catalog_preview(&self, shared: &rustgram_core::themes::SharedTelegramTheme) -> Theme {
         let night = self.night_mode;
         let settings = shared.settings.iter().find(|s| s.dark == night).or_else(|| shared.settings.first());
-        let base = crate::theme::resolve_theme(settings.map_or(night, |s| s.dark), self.visual_v2);
+        let base = crate::telegram_palettes::resolve(settings.map_or(night, |s| s.dark), self.visual_v2);
         settings.map_or(base, |s| apply_telegram_theme_settings(base, s))
     }
 
@@ -96,7 +178,7 @@ impl CacheChat {
     fn chat_catalog_cards(&self, peer: i64) -> (Vec<Option<rustgram_core::themes::SharedTelegramTheme>>, Vec<(String, bool, Vec<Theme>)>) {
         let current = self.chat_telegram_theme_ids.get(&peer);
         let mut entries = vec![None];
-        let mut cards = vec![(self.theme_text("No theme"), current.is_none(), vec![crate::theme::resolve_theme(self.night_mode, self.visual_v2)])];
+        let mut cards = vec![(self.theme_text("No theme"), current.is_none(), vec![self.base_theme(self.night_mode)])];
         for shared in self.telegram_themes.iter().filter(|theme| theme.for_chat) {
             let label = if shared.emoticon.is_empty() { shared.title.clone() } else { shared.emoticon.clone() };
             cards.push((label, current == Some(&shared.id), vec![self.catalog_preview(shared)]));
@@ -120,51 +202,32 @@ impl CacheChat {
         }
     }
 
-    /// Settings → Chat Settings: light, dark or system, plus Telegram's themes.
+    /// Settings → Chat Settings: only the themes that come from Telegram.
     pub(super) fn telegram_theme_settings(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let v2 = self.visual_v2;
-        let (light, dark) = (crate::theme::resolve_theme(false, v2), crate::theme::resolve_theme(true, v2));
-        let note = if self.follow_omarchy {
-            self.theme_text("The Omarchy theme is active. Choosing one here replaces it.")
+        let account: Vec<_> = self.telegram_themes.iter().filter(|theme| !theme.for_chat).cloned().collect();
+        let current = self.account_telegram_theme_id.clone().filter(|_| !self.follow_omarchy);
+        let note = if current.is_none() {
+            self.theme_text("A Rustgram theme is active. Choosing one here replaces it.")
         } else {
-            String::new()
+            self.theme_text("To go back to the Rustgram themes, open Rustgram → Themes.")
         };
-        section_title(ui, self.theme_text("Theme"), note);
-        let manual = !self.follow_omarchy && !self.follow_system_theme;
-        let cards = [
-            (self.theme_text("Light"), manual && !self.night_mode, vec![light]),
-            (self.theme_text("Dark"), manual && self.night_mode, vec![dark]),
-            (self.theme_text("System"), !self.follow_omarchy && self.follow_system_theme, vec![light, dark]),
+        section_title(ui, self.theme_text("Telegram themes"), note);
+        let builtin = current.as_deref() == Some(TELEGRAM_BUILTIN);
+        let night = crate::theme::night(ctx);
+        let mut cards = vec![
+            (self.theme_text("Telegram light"), builtin && !night, vec![crate::telegram_palettes::resolve(false, self.visual_v2)]),
+            (self.theme_text("Telegram dark"), builtin && night, vec![crate::telegram_palettes::resolve(true, self.visual_v2)]),
         ];
+        cards.extend(account.iter().map(|shared| {
+            let label = if shared.title.is_empty() { shared.emoticon.clone() } else { shared.title.clone() };
+            (label, current.as_ref() == Some(&shared.id), vec![self.catalog_preview(shared)])
+        }));
         match theme_cards(ui, &cards) {
-            Some(2) => self.set_follow_system_theme(ctx, true),
-            Some(index) => self.set_night_mode(ctx, index == 1),
+            Some(index @ (0 | 1)) => self.choose_theme(ctx, Some(TELEGRAM_BUILTIN), Some(index == 1)),
+            Some(index) => self.choose_theme(ctx, Some(&account[index - 2].id), Some(self.night_mode)),
             None => {}
         }
-
-        ui.add_space(14.0);
-        section_title(ui, self.theme_text("Telegram themes"), String::new());
         self.theme_catalog_status(ui);
-        let account: Vec<_> = self.telegram_themes.iter().filter(|theme| !theme.for_chat).cloned().collect();
-        if account.is_empty() {
-            if self.telegram_themes_requested && self.telegram_themes_error.is_none() {
-                ui.weak(self.theme_text("No shared themes available."));
-            }
-        } else {
-            let current = self.account_telegram_theme_id.clone().filter(|_| !self.follow_omarchy);
-            let mut cards = vec![(
-                self.theme_text("Default"),
-                !self.follow_omarchy && current.is_none(),
-                vec![crate::theme::resolve_theme(self.night_mode, v2)],
-            )];
-            cards.extend(account.iter().map(|shared| {
-                let label = if shared.title.is_empty() { shared.emoticon.clone() } else { shared.title.clone() };
-                (label, current.as_ref() == Some(&shared.id), vec![self.catalog_preview(shared)])
-            }));
-            if let Some(index) = theme_cards(ui, &cards) {
-                self.choose_account_theme(ctx, index.checked_sub(1).map(|index| account[index].id.clone()));
-            }
-        }
 
         // Telegram only supports shared themes in one-on-one chats.
         let private_peer = self.peer.filter(|peer| self.dialogs.iter().any(|row| row.id == *peer && row.kind == "user"));
@@ -185,32 +248,33 @@ impl CacheChat {
     pub(super) fn rustgram_theme_settings(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         section_title(ui, self.theme_text("Theme"), String::new());
         let v2 = self.visual_v2;
-        let base = crate::theme::resolve_theme(self.night_mode, v2);
-        let mut cards = vec![(
-            "Rustgram".to_owned(),
-            !self.follow_omarchy && self.account_telegram_theme_id.is_none(),
-            vec![base],
-        )];
+        let (light, dark) = (crate::theme::resolve_theme(false, v2), crate::theme::resolve_theme(true, v2));
+        let own = !self.follow_omarchy && self.account_telegram_theme_id.is_none();
+        let manual = own && !self.follow_system_theme;
+        let mut cards = vec![
+            (self.theme_text("Rustgram dark"), manual && self.night_mode, vec![dark]),
+            (self.theme_text("Rustgram light"), manual && !self.night_mode, vec![light]),
+            (self.theme_text("Rustgram system"), own && self.follow_system_theme, vec![light, dark]),
+        ];
         if self.follow_omarchy || self.omarchy_palette.is_some() {
-            let preview = self.omarchy_palette.as_ref().map_or(base, |palette| {
+            let preview = self.omarchy_palette.as_ref().map_or(dark, |palette| {
                 crate::omarchy::apply_to_theme(crate::theme::resolve_theme(palette.mode.is_dark(), v2), palette, v2)
             });
             cards.push(("Omarchy".to_owned(), self.follow_omarchy, vec![preview]));
         }
         match theme_cards(ui, &cards) {
-            Some(0) => self.choose_account_theme(ctx, None),
+            Some(index @ (0..=2)) => self.choose_theme(ctx, None, [Some(true), Some(false), None][index]),
             Some(_) => {
                 self.set_follow_omarchy(ctx, true);
                 self.save_now = true;
             }
             None => {}
         }
-        let note = if self.follow_omarchy {
-            "Follows your desktop colors, including light and dark."
-        } else {
-            "Light, dark or system is chosen in Settings → Chat Settings."
-        };
-        ui.weak(self.theme_text(note));
+        if self.follow_omarchy {
+            ui.weak(self.theme_text("Follows your desktop colors, including light and dark."));
+        } else if !own {
+            ui.weak(self.theme_text("A Telegram theme is active. Choosing one here replaces it."));
+        }
 
         ui.add_space(6.0);
         ui.separator();
@@ -233,34 +297,33 @@ impl CacheChat {
         section_title(ui, self.theme_text("Only in this conversation"), self.theme_text("Changes this device only. Nobody else sees it."));
         let mode = self.chat_theme_modes.get(&peer).copied();
         let cards = [
-            (self.theme_text("Default"), mode.is_none(), vec![base]),
-            (self.theme_text("Light"), mode == Some(false), vec![crate::theme::resolve_theme(false, v2)]),
-            (self.theme_text("Dark"), mode == Some(true), vec![crate::theme::resolve_theme(true, v2)]),
+            (self.theme_text("Default"), mode.is_none(), vec![self.base_theme(self.night_mode)]),
+            (self.theme_text("Light"), mode == Some(false), vec![self.base_theme(false)]),
+            (self.theme_text("Dark"), mode == Some(true), vec![self.base_theme(true)]),
         ];
         if let Some(index) = theme_cards(ui, &cards) {
             self.set_chat_theme_mode(ctx, [None, Some(false), Some(true)][index]);
             self.save_now = true;
         }
-        self.theme_catalog_status(ui);
-        let (entries, cards) = self.chat_catalog_cards(peer);
-        if entries.len() > 1 {
-            ui.add_space(8.0);
-            if let Some(index) = theme_cards(ui, &cards) {
-                let id = entries[index].as_ref().map(|theme| theme.id.clone());
-                self.set_local_telegram_theme(ctx, id.as_deref(), true);
-                self.save_now = true;
-            }
+    }
+
+    /// The palette family every conversation starts from.
+    pub(super) fn base_theme(&self, night: bool) -> Theme {
+        if self.account_telegram_theme_id.as_deref() == Some(TELEGRAM_BUILTIN) {
+            crate::telegram_palettes::resolve(night, self.visual_v2)
+        } else {
+            crate::theme::resolve_theme(night, self.visual_v2)
         }
     }
 
-    /// Selects an account-wide theme; `None` is the Rustgram default. Omarchy
-    /// is one of the choices, so picking another turns it off.
-    pub(super) fn choose_account_theme(&mut self, ctx: &egui::Context, id: Option<String>) {
-        self.set_local_telegram_theme(ctx, id.as_deref(), false);
-        if self.follow_omarchy {
-            self.set_follow_omarchy(ctx, false);
+    /// The one place a theme card lands: `id` is a Telegram theme (`None` for
+    /// Rustgram's), `night` is light/dark (`None` follows the system).
+    pub(super) fn choose_theme(&mut self, ctx: &egui::Context, id: Option<&str>, night: Option<bool>) {
+        self.account_telegram_theme_id = id.map(str::to_owned);
+        match night {
+            Some(night) => self.set_night_mode(ctx, night),
+            None => self.set_follow_system_theme(ctx, true),
         }
-        self.save_now = true;
     }
 }
 
@@ -294,9 +357,47 @@ mod tests {
         assert!(!app.follow_system_theme && crate::theme::night(&ctx), "dark replaces system");
 
         app.set_follow_omarchy(&ctx, true);
-        app.choose_account_theme(&ctx, None);
-        assert!(!app.follow_omarchy);
+        app.choose_theme(&ctx, Some(TELEGRAM_BUILTIN), Some(true));
+        assert!(!app.follow_omarchy, "Telegram replaces Omarchy");
+        assert_eq!(crate::theme::current(&ctx), crate::telegram_palettes::resolve(true, false));
+        app.set_visual_v2(&ctx, true);
+        assert_eq!(crate::theme::current(&ctx), crate::telegram_palettes::resolve(true, true), "kept across layouts");
+        app.set_night_mode(&ctx, false);
+        assert_eq!(crate::theme::current(&ctx), crate::telegram_palettes::resolve(false, true), "kept across day and night");
+        app.set_visual_v2(&ctx, false);
+
+        app.choose_theme(&ctx, None, Some(true));
         assert_eq!(crate::theme::current(&ctx), crate::theme::DEFAULT_THEME);
+    }
+
+    #[test]
+    fn hovering_a_card_previews_without_applying() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        app.language = "pt-BR".into();
+        app.open_settings_menu(true);
+        app.settings_home = false;
+        app.settings_extra_page = Some(("themes", "Themes"));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(700.0, 700.0));
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.settings_window(ui.ctx()));
+            out.textures_delta.clear();
+            out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some((t.pos, t.galley.text().to_owned())),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        for _ in 0..2 { frame(vec![]); }
+        let texts = frame(vec![]);
+        let card = texts.iter().find(|(_, text)| text == "Rustgram claro").expect("light card").0 - vec2(0.0, 30.0);
+        assert!(!texts.iter().any(|(_, text)| text == "telegram.org"));
+        frame(vec![egui::Event::PointerMoved(card)]);
+        frame(vec![]);
+        assert!(frame(vec![]).iter().any(|(_, text)| text == "telegram.org"), "preview is shown");
+        frame(vec![egui::Event::PointerMoved(pos2(2.0, 2.0))]);
+        frame(vec![]);
+        assert!(!frame(vec![]).iter().any(|(_, text)| text == "telegram.org"), "preview goes away");
+        assert!(app.night_mode && crate::theme::night(&ctx), "hover never applies the theme");
     }
 
     #[test]
@@ -322,7 +423,8 @@ mod tests {
                 }
                 let has = |label: &str| texts.iter().any(|(right, text)| text == label && *right < screen.right());
                 assert_eq!(has("Omarchy"), rustgram, "v2={v2}");
-                assert_eq!(has("Sistema"), !rustgram, "v2={v2}");
+                assert_eq!(has("Rustgram claro"), rustgram, "v2={v2}");
+                assert_eq!(has("Telegram claro"), !rustgram, "v2={v2}");
                 assert!(!texts.iter().any(|(_, text)| text == "Seguir Omarchy"));
             }
         }
