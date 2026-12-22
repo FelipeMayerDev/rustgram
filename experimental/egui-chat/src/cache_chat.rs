@@ -15324,6 +15324,16 @@ pub struct CacheChat {
     save_now: bool,
     live: bool,
     info_open: bool,
+    /// The right column (Info or Contacts) and the profile box sliding in and out.
+    side_slide: crate::motion::Slide,
+    info_modal_slide: crate::motion::Slide,
+    /// `(contacts_open, info_open)` of the last frame: only a change here
+    /// animates the column, never a window resize or a chat switch.
+    side_flags: (bool, bool),
+    /// Whether the column last held Contacts, and the profile and media page
+    /// last shown, so that they stay drawn while they leave.
+    side_contacts: bool,
+    info_shown: (Option<i64>, Option<SharedMediaTab>),
     topics_open: bool,
     shortcuts_open: bool,
     chat_menu_open: bool,
@@ -16385,6 +16395,11 @@ impl CacheChat {
             info_media_page: None,
             info_menu_anchor: None,
             info_modal: false,
+            side_slide: Default::default(),
+            info_modal_slide: Default::default(),
+            side_flags: (false, false),
+            side_contacts: false,
+            info_shown: (None, None),
             shared_media_pending: HashMap::new(),
             shared_media: HashMap::new(),
             shared_media_sequence: 0,
@@ -41561,12 +41576,43 @@ impl CacheChat {
     /// tdesktop's profile box (`Info::LayerWidget`): the info panel as a
     /// rounded layer over a dimmed window, closed by X, Esc or a click outside.
     fn info_modal_layer(&mut self, ctx: &egui::Context) {
+        let slide = self.info_modal_slide.step(ctx, self.info_modal, true);
+        if self.info_modal {
+            self.info_shown = (self.peer, self.info_media_page);
+        } else if slide <= 0.0 {
+            return;
+        }
         let colors = crate::theme::current(ctx).colors;
         let screen = ctx.content_rect();
         let size = vec2(391.0_f32.min(screen.width() - 24.0), (screen.height() - 78.0).max(200.0));
         let menu_was_open = self.info_menu_open;
-        let modal = egui::Modal::new(egui::Id::new("chat-info-layer"))
-            .frame(egui::Frame::new().fill(colors.window_bg).corner_radius(10).inner_margin(0.0))
+        let travel = (1.0 - slide) * (screen.width() + size.x) * 0.5;
+        let id = egui::Id::new("chat-info-layer");
+        let area = egui::Modal::default_area(id)
+            .anchor(Align2::CENTER_CENTER, vec2(travel, 0.0))
+            .constrain(travel <= 0.0);
+        let backdrop = Color32::from_black_alpha((100.0 * slide).round() as u8);
+        let frame = egui::Frame::new().fill(colors.window_bg).corner_radius(10).inner_margin(0.0);
+        if !self.info_modal {
+            // A plain layer: a leaving box must not block the window behind it.
+            area.interactable(false).show(ctx, |ui| {
+                ui.painter().rect_filled(screen, 0.0, backdrop);
+                // Same nesting as `Modal`, so the scroll position carries over.
+                ui.scope(|ui| frame.show(ui, |ui| {
+                    ui.set_min_size(size);
+                    ui.set_max_size(size);
+                    self.leaving_panel(ui, |app, ui| {
+                        app.info_modal = true;
+                        app.info_panel(ui);
+                    });
+                }));
+            });
+            return;
+        }
+        let modal = egui::Modal::new(id)
+            .area(area)
+            .backdrop_color(backdrop)
+            .frame(frame)
             .show(ctx, |ui| {
                 ui.set_min_size(size);
                 ui.set_max_size(size);
@@ -41582,6 +41628,53 @@ impl CacheChat {
         if !self.info_modal {
             self.info_menu_open = false;
             self.info_media_page = None;
+        }
+    }
+
+    /// Draws a closed panel on its way out: same profile, page and scroll
+    /// position, but no clicks, keys or focus, and no state change.
+    fn leaving_panel(&mut self, ui: &mut Ui, draw: impl FnOnce(&mut Self, &mut Ui)) {
+        ui.visuals_mut().disabled_alpha = 1.0;
+        ui.disable();
+        let open = (self.peer, self.info_media_page, self.info_modal, self.info_open, self.info_menu_open);
+        let add_contact = self.add_contact.take();
+        (self.peer, self.info_media_page) = self.info_shown;
+        self.info_menu_open = false;
+        draw(self, ui);
+        (self.peer, self.info_media_page, self.info_modal, self.info_open, self.info_menu_open) = open;
+        self.add_contact = add_contact;
+    }
+
+    fn side_info(&mut self, ui: &mut Ui, leaving: bool) {
+        if leaving {
+            self.leaving_panel(ui, Self::info_panel);
+        } else {
+            self.info_panel(ui);
+        }
+    }
+
+    /// Contacts as the right column, or over the whole `ui` in a small window.
+    fn contacts_section(&mut self, ui: &mut Ui, small: bool, resizable: bool, default_w: f32, widths: std::ops::RangeInclusive<f32>, leaving: bool) -> Rect {
+        let frame = egui::Frame::new().fill(crate::theme::current(ui.ctx()).colors.window_bg);
+        let page = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if leaving {
+                self.leaving_panel(ui, Self::contacts_page);
+            } else {
+                self.contacts_page(ui);
+            }
+        };
+        if small {
+            egui::CentralPanel::default().frame(frame).show(ui, page).response.rect
+        } else {
+            egui::Panel::right("contacts-window")
+                .default_size(default_w)
+                .size_range(widths)
+                .resizable(resizable)
+                .frame(frame)
+                .show(ui, page)
+                .response
+                .rect
         }
     }
 
@@ -41683,7 +41776,8 @@ impl CacheChat {
         }
         let ctx = ui.ctx().clone();
         let layer = ui.layer_id();
-        let escape = !ctx.text_edit_focused()
+        let escape = ui.is_enabled()
+            && !ctx.text_edit_focused()
             && self.media_viewer.is_none()
             && !egui::Popup::is_any_open(&ctx)
             && ctx.memory(|memory| memory.top_modal_layer().is_none_or(|top| top == layer))
@@ -47253,23 +47347,43 @@ impl eframe::App for CacheChat {
         if visual_v2 {
             self.draw_v2_shell_wallpaper(ui);
         }
-        if self.contacts_open {
+        let info_on = self.info_open && can_open_info && self.peer.is_some();
+        let side_on = self.contacts_open || info_on;
+        let side_flags = (self.contacts_open, self.info_open);
+        let side_toggled = std::mem::replace(&mut self.side_flags, side_flags) != side_flags;
+        let side = self.side_slide.step(ui.ctx(), side_on, side_toggled);
+        if side_on {
+            self.side_contacts = self.contacts_open;
+            self.info_shown = (self.peer, self.info_media_page);
+        }
+        let leaving = !side_on && side > 0.0;
+        let show_contacts = self.contacts_open || (leaving && self.side_contacts);
+        let show_info = info_on || (leaving && !self.side_contacts);
+        // Extends `ui` past the window's right edge, so that a right panel of
+        // this width lands partly outside and the history follows its edge.
+        let slide_out = |ui: &mut Ui, panel_width: f32| {
+            if side < 1.0 {
+                ui.set_max_width(ui.available_width() + ((1.0 - side) * panel_width).round());
+            }
+        };
+        let contacts_width = egui::PanelState::load(ui.ctx(), ui.make_persistent_id("contacts-window"))
+            .map(|state| state.size().x)
+            .unwrap_or(info_width)
+            .clamp(crate::layout::MIN_INFO_WIDTH, 392.0);
+        let contacts_columns =
+            crate::layout::Columns::for_width(width, true, contacts_width, self.peer.is_some());
+        // Without room for a third column Contacts replaces the chat: while it
+        // moves, the chat stays drawn below at its own width.
+        let contacts_cover = show_contacts && side < 1.0 && !contacts_columns.info;
+        let window = ui.available_rect_before_wrap();
+        let mut cover_left = window.left();
+        if show_contacts && !contacts_cover {
             // tdesktop's section layout: contacts live in the right dialog
             // column at the Info panel width, beside the chat list, with the
             // history between them when a chat is open and the columns fit.
             // Only on a window too narrow for two columns does it take the
             // whole window.
-            let contacts_id = ui.make_persistent_id("contacts-window");
-            let contacts_width = egui::PanelState::load(ui.ctx(), contacts_id)
-                .map(|state| state.size().x)
-                .unwrap_or(info_width)
-                .clamp(crate::layout::MIN_INFO_WIDTH, 392.0);
-            let columns = crate::layout::Columns::for_width(
-                width,
-                true,
-                contacts_width,
-                self.peer.is_some(),
-            );
+            let columns = contacts_columns;
             let header_bottom = theme.metrics.top_bar_height
                 + if self.connection_activity.is_some() {
                     CONNECTION_STATUS_BAR_HEIGHT
@@ -47278,22 +47392,18 @@ impl eframe::App for CacheChat {
                 };
             let shadow = theme.colors.shell_shadow_fg;
             if columns.mode == crate::layout::ColumnMode::Small {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme.colors.window_bg))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        self.contacts_page(ui);
-                    });
+                self.contacts_section(ui, true, false, width, width..=width, leaving);
             } else {
                 let section_max =
                     (width - crate::layout::MIN_DIALOG_WIDTH).max(crate::layout::MIN_INFO_WIDTH);
                 // With no room for a third column the section takes the
                 // space right of the chat list, like tdesktop's sections do.
-                let (default_w, max_w) = if columns.info {
-                    (contacts_width, 392.0)
+                let (default_w, widths) = if columns.info {
+                    (contacts_width, crate::layout::MIN_INFO_WIDTH..=392.0)
                 } else {
-                    (section_max, section_max)
+                    (section_max, section_max..=section_max)
                 };
+                let list_cap = width - default_w * side;
                 let mut list_rect = None;
                 if !self.global_search_open {
                     if visual_v2 {
@@ -47301,16 +47411,16 @@ impl eframe::App for CacheChat {
                             ui,
                             &theme,
                             &v2_metrics,
-                            width - default_w,
+                            list_cap,
                             false,
                         ));
                     } else {
                         let list = egui::Panel::left("chat-list")
                             .default_size(
-                                theme.metrics.sidebar_default_width.min(width - default_w),
+                                theme.metrics.sidebar_default_width.min(list_cap),
                             )
                             .size_range(
-                                crate::layout::MIN_DIALOG_WIDTH..=(width - default_w).max(crate::layout::MIN_DIALOG_WIDTH),
+                                crate::layout::MIN_DIALOG_WIDTH..=list_cap.max(crate::layout::MIN_DIALOG_WIDTH),
                             )
                             .resizable(true)
                             .frame(egui::Frame::new().fill(theme.colors.window_bg))
@@ -47321,18 +47431,13 @@ impl eframe::App for CacheChat {
                         list_rect = Some(list.response.rect);
                     }
                 }
-                let section_rect = egui::Panel::right("contacts-window")
-                    .default_size(default_w)
-                    .size_range(crate::layout::MIN_INFO_WIDTH..=max_w)
-                    .resizable(columns.info)
-                    .frame(egui::Frame::new().fill(theme.colors.window_bg))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        self.contacts_page(ui);
-                    })
-                    .response
-                    .rect;
-                if columns.history && self.peer.is_some() {
+                slide_out(ui, default_w);
+                let section_rect = self.contacts_section(
+                    ui, false, columns.info && side >= 1.0, default_w, widths, leaving,
+                );
+                // A covered chat has no width left; laying it out at zero
+                // would only reflow it twice.
+                if (columns.info || self.global_search_open) && self.peer.is_some() {
                     let history_frame = if visual_v2 {
                         egui::Frame::NONE
                     } else {
@@ -47371,7 +47476,7 @@ impl eframe::App for CacheChat {
             } else {
                 crate::layout::Columns::for_width(
                     width,
-                    self.info_open,
+                    show_info,
                     info_width,
                     self.peer.is_some(),
                 )
@@ -47450,20 +47555,27 @@ impl eframe::App for CacheChat {
                     }
                 }
                 crate::layout::ColumnMode::Medium | crate::layout::ColumnMode::Big => {
-                    let show_info = columns.info && self.peer.is_some();
-                    let sidebar_cap = columns.dialog_width_limit(width, show_info, info_width);
+                    let show_info = columns.info;
+                    // The list gives up its excess width in step with the panel.
+                    let cap_for = |cap: f32| if contacts_cover {
+                        egui::lerp(cap..=crate::layout::MIN_DIALOG_WIDTH, side)
+                    } else {
+                        cap
+                    };
+                    let sidebar_cap =
+                        cap_for(columns.dialog_width_limit(width, show_info, info_width * side));
                     let mut list_rect = None;
                     let mut info_rect = None;
                     if columns.dialogs {
                         if visual_v2 {
                             let reserved = crate::layout::MIN_HISTORY_WIDTH * 0.85
                                 + if show_info {
-                                    info_width + 2.0 * v2_metrics.page_padding
+                                    (info_width + 2.0 * v2_metrics.page_padding) * side
                                 } else {
                                     0.0
                                 };
                             let available_for_sidebar =
-                                (width - reserved).max(crate::layout::MIN_DIALOG_WIDTH);
+                                cap_for((width - reserved).max(crate::layout::MIN_DIALOG_WIDTH));
                             list_rect = Some(self.show_v2_sidebar_panel(
                                 ui,
                                 &theme,
@@ -47502,6 +47614,8 @@ impl eframe::App for CacheChat {
                                             });
                                         }
                                     }
+                                    // A moving cap is not a width the user chose.
+                                    Some(_) if 0.0 < side && side < 1.0 => {}
                                     Some(ratio) if (target(ratio) - current).abs() <= 1.0 => {}
                                     _ => self.sidebar_ratio = Some(current / width.max(1.0)),
                                 }
@@ -47523,6 +47637,9 @@ impl eframe::App for CacheChat {
                             list_rect = Some(list.response.rect);
                         }
                     }
+                    if let Some(rect) = list_rect {
+                        cover_left = rect.right();
+                    }
                     if show_info {
                         if visual_v2 {
                             let outer_pad = 2.0 * v2_metrics.page_padding;
@@ -47535,10 +47652,13 @@ impl eframe::App for CacheChat {
                             let prev_active = ui.visuals().widgets.active.fg_stroke;
                             ui.visuals_mut().widgets.hovered.fg_stroke = egui::Stroke::NONE;
                             ui.visuals_mut().widgets.active.fg_stroke = egui::Stroke::NONE;
+                            let panel_width = egui::PanelState::load(ui.ctx(), ui.make_persistent_id("chat-info-v2"))
+                                .map_or(default_info, |state| state.size().x.clamp(min_info, max_info));
+                            slide_out(ui, panel_width);
                             let info = egui::Panel::right("chat-info-v2")
                                 .default_size(default_info)
                                 .size_range(min_info..=max_info)
-                                .resizable(true)
+                                .resizable(side >= 1.0)
                                 .show_separator_line(false)
                                 .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(margin)))
                                 .show(ui, |ui| {
@@ -47557,19 +47677,20 @@ impl eframe::App for CacheChat {
                                         .show(ui, |ui| {
                                             ui.set_min_size(card_rect.size());
                                             ui.set_max_size(card_rect.size());
-                                            self.info_panel(ui);
+                                            self.side_info(ui, leaving);
                                         });
                                 });
                             ui.visuals_mut().widgets.hovered.fg_stroke = prev_hovered;
                             ui.visuals_mut().widgets.active.fg_stroke = prev_active;
                             info_rect = Some(info.response.rect);
                         } else {
+                            slide_out(ui, info_width);
                             let info = egui::Panel::right("chat-info")
                                 .default_size(info_width)
                                 .size_range(crate::layout::MIN_INFO_WIDTH..=392.0)
-                                .resizable(true)
+                                .resizable(side >= 1.0)
                                 .frame(egui::Frame::new().fill(theme.colors.window_bg))
-                                .show(ui, |ui| self.info_panel(ui));
+                                .show(ui, |ui| self.side_info(ui, leaving));
                             info_rect = Some(info.response.rect);
                         }
                     }
@@ -47605,9 +47726,23 @@ impl eframe::App for CacheChat {
                 }
             }
         }
-        if self.info_modal {
-            self.info_modal_layer(ui.ctx());
+        if contacts_cover {
+            // Same scope as `ui`, so the page keeps its scroll position when
+            // the regular layout takes over.
+            let travel = (1.0 - side) * (window.right() - cover_left);
+            let mut cover = ui.new_child(
+                egui::UiBuilder::new()
+                    .scope_id(ui.scope_id())
+                    .max_rect(Rect::from_min_max(pos2(cover_left, window.top()), window.max).translate(vec2(travel, 0.0))),
+            );
+            let small = contacts_columns.mode == crate::layout::ColumnMode::Small;
+            let cover_width = window.right() - cover_left;
+            let rect = self.contacts_section(&mut cover, small, false, cover_width, cover_width..=cover_width, leaving);
+            if !visual_v2 {
+                edge_shadow(ui.painter(), rect, false, theme.colors.shell_shadow_fg);
+            }
         }
+        self.info_modal_layer(ui.ctx());
         self.action_windows(ui.ctx());
         self.navigation_drawer(ui.ctx());
         self.settings_window(ui.ctx());
@@ -47640,6 +47775,12 @@ impl eframe::App for CacheChat {
             }
         }
         self.update_window_title(ui.ctx());
+        // Closed or opened after its slide was stepped: start on the next frame.
+        if self.side_flags != (self.contacts_open, self.info_open)
+            || self.info_modal_slide.open != self.info_modal
+        {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -58188,5 +58329,366 @@ mod message_edit_rule_tests {
         let mut sticker = own;
         sticker.kind = "sticker".into();
         assert!(!edit_available(&sticker, false, now));
+    }
+}
+
+#[cfg(test)]
+mod side_panel_slide_tests {
+    use super::tests::{make_visual_v2_test_app, peer_info_with_online};
+    use super::*;
+    use eframe::egui::{Event, Key, Modifiers, PointerButton};
+
+    const ABOUT: &str = "Sobre este grupo";
+    const DT: f64 = 1.0 / 60.0;
+
+    struct Driver {
+        ctx: egui::Context,
+        app: CacheChat,
+        time: f64,
+        size: egui::Vec2,
+        delay: Duration,
+    }
+
+    struct Text { text: String, pos: Pos2, clip: Rect }
+
+    impl Driver {
+        fn new(v2: bool, width: f32, rows: i32) -> Self {
+            let ctx = egui::Context::default();
+            let mut app = make_visual_v2_test_app(&ctx, v2, true);
+            app.dialogs = [7, 8].map(|id| folder_fixture_dialog(id, "group", "Grupo", 0, false, false, true, 0)).into();
+            for id in [7, 8] {
+                let mut info = peer_info_with_online(id, None);
+                info.about = format!("{ABOUT} {id}");
+                app.peer_info.insert(id, info);
+            }
+            app.filter();
+            app.peer = Some(7);
+            app.history = (1..=rows).map(|id| {
+                let words = "palavra comum da conversa ".repeat((id as usize * 7) % 11 + 1);
+                fixture_message(7, id, &format!("m{id} {words}"), 1_700_000_000 + i64::from(id) * 30)
+            }).collect();
+            app.contacts = contacts_fixture_data();
+            app.contacts_loaded = true;
+            Self { ctx, app, time: 10.0, size: vec2(width, 800.0), delay: Duration::MAX }
+        }
+
+        fn frame(&mut self, dt: f64, events: Vec<Event>) -> Vec<Text> {
+            self.time += dt;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+            });
+            output.textures_delta.clear();
+            self.delay = output.viewport_output.get(&egui::ViewportId::ROOT)
+                .map_or(Duration::MAX, |viewport| viewport.repaint_delay);
+            output.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some(Text { text: text.galley.text().to_owned(), pos: text.pos, clip: shape.clip_rect }),
+                _ => None,
+            }).collect()
+        }
+
+        fn settle(&mut self) -> Vec<Text> {
+            for _ in 0..40 { self.frame(DT, vec![]); }
+            self.frame(DT, vec![])
+        }
+
+        fn toggle(&mut self, contacts: bool, open: bool) -> Vec<Text> {
+            if !contacts {
+                // What Ctrl+] and the header do; `open` only documents it.
+                self.app.show_peer_info(self.size.x > 1000.0, true);
+                assert_eq!(self.app.info_open || self.app.info_modal, open);
+            } else if open {
+                self.app.open_contacts();
+            } else {
+                self.app.contacts_open = false;
+            }
+            self.frame(DT, vec![])
+        }
+    }
+
+    fn escape() -> Vec<Event> {
+        vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]
+    }
+
+    fn click(pos: Pos2) -> Vec<Event> {
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        vec![Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    fn find<'a>(texts: &'a [Text], wanted: &str) -> Option<&'a Text> {
+        texts.iter().find(|text| text.text.starts_with(wanted))
+    }
+
+    fn marker(contacts: bool) -> &'static str {
+        if contacts { "Aurora Vale" } else { ABOUT }
+    }
+
+    /// Right edge of the history: the widest clip of a message.
+    fn history_right(texts: &[Text]) -> f32 {
+        texts.iter().filter(|text| text.text.contains("palavra comum")).map(|text| text.clip.right())
+            .reduce(f32::max).expect("a message on screen")
+    }
+
+    fn places(texts: &[Text]) -> Vec<(String, i32, i32)> {
+        texts.iter().map(|text| (text.text.clone(), text.pos.x.round() as i32, text.pos.y.round() as i32)).collect()
+    }
+
+    fn cases() -> impl Iterator<Item = (bool, bool)> {
+        [(false, false), (false, true), (true, false), (true, true)].into_iter()
+    }
+
+    #[test]
+    fn columns_slide_in_step_with_the_history_and_end_at_the_instant_layout() {
+        for (v2, contacts) in cases() {
+            let label = format!("v2={v2} contacts={contacts}");
+            let mut instant = Driver::new(v2, 1400.0, 60);
+            instant.ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let closed = places(&instant.settle());
+            instant.toggle(contacts, true);
+            let opened = places(&instant.settle());
+            // The chat list may stay narrower after the panel closes.
+            instant.toggle(contacts, false);
+            let reclosed = places(&instant.settle());
+
+            let mut d = Driver::new(v2, 1400.0, 60);
+            assert_eq!(places(&d.settle()), closed, "{label}");
+            let idle = d.delay.min(Duration::from_secs(1));
+            d.toggle(contacts, true);
+            let mut track = Vec::new();
+            for _ in 0..16 {
+                let texts = d.frame(DT, vec![]);
+                if let Some(text) = find(&texts, marker(contacts)) {
+                    track.push((text.pos.x, history_right(&texts)));
+                }
+            }
+            let (end, history_end) = *track.last().unwrap();
+            assert!(track.windows(2).all(|pair| pair[1].0 <= pair[0].0), "{label}: {track:?}");
+            assert!(track.iter().filter(|(x, _)| *x > end + 2.0).count() >= 5, "{label}: no slide {track:?}");
+            // The history's edge follows the panel's edge: no gap, no overlap.
+            for (x, history) in &track {
+                assert!(((x - history) - (end - history_end)).abs() <= 1.5, "{label}: {track:?}");
+            }
+            assert_eq!(places(&d.settle()), opened, "{label}");
+            assert!(d.delay >= idle, "{label}: still repainting");
+
+            // Close, reverse midway, then close for good.
+            d.toggle(contacts, false);
+            let mut before = 0.0;
+            for _ in 0..2 { before = find(&d.frame(DT, vec![]), marker(contacts)).expect("drawn while leaving").pos.x; }
+            assert!(before > end + 20.0, "{label}");
+            let after = find(&d.toggle(contacts, true), marker(contacts)).unwrap().pos.x;
+            assert!(after >= before && after - before < 80.0, "{label}: jump {before} -> {after}");
+            let next = find(&d.frame(DT, vec![]), marker(contacts)).unwrap().pos.x;
+            assert!(next < after && next > end, "{label}");
+            assert_eq!(places(&d.settle()), opened, "{label}");
+            d.toggle(contacts, false);
+            assert_eq!(places(&d.settle()), reclosed, "{label}");
+            assert!(d.delay >= idle, "{label}: still repainting");
+        }
+    }
+
+    #[test]
+    fn a_leaving_column_keeps_its_peer_and_takes_no_input() {
+        for v2 in [false, true] {
+            let mut d = Driver::new(v2, 1400.0, 60);
+            d.toggle(false, true);
+            d.app.info_media_page = Some(SharedMediaTab::Photos);
+            d.settle();
+            d.toggle(false, false);
+            let texts = d.frame(DT, escape());
+            assert!(find(&texts, "Fotos").is_some(), "v2={v2}");
+            assert_eq!(d.app.info_media_page, Some(SharedMediaTab::Photos), "v2={v2}: took Esc");
+            d.app.info_media_page = None;
+            d.settle();
+
+            // Close by leaving the chat: the old profile slides out.
+            d.toggle(false, true);
+            d.settle();
+            d.app.peer = None;
+            d.app.info_open = false;
+            d.frame(DT, vec![]);
+            assert!(find(&d.frame(DT, vec![]), "Sobre este grupo 7").is_some(), "v2={v2}");
+            assert!(d.app.peer.is_none() && !d.app.info_open, "v2={v2}");
+
+            d.app.peer = Some(7);
+            d.toggle(true, true);
+            let texts = d.settle();
+            let row = find(&texts, "Aurora Vale").unwrap().pos + vec2(4.0, 4.0);
+            d.frame(DT, click(find(&texts, "Buscar por nome").unwrap().pos + vec2(4.0, 4.0)));
+            d.frame(DT, vec![]);
+            assert!(d.ctx.text_edit_focused(), "v2={v2}");
+            d.toggle(true, false);
+            let typed = d.frame(DT, vec![Event::Text("x".into())]);
+            assert!(find(&typed, "Aurora Vale").is_some(), "v2={v2}");
+            d.frame(DT, click(row + vec2(40.0, 0.0)));
+            assert!(d.app.contacts_search.is_empty(), "v2={v2}: typed into a leaving panel");
+            assert_eq!(d.app.peer, Some(7), "v2={v2}: clicked a leaving contact");
+        }
+    }
+
+    #[test]
+    fn only_a_toggle_animates() {
+        for (v2, contacts) in cases() {
+            let label = format!("v2={v2} contacts={contacts}");
+            // Already open on the first frame.
+            let mut d = Driver::new(v2, 1400.0, 60);
+            if contacts { d.app.contacts_open = true } else { d.app.info_open = true }
+            d.frame(DT, vec![]);
+            let x = find(&d.frame(DT, vec![]), marker(contacts)).unwrap().pos.x;
+            assert_eq!(find(&d.settle(), marker(contacts)).unwrap().pos.x, x, "{label}: start");
+            // Another chat, and the other panel, take the same place at once.
+            d.app.peer = Some(8);
+            d.frame(DT, vec![]);
+            assert_eq!(find(&d.frame(DT, vec![]), marker(contacts)).unwrap().pos.x, x, "{label}: chat");
+            d.app.contacts_open = !contacts;
+            d.app.info_open = contacts;
+            d.frame(DT, vec![]);
+            let texts = d.frame(DT, vec![]);
+            let other = find(&texts, marker(!contacts)).unwrap().pos.x;
+            assert_eq!(find(&d.settle(), marker(!contacts)).unwrap().pos.x, other, "{label}: switch");
+        }
+        // A resize across the three-column threshold still switches at once.
+        let mut d = Driver::new(false, 1400.0, 60);
+        d.app.info_open = true;
+        d.settle();
+        d.size.x = 800.0;
+        assert!(find(&d.frame(DT, vec![]), ABOUT).is_none());
+        d.size.x = 1400.0;
+        d.frame(DT, vec![]);
+        let x = find(&d.frame(DT, vec![]), ABOUT).unwrap().pos.x;
+        assert_eq!(find(&d.settle(), ABOUT).unwrap().pos.x, x);
+    }
+
+    #[test]
+    fn reduced_motion_and_power_saving_snap() {
+        for (v2, contacts) in cases() {
+            for (reduced, width) in [(false, 1400.0), (true, 1400.0), (false, 700.0), (true, 700.0)] {
+                let label = format!("v2={v2} contacts={contacts} reduced={reduced} width={width}");
+                let mut d = Driver::new(v2, width, 60);
+                if reduced {
+                    d.ctx.global_style_mut(|style| style.animation_time = 0.0);
+                } else {
+                    d.app.power_saving.enabled = true;
+                    d.app.apply_power_settings_change(&d.ctx.clone());
+                }
+                d.settle();
+                d.toggle(contacts, true);
+                // The profile box measures itself on its first frame.
+                d.frame(DT, vec![]);
+                let x = find(&d.frame(DT, vec![]), marker(contacts)).unwrap().pos.x;
+                assert_eq!(find(&d.settle(), marker(contacts)).unwrap().pos.x, x, "{label}");
+                if contacts { d.app.contacts_open = false } else { d.app.info_open = false; d.app.info_modal = false }
+                assert!(find(&d.frame(DT, vec![]), marker(contacts)).is_none(), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_windows_slide_over_the_chat() {
+        for (v2, contacts) in cases() {
+            for width in [420.0, 800.0] {
+                let label = format!("v2={v2} contacts={contacts} width={width}");
+                let mut d = Driver::new(v2, width, 60);
+                let chat = places(&d.settle());
+                let idle = d.delay.min(Duration::from_secs(1));
+                d.toggle(contacts, true);
+                let mut xs = Vec::new();
+                let mut chat_below = false;
+                for _ in 0..18 {
+                    let texts = d.frame(DT, vec![]);
+                    chat_below |= texts.iter().any(|text| text.text.contains("palavra comum"));
+                    xs.extend(find(&texts, marker(contacts)).map(|text| text.pos.x));
+                }
+                let end = *xs.last().unwrap();
+                assert!(chat_below, "{label}");
+                assert!(xs.windows(2).all(|pair| pair[1] <= pair[0]) && xs[0] > end + 50.0, "{label}: {xs:?}");
+                assert_eq!(find(&d.settle(), marker(contacts)).unwrap().pos.x, end, "{label}");
+                assert!(d.delay >= idle, "{label}: still repainting");
+
+                if contacts { d.toggle(true, false); } else { d.frame(DT, escape()); }
+                d.frame(DT, vec![]);
+                let texts = d.frame(DT, vec![]);
+                assert!(find(&texts, marker(contacts)).expect("drawn while leaving").pos.x > end + 10.0, "{label}");
+                assert!(d.ctx.memory(|memory| memory.top_modal_layer().is_none()), "{label}: leaving box blocks the window");
+                let texts = d.settle();
+                assert!(find(&texts, marker(contacts)).is_none(), "{label}");
+                if width == 420.0 || !contacts { assert_eq!(places(&texts), chat, "{label}"); }
+                assert!(d.delay >= idle, "{label}: still repainting");
+            }
+        }
+    }
+
+    #[test]
+    fn the_history_keeps_its_place_while_it_reflows() {
+        // Narrow enough for the panel to change the width of the bubbles.
+        for (v2, contacts) in cases() {
+            for scrolled in [false, true] {
+                let label = format!("v2={v2} contacts={contacts} scrolled={scrolled}");
+                let mut d = Driver::new(v2, 1060.0, 300);
+                let before = d.settle();
+                let wide = d.app.layout_width;
+                if scrolled {
+                    let over = before.iter().find(|text| text.text.contains("palavra comum")).unwrap().pos;
+                    d.frame(DT, vec![Event::PointerMoved(over)]);
+                    for _ in 0..12 {
+                        d.frame(DT, vec![Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 300.0),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Unknown, modifiers: Modifiers::NONE,
+                        }]);
+                    }
+                    d.settle();
+                }
+                // The message at the top edge and how much of it is above.
+                let top = |app: &CacheChat| {
+                    let index = app.offsets.partition_point(|offset| *offset <= app.previous_top) - 1;
+                    index as f32 + (app.previous_top - app.offsets[index]) / (app.offsets[index + 1] - app.offsets[index])
+                };
+                let place = top(&d.app);
+                assert_eq!(d.app.at_bottom, !scrolled, "{label}");
+                for open in [true, false] {
+                    d.toggle(contacts, open);
+                    for _ in 0..16 {
+                        let texts = d.frame(DT, vec![]);
+                        if scrolled {
+                            assert!((top(&d.app) - place).abs() < 0.1, "{label}: {place} -> {}", top(&d.app));
+                        } else {
+                            assert!(d.app.at_bottom && find(&texts, "m300 ").is_some(), "{label}: left the bottom");
+                        }
+                    }
+                    d.settle();
+                    assert_eq!(d.app.layout_width < wide, open, "{label}: the test must reflow the bubbles");
+                }
+                assert!((top(&d.app) - place).abs() < 0.1, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement: frame time while the column slides"]
+    fn measure_slide_frame_time() {
+        for rows in [300, 2000] {
+            for v2 in [false, true] {
+                let mut d = Driver::new(v2, 1060.0, rows);
+                d.settle();
+                for open in [true, false] {
+                    let mut times = Vec::new();
+                    d.app.info_open = open;
+                    for _ in 0..14 {
+                        let start = Instant::now();
+                        d.frame(DT, vec![]);
+                        times.push(start.elapsed().as_secs_f32() * 1000.0);
+                    }
+                    let last = d.app.layout_width;
+                    println!("rows={rows} v2={v2} open={open} width={last} ms={times:.1?}");
+                }
+            }
+        }
     }
 }
