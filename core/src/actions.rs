@@ -737,6 +737,7 @@ struct Counting<R> {
     read: u64,
     reported: u64,
     report: Box<dyn Fn(u64) + Send>,
+    cancelled: Box<dyn Fn() -> bool + Send>,
 }
 
 impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Counting<R> {
@@ -745,6 +746,9 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Counting<R> {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        if (self.cancelled)() {
+            return std::task::Poll::Ready(Err(std::io::Error::other("upload cancelled")));
+        }
         let before = buf.filled().len();
         let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         let now = buf.filled().len();
@@ -1745,11 +1749,18 @@ pub(crate) async fn upload(
     let size = bytes.len();
     let ui = std::sync::Arc::clone(&tg.ui);
     let token = token.to_owned();
+    let cancelled_uploads = std::sync::Arc::clone(&tg.cancelled_uploads);
+    let cancel_token = token.clone();
     let mut reader = Counting {
         inner: std::io::Cursor::new(bytes),
         read: 0,
         reported: 0,
         report: Box::new(move |done| ui.upload_progress(&token, done)),
+        cancelled: Box::new(move || {
+            cancelled_uploads
+                .lock()
+                .is_ok_and(|prefixes| prefixes.iter().any(|prefix| cancel_token.starts_with(prefix)))
+        }),
     };
     handles
         .client
@@ -1795,6 +1806,18 @@ pub async fn upload_file_with_thumb(
         waiting.insert(format!("{token}#thumb"), thumb);
     }
     Ok(())
+}
+
+/// Stops (or allows again) every upload whose token starts with `prefix`. A
+/// file already handed to Telegram in full is still sent.
+pub fn set_uploads_cancelled(tg: &Telegram, prefix: &str, cancelled: bool) {
+    if let Ok(mut prefixes) = tg.cancelled_uploads.lock() {
+        if cancelled {
+            prefixes.insert(prefix.to_owned());
+        } else {
+            prefixes.remove(prefix);
+        }
+    }
 }
 
 /// Forgets uploads that will never be sent (the user cancelled).
@@ -3638,5 +3661,29 @@ mod stories_items_tests {
             1007,
         );
         assert!(entries.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod upload_cancel_tests {
+    use super::Counting;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn cancelling_stops_the_upload_at_the_next_read() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&flag);
+        let mut reader = Counting {
+            inner: std::io::Cursor::new(vec![0_u8; 8]),
+            read: 0,
+            reported: 0,
+            report: Box::new(|_| {}),
+            cancelled: Box::new(move || cancelled.load(Ordering::Relaxed)),
+        };
+        let mut part = [0_u8; 4];
+        reader.read_exact(&mut part).await.unwrap();
+        flag.store(true, Ordering::Relaxed);
+        assert!(reader.read_exact(&mut part).await.is_err());
     }
 }

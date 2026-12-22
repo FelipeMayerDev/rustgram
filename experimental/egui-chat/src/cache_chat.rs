@@ -263,10 +263,62 @@ struct AttachmentItemProgress {
     total: u64,
 }
 
-#[derive(Clone, Debug, Default)]
-struct AttachmentSendProgress {
-    job_id: u64,
+#[derive(Clone, Debug, PartialEq)]
+enum AttachmentJobState {
+    Queued,
+    Uploading,
+    /// Cancel requested; the worker still owes the final outcome.
+    Cancelling,
+    Failed(String),
+}
+
+/// One confirmed attachment box. It snapshots everything the send needs, so
+/// later edits to the chat, its draft or its box never reach it. Jobs upload
+/// one at a time in queue order; a failed one stays until retried or dropped.
+struct AttachmentJob {
+    id: u64,
+    peer: i64,
+    paths: Vec<PathBuf>,
+    caption: String,
+    reply: Option<i32>,
+    send_as_id: Option<i64>,
+    options: AttachmentOptions,
+    video_metadata: Vec<Option<(u64, i32, i32, Vec<u8>)>>,
+    silent: bool,
+    state: AttachmentJobState,
+    /// Parallel to `paths`, like `rows` and `previews`.
     items: Vec<AttachmentItemProgress>,
+    /// Optimistic bubbles; `sync_upload_rows` places them in the open chat.
+    rows: Vec<MessageRow>,
+    previews: Vec<Option<TextureHandle>>,
+}
+
+impl AttachmentJob {
+    fn progress(&self) -> f32 {
+        let uploaded: u64 = self.items.iter().map(|item| item.uploaded).sum();
+        let total: u64 = self.items.iter().map(|item| item.total).sum();
+        if total > 0 { uploaded as f32 / total as f32 } else { 0.0 }
+    }
+}
+
+fn attachment_progress_items(paths: &[PathBuf]) -> Vec<AttachmentItemProgress> {
+    paths
+        .iter()
+        .map(|path| AttachmentItemProgress {
+            uploaded: 0,
+            total: path.metadata().map_or(0, |metadata| metadata.len()),
+        })
+        .collect()
+}
+
+/// Upload bubbles are the only transient rows that carry a local file.
+fn is_upload_row(row: &MessageRow) -> bool {
+    row.send_state.is_transient() && !row.file_name.is_empty()
+}
+
+/// Newest id confirmed by Telegram; optimistic bubbles use made-up ids.
+fn last_sent_id(history: &[MessageRow]) -> Option<i32> {
+    history.iter().rev().find(|row| row.send_state.is_sent()).map(|row| row.id)
 }
 
 /// Optimistic bubbles for queued attachments: a heavily downscaled preview
@@ -351,8 +403,12 @@ fn queue_avatar_request(
     }
 }
 
+fn attachment_upload_prefix(job_id: u64) -> String {
+    format!("egui-attachment-{job_id}-")
+}
+
 fn attachment_upload_token(job_id: u64, index: usize) -> String {
-    format!("egui-attachment-{job_id}-{index}")
+    format!("{}{index}", attachment_upload_prefix(job_id))
 }
 
 fn attachment_send_groups(
@@ -524,24 +580,6 @@ fn prune_pasted_image_files(
     let live_paths: std::collections::HashSet<PathBuf> =
         queue.iter().chain(stashed).cloned().collect();
     files.retain(|path, _| live_paths.contains(path));
-}
-
-fn drain_sent_attachment_prefix(
-    attachments: &mut HashMap<i64, Vec<PathBuf>>,
-    captions: &mut HashMap<i64, Vec<String>>,
-    peer: i64,
-    requested: usize,
-) -> usize {
-    let Some(queue) = attachments.get_mut(&peer) else {
-        return 0;
-    };
-    let sent = requested.min(queue.len());
-    queue.drain(..sent);
-    if let Some(captions) = captions.get_mut(&peer) {
-        captions.drain(..sent.min(captions.len()));
-        sync_attachment_captions(captions, queue);
-    }
-    sent
 }
 
 /// tdesktop's file-type glyph for a queued attachment.
@@ -2131,9 +2169,17 @@ fn resolve_forward_names(history: &mut [MessageRow], dialogs: &[DialogRow]) {
 fn merge_cached_rows(history: &mut Vec<MessageRow>, rows: Vec<MessageRow>) -> bool {
     let mut inserted = false;
     for row in rows {
-        if let Err(index) = history.binary_search_by_key(&row.id, |existing| existing.id) {
-            history.insert(index, row);
-            inserted = true;
+        match history.binary_search_by_key(&row.id, |existing| existing.id) {
+            Err(index) => {
+                history.insert(index, row);
+                inserted = true;
+            }
+            // An optimistic bubble's made-up id never hides the real message.
+            Ok(index) if history[index].send_state.is_transient() => {
+                history[index] = row;
+                inserted = true;
+            }
+            Ok(_) => {}
         }
     }
     inserted
@@ -4216,11 +4262,6 @@ pub(crate) enum Update {
     PickedAttachment {
         peer: i64,
         paths: Vec<PathBuf>,
-    },
-    AttachmentStarted {
-        peer: i64,
-        job_id: u64,
-        sizes: Vec<u64>,
     },
     PickerMedia(PickerTab, Result<Vec<Arc<actions::ComposerMedia>>, String>),
     PickerStickerSets(Result<Vec<PickerStickerSet>, String>),
@@ -8171,6 +8212,7 @@ fn online_worker(
                     && let Some(cancelled) = cancellations.get(&job_id)
                 {
                     cancelled.store(true, Ordering::Relaxed);
+                    actions::set_uploads_cancelled(&telegram, &attachment_upload_prefix(job_id), true);
                 }
                 continue;
             }
@@ -8406,6 +8448,20 @@ fn online_worker(
                 Request::CacheSize | Request::CacheUsage | Request::ClearCache
             )
         {
+            if let Request::Attach { job_id, peer, .. } = request {
+                // The queue waits for an outcome; a dropped job would stall it.
+                sink.publish(Update::SentAttachments {
+                    peer,
+                    job_id,
+                    outcome: AttachmentSendOutcome {
+                        rows: Vec::new(),
+                        sent_count: 0,
+                        error: Some("Sem conexão com o Telegram.".into()),
+                        cancelled: false,
+                    },
+                });
+                continue;
+            }
             if !matches!(request, Request::Dialogs) {
                 continue;
             }
@@ -9147,11 +9203,6 @@ fn online_worker(
                 video_metadata,
                 silent,
             } => {
-                let sizes = paths
-                    .iter()
-                    .map(|path| path.metadata().ok().filter(|metadata| metadata.is_file()).map_or(0, |metadata| metadata.len()))
-                    .collect();
-                sink.publish(Update::AttachmentStarted { peer, job_id, sizes });
                 let cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 if let Ok(mut cancellations) = attachment_cancellations.lock() {
                     cancellations.insert(job_id, Arc::clone(&cancellation));
@@ -9160,7 +9211,7 @@ fn online_worker(
                 let telegram = telegram.clone();
                 let cancellations = Arc::clone(&attachment_cancellations);
                 runtime.spawn(async move {
-                    let outcome = send_attachments(
+                    let mut outcome = send_attachments(
                         &telegram,
                         peer,
                         job_id,
@@ -9176,14 +9227,20 @@ fn online_worker(
                             send_as_document,
                         },
                         video_metadata,
-                        cancellation,
+                        Arc::clone(&cancellation),
                         silent,
                     )
                     .await;
-                    sink.publish(Update::SentAttachments { peer, job_id, outcome });
+                    // Cancelling interrupts the upload, which surfaces as an error.
+                    if outcome.error.is_some() && cancellation.load(Ordering::Relaxed) {
+                        outcome.error = None;
+                        outcome.cancelled = true;
+                    }
                     if let Ok(mut cancellations) = cancellations.lock() {
                         cancellations.remove(&job_id);
+                        actions::set_uploads_cancelled(&telegram, &attachment_upload_prefix(job_id), false);
                     }
+                    sink.publish(Update::SentAttachments { peer, job_id, outcome });
                 });
             }
             Request::PickAttachment { peer, media_only } => {
@@ -9199,14 +9256,16 @@ fn online_worker(
                         &["jpg", "jpeg", "png", "webp", "gif", "mp4", "mov", "webm"],
                     );
                 }
-                let paths = runtime.block_on(async {
-                    dialog
+                // An open file dialog must not hold back sends or the upload queue.
+                let sink = sink.clone();
+                runtime.spawn(async move {
+                    let paths = dialog
                         .pick_files()
                         .await
                         .map(|files| files.into_iter().map(|file| file.path().to_owned()).collect())
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    sink.publish(Update::PickedAttachment { peer, paths });
                 });
-                sink.publish(Update::PickedAttachment { peer, paths });
             }
             Request::PickerMedia(tab) => {
                 let sink = sink.clone();
@@ -10649,16 +10708,6 @@ mod attachment_transport_tests {
         );
         assert_eq!(groups[0], (0..10).collect::<Vec<_>>());
         assert_eq!(groups[1], vec![10]);
-    }
-
-    #[test]
-    fn send_failure_drain_keeps_only_the_unsent_queue_tail() {
-        let mut attachments = HashMap::from([(7, paths(&["sent.jpg", "retry.mp4", "later.pdf"]))]);
-        let mut captions = HashMap::from([(7, vec!["shared caption".into(), String::new(), String::new()])]);
-        let removed = drain_sent_attachment_prefix(&mut attachments, &mut captions, 7, 1);
-        assert_eq!(removed, 1);
-        assert_eq!(attachments.get(&7), Some(&paths(&["retry.mp4", "later.pdf"])));
-        assert_eq!(captions.get(&7), Some(&vec![String::new(), String::new()]));
     }
 }
 
@@ -14567,7 +14616,7 @@ pub struct CacheChat {
     /// the queue length for existing request call sites.
     attachment_captions: HashMap<i64, Vec<String>>,
     attachment_options: HashMap<i64, AttachmentOptions>,
-    attachment_send: Option<AttachmentSendProgress>,
+    attachment_jobs: Vec<AttachmentJob>,
     pending_previews: HashMap<MediaKey, egui::TextureHandle>,
     attachment_thumbnails: HashMap<PathBuf, Option<TextureHandle>>,
     attachment_media: crate::attachment_media::AttachmentMediaCache,
@@ -15891,7 +15940,7 @@ impl CacheChat {
             pasted_attachment_files: HashMap::new(),
             attachment_captions: HashMap::new(),
             attachment_options: HashMap::new(),
-            attachment_send: None,
+            attachment_jobs: Vec::new(),
             pending_previews: HashMap::new(),
             attachment_thumbnails: HashMap::new(),
             attachment_media: crate::attachment_media::AttachmentMediaCache::default(),
@@ -18249,7 +18298,7 @@ impl CacheChat {
         else { self.layout.clear(); self.offsets.clear(); self.offsets.push(0.0); }
         self.pending = false; self.more = self.history.len() >= PAGE_SIZE;
         self.history_established = !self.history.is_empty();
-        self.history_latest_id = self.history.last().map(|row| row.id);
+        self.history_latest_id = last_sent_id(&self.history);
         self.at_bottom = true; self.force_latest = true;
         self.invalidate_page_session();
         self.revision = self.revision.wrapping_add(1);
@@ -18390,7 +18439,7 @@ impl CacheChat {
         self.at_bottom = true;
         self.force_latest = true;
         self.history_established = restored;
-        self.history_latest_id = restored.then(|| self.history.last().map(|row| row.id)).flatten();
+        self.history_latest_id = restored.then(|| last_sent_id(&self.history)).flatten();
         // First visit this session: read the cached page synchronously so the
         // chat opens filled instead of blank until the async page lands
         // (tdesktop reads its local storage inline). The worker's CachedPage
@@ -19838,7 +19887,7 @@ impl CacheChat {
             }
             // A cache page can establish the chat before Telegram returns its
             // fresh page; keep the latest ID aligned with both responses.
-            self.history_latest_id = self.history.last().map(|row| row.id);
+            self.history_latest_id = last_sent_id(&self.history);
             if self.power_saving.allows_prefetch(self.window_state) {
                 prefetch_page_thumbs(
                     &mut self.pictures,
@@ -20385,6 +20434,7 @@ impl CacheChat {
         self.attachment_captions.clear();
         self.attachment_options.clear();
         self.attachment_thumbnails.clear();
+        self.clear_attachment_jobs();
         self.picker = PickerState::new(ctx);
         self.media_viewer = None;
         self.viewer_transition_at = None;
@@ -20593,6 +20643,7 @@ impl CacheChat {
                     self.passcode_management_status = Some((error, false));
                 }
                 Update::PhoneRequired => {
+                    self.clear_attachment_jobs();
                     self.qr_login_visible = false;
                     self.qr_login_path = None;
                     self.qr_login_expires = None;
@@ -20608,6 +20659,7 @@ impl CacheChat {
                     self.phone_sent = None;
                 }
                 Update::LoginNeedsKeys => {
+                    self.clear_attachment_jobs();
                     self.qr_login_visible = false;
                     self.qr_login_path = None;
                     self.qr_login_expires = None;
@@ -20778,7 +20830,7 @@ impl CacheChat {
                         && let Some(peer) = self.peer
                         && !self.forum_topics.get(&peer).is_some_and(|page| page.forum)
                         && let Some(next) = dialogs.iter().find(|row| row.id == peer)
-                        && next.last_id > self.history.last().map_or(0, |row| row.id)
+                        && next.last_id > last_sent_id(&self.history).unwrap_or(0)
                         && self.dialogs.iter().any(|row| row.id == peer && row.last_id < next.last_id)
                     {
                         self.page_window(None, PageWindow::Older);
@@ -21453,18 +21505,6 @@ impl CacheChat {
                         self.avatar_failed_until.remove(&old);
                     }
                 }
-                Update::AttachmentStarted { peer, job_id, sizes } => {
-                    self.attachment_send = Some(AttachmentSendProgress {
-                        job_id,
-                        items: sizes
-                            .into_iter()
-                            .map(|total| AttachmentItemProgress { uploaded: 0, total })
-                            .collect(),
-                    });
-                    if self.sending != Some(peer) {
-                        self.attachment_send = None;
-                    }
-                }
                 Update::PickedAttachment { peer, paths } => self.queue_attachments(peer, paths),
                 Update::PickerMedia(tab, result) => {
                     self.picker.pending.remove(&tab);
@@ -22017,8 +22057,6 @@ impl CacheChat {
                                 } else {
                                     self.drafts.remove(&peer);
                                 }
-                                self.attachments.remove(&peer);
-                                self.attachment_captions.remove(&peer);
                             }
                             if self.peer == Some(peer) {
                                 self.composing = None;
@@ -22057,57 +22095,8 @@ impl CacheChat {
                         }
                     }
                 }
-                Update::SentAttachments { peer, job_id, outcome } => {
-                    self.sending = None;
-                    if self.attachment_send.as_ref().is_some_and(|progress| progress.job_id == job_id) {
-                        self.attachment_send = None;
-                    }
-                    let closed_edit_draft = self.sending_closed_edit_draft.take() == Some(peer);
-                    let sent_count = drain_sent_attachment_prefix(
-                        &mut self.attachments,
-                        &mut self.attachment_captions,
-                        peer,
-                        outcome.sent_count,
-                    );
-                    let remaining = self.attachments.get(&peer).is_some_and(|queue| !queue.is_empty());
-                    if !remaining {
-                        self.attachments.remove(&peer);
-                        self.attachment_captions.remove(&peer);
-                        self.attachment_options.remove(&peer);
-                        self.attachment_thumbnails.clear();
-                        if closed_edit_draft {
-                            self.closed_edit_drafts.remove(&peer);
-                        } else if sent_count > 0 {
-                            self.drafts.remove(&peer);
-                        }
-                    } else {
-                        let queued = self.attachments.get(&peer).expect("remaining queue checked");
-                        clamp_attachment_options(
-                            self.attachment_options.entry(peer).or_default(),
-                            queued,
-                        );
-                    }
-                    if let Some(row) = outcome.rows.iter().max_by_key(|row| row.id) {
-                        self.advance_sent_dialog(row);
-                    }
-                    if self.peer == Some(peer) {
-                        self.composing = None;
-                        // The optimistic bubbles leave; the acknowledged rows
-                        // replace them.
-                        self.clear_transient_sends(peer);
-                        for row in outcome.rows {
-                            self.upsert(row);
-                        }
-                        if sent_count > 0 {
-                            self.force_latest = true;
-                        }
-                    }
-                    if let Some(error) = outcome.error {
-                        self.error = Some(error);
-                    } else if outcome.cancelled {
-                        self.notify("Envio cancelado. Os arquivos restantes continuam na fila.");
-                    }
-                    self.cleanup_pasted_files(peer);
+                Update::SentAttachments { job_id, outcome, .. } => {
+                    self.finish_attachment_job(job_id, outcome);
                 }
                 Update::VoicePrepared { peer, sequence, result }
                     if self.voice.as_ref().is_some_and(|voice| {
@@ -22603,9 +22592,12 @@ impl CacheChat {
     /// Read by the chat-list row paint, which the send-state painters serve.
     #[allow(dead_code)]
     fn dialog_send_state(&self, peer: i64) -> chats::SendState {
-        if self.failed_sends.contains_key(&peer) {
+        let failed = |job: &AttachmentJob| matches!(job.state, AttachmentJobState::Failed(_));
+        if self.failed_sends.contains_key(&peer)
+            || self.attachment_jobs.iter().any(|job| job.peer == peer && failed(job))
+        {
             chats::SendState::Failed
-        } else if self.sending == Some(peer) {
+        } else if self.sending == Some(peer) || self.attachment_jobs.iter().any(|job| job.peer == peer) {
             chats::SendState::Pending
         } else {
             chats::SendState::Sent
@@ -22666,19 +22658,19 @@ impl CacheChat {
 
     /// Optimistic bubbles for queued attachments: each photo or video shows
     /// its local preview (downscaled, so the upscale reads as a blur) and a
-    /// progress ring until the session confirms the real rows.
-    fn begin_pending_attachments(
-        &mut self,
+    /// progress ring until the session confirms the real rows. The ids are
+    /// assigned when `sync_upload_rows` places them.
+    fn pending_attachment_rows(
+        &self,
         peer: i64,
+        job_id: u64,
         paths: &[std::path::PathBuf],
-        caption: String,
+        caption: &str,
         reply: Option<i32>,
         ctx: &egui::Context,
-    ) {
-        if self.peer != Some(peer) {
-            return;
-        }
-        let mut id = self.history.last().map_or(1, |row| row.id.max(0) + 1);
+    ) -> (Vec<MessageRow>, Vec<Option<TextureHandle>>) {
+        let mut rows = Vec::with_capacity(paths.len());
+        let mut previews = Vec::with_capacity(paths.len());
         let date = Local::now().timestamp();
         for (index, path) in paths.iter().enumerate() {
             let is_video = path
@@ -22696,7 +22688,7 @@ impl CacheChat {
                 .and_then(|preview| preview.dimensions)
                 .map_or((0, 0), |[w, h]| (w as i32, h as i32));
             let row = MessageRow {
-                id,
+                id: 0,
                 peer_id: peer,
                 sender_id: None,
                 sender_name: "Você".into(),
@@ -22707,7 +22699,7 @@ impl CacheChat {
                 date,
                 // The caption rides the first album row, as Telegram shows it.
                 text: if index == 0 {
-                    rustgram_core::markup::parse(&caption).0
+                    rustgram_core::markup::parse(caption).0
                 } else {
                     String::new()
                 },
@@ -22738,24 +22730,301 @@ impl CacheChat {
                 buttons: Vec::new(),
                 poll: None,
             };
-            self.upsert(row);
-            if !is_video {
-                let source = self
-                    .attachment_media
-                    .get(path)
-                    .and_then(|preview| preview.thumbnail.clone());
-                if let Some(thumbnail) = source {
-                    let texture = ctx.load_texture(
-                        format!("pending-{peer}-{id}"),
-                        blurry_placeholder(&thumbnail),
-                        egui::TextureOptions::LINEAR,
-                    );
-                    self.pending_previews.insert((peer, id), texture);
-                }
+            rows.push(row);
+            let source = (!is_video)
+                .then(|| self.attachment_media.get(path).and_then(|preview| preview.thumbnail.clone()))
+                .flatten();
+            previews.push(source.map(|thumbnail| {
+                ctx.load_texture(
+                    format!("pending-{job_id}-{index}"),
+                    blurry_placeholder(&thumbnail),
+                    egui::TextureOptions::LINEAR,
+                )
+            }));
+        }
+        (rows, previews)
+    }
+
+    /// Keeps the open chat's upload bubbles equal to its queued jobs, below
+    /// every confirmed message. Chat switches, page merges and real messages
+    /// taking a made-up id all heal here instead of at each call site.
+    fn sync_upload_rows(&mut self) {
+        let Some(peer) = self.peer else { return };
+        // Topics and detached older windows do not show the main chat's tail.
+        let shown = self.active_topic.is_none() && self.newer_cursor.is_none();
+        let expected: Vec<(&MessageRow, chats::SendState, Option<&TextureHandle>)> = self
+            .attachment_jobs
+            .iter()
+            .filter(|job| shown && job.peer == peer)
+            .flat_map(|job| {
+                let state = if matches!(job.state, AttachmentJobState::Failed(_)) {
+                    chats::SendState::Failed
+                } else {
+                    chats::SendState::Pending
+                };
+                job.rows.iter().zip(&job.previews).map(move |(row, preview)| (row, state, preview.as_ref()))
+            })
+            .collect();
+        let tail = self.history.iter().rposition(|row| row.send_state.is_sent()).map_or(0, |index| index + 1);
+        if !self.history[..tail].iter().any(is_upload_row)
+            && self.history[tail..]
+                .iter()
+                .filter(|row| is_upload_row(row))
+                .map(|row| (row.id, row.send_state))
+                .eq(expected.iter().map(|(row, state, _)| (row.id, *state)))
+        {
+            return;
+        }
+        self.history.retain(|row| !is_upload_row(row));
+        self.pending_previews.clear();
+        let first = self.history.last().map_or(1, |row| row.id.max(0) + 1);
+        for (id, (row, state, preview)) in (first..).zip(expected) {
+            let mut row = row.clone();
+            row.id = id;
+            row.send_state = state;
+            self.history.push(row);
+            if let Some(preview) = preview {
+                self.pending_previews.insert((peer, id), preview.clone());
             }
-            id += 1;
+        }
+        let rows = self.attachment_jobs.iter_mut().filter(|job| shown && job.peer == peer).flat_map(|job| &mut job.rows);
+        for (id, row) in (first..).zip(rows) {
+            row.id = id;
+        }
+        self.layout.clear();
+    }
+
+    /// The job behind an upload bubble of the open chat.
+    fn upload_job(&self, key: MediaKey) -> Option<&AttachmentJob> {
+        self.attachment_jobs
+            .iter()
+            .find(|job| job.peer == key.0 && job.rows.iter().any(|row| row.id == key.1))
+    }
+
+    /// Starts the oldest waiting job once no other is uploading.
+    fn pump_attachment_jobs(&mut self) {
+        while self.connected
+            && !self.attachment_jobs.iter().any(|job| {
+                matches!(job.state, AttachmentJobState::Uploading | AttachmentJobState::Cancelling)
+            })
+            && let Some(job) = self.attachment_jobs.iter_mut().find(|job| job.state == AttachmentJobState::Queued)
+        {
+            let mut captions = vec![job.caption.clone()];
+            captions.resize(job.paths.len(), String::new());
+            let sent = self.request.send(Request::Attach {
+                job_id: job.id,
+                peer: job.peer,
+                paths: job.paths.clone(),
+                caption: job.caption.clone(),
+                captions,
+                reply: job.reply,
+                send_as_id: job.send_as_id,
+                group_as_album: job.options.group_as_album,
+                compress_photos: job.options.compress_photos,
+                send_as_document: job.options.send_as_document,
+                video_metadata: job.video_metadata.clone(),
+                silent: job.silent,
+            });
+            job.state = if sent.is_ok() {
+                AttachmentJobState::Uploading
+            } else {
+                AttachmentJobState::Failed("Não foi possível iniciar o envio.".into())
+            };
         }
     }
+
+    /// The worker's answer for a job. Only the job changes: the chat's draft,
+    /// reply and attachment box may already hold the next message.
+    fn finish_attachment_job(&mut self, job_id: u64, outcome: AttachmentSendOutcome) {
+        // Unknown jobs were cleared by a lock, logout or account switch.
+        let Some(index) = self.attachment_jobs.iter().position(|job| job.id == job_id) else {
+            return;
+        };
+        let job = &mut self.attachment_jobs[index];
+        let peer = job.peer;
+        let sent = outcome.sent_count.min(job.paths.len());
+        if sent > 0 {
+            // The caption and the reply went out with the first file.
+            job.caption.clear();
+            job.reply = None;
+            job.paths.drain(..sent);
+            job.video_metadata.drain(..sent);
+            job.items.drain(..sent);
+            job.rows.drain(..sent);
+            job.previews.drain(..sent);
+        }
+        let unsent = !job.paths.is_empty();
+        match outcome.error.filter(|_| unsent) {
+            Some(error) => {
+                job.state = AttachmentJobState::Failed(error.clone());
+                self.notify(error);
+            }
+            None => {
+                self.attachment_jobs.remove(index);
+                if outcome.cancelled && unsent {
+                    self.notify(self.pt_or_en("Envio cancelado.", "Sending cancelled."));
+                }
+            }
+        }
+        if let Some(row) = outcome.rows.iter().max_by_key(|row| row.id) {
+            self.advance_sent_dialog(row);
+        }
+        if self.peer == Some(peer) && self.active_topic.is_none() {
+            // Do not pull a reader back down when an old upload lands.
+            self.force_latest |= sent > 0 && self.at_bottom;
+            for row in outcome.rows {
+                self.upsert(row);
+            }
+            self.sync_upload_rows();
+        } else if let Some(stash) = self.page_stashes.get_mut(&peer) {
+            stash.retain(|row| !is_upload_row(row));
+            merge_cached_rows(stash, outcome.rows);
+        }
+        self.cleanup_pasted_files(peer);
+        self.pump_attachment_jobs();
+    }
+
+    /// Cancels a running job, or drops a waiting or failed one.
+    fn cancel_attachment_job(&mut self, job_id: u64) {
+        let Some(index) = self.attachment_jobs.iter().position(|job| job.id == job_id) else {
+            return;
+        };
+        let job = &mut self.attachment_jobs[index];
+        match job.state {
+            AttachmentJobState::Uploading => {
+                job.state = AttachmentJobState::Cancelling;
+                let _ = self.request.send(Request::CancelAttachments { job_id });
+            }
+            AttachmentJobState::Cancelling => {}
+            AttachmentJobState::Queued | AttachmentJobState::Failed(_) => {
+                let peer = job.peer;
+                self.attachment_jobs.remove(index);
+                self.cleanup_pasted_files(peer);
+            }
+        }
+    }
+
+    fn retry_attachment_job(&mut self, job_id: u64) {
+        if let Some(job) = self.attachment_jobs.iter_mut().find(|job| {
+            job.id == job_id && matches!(job.state, AttachmentJobState::Failed(_))
+        }) {
+            // A fresh id keeps late progress of the failed attempt out.
+            job.id = next_attachment_job_id();
+            job.items = attachment_progress_items(&job.paths);
+            job.state = AttachmentJobState::Queued;
+            self.pump_attachment_jobs();
+        }
+    }
+
+    /// Lock, logout and account switch: nothing queued may reach another session.
+    fn clear_attachment_jobs(&mut self) {
+        for job in self.attachment_jobs.drain(..) {
+            if job.state == AttachmentJobState::Uploading {
+                let _ = self.request.send(Request::CancelAttachments { job_id: job.id });
+            }
+        }
+        self.pending_previews.clear();
+    }
+
+    fn pt_or_en(&self, portuguese: &'static str, english: &'static str) -> &'static str {
+        if crate::rich_text::language_is_english(&self.language) { english } else { portuguese }
+    }
+
+    /// Upload queue of every chat, docked above the composer: one row per job
+    /// with its progress or error, retry and cancel.
+    fn attachment_queue_strip(&mut self, ui: &mut Ui) {
+        const ROW: f32 = 28.0;
+        if self.attachment_jobs.is_empty() {
+            return;
+        }
+        let theme = crate::theme::current(ui.ctx());
+        let colors = theme.colors;
+        let is_v2 = crate::theme::is_visual_v2(ui.ctx());
+        let queued = self.attachment_jobs.iter().filter(|job| job.state == AttachmentJobState::Queued).count();
+        let mut cancel = None;
+        let mut retry = None;
+        let height = ROW * self.attachment_jobs.len().min(4) as f32 + 8.0;
+        egui::Panel::bottom("attachment-queue")
+            .exact_size(height)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let mut area = ui.max_rect();
+                if is_v2 {
+                    let v2 = crate::visual_v2::WebV2Metrics::from_theme(&theme);
+                    area = crate::visual_v2::v2_chat_column_rect(area, &v2);
+                }
+                ui.painter().rect_filled(area, if is_v2 { 12 } else { 0 }, colors.window_bg);
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink2(vec2(12.0, 4.0))));
+                egui::ScrollArea::vertical().id_salt("attachment-queue-rows").auto_shrink(false).show(&mut ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for job in &self.attachment_jobs {
+                        let name = self.dialogs.iter().find(|row| row.id == job.peer).map_or("", dialog_title);
+                        let files = match job.paths.len() {
+                            1 => self.pt_or_en("1 arquivo", "1 file").to_owned(),
+                            count => format!("{count} {}", self.pt_or_en("arquivos", "files")),
+                        };
+                        let (text, color) = match &job.state {
+                            AttachmentJobState::Uploading => {
+                                let mut text = format!(
+                                    "{} {files} · {name} · {:.0}%",
+                                    self.pt_or_en("Enviando", "Sending"),
+                                    job.progress() * 100.0,
+                                );
+                                if queued > 0 {
+                                    text += &format!(" · {queued} {}", self.pt_or_en("na fila", "queued"));
+                                }
+                                (text, colors.window_fg)
+                            }
+                            AttachmentJobState::Cancelling => {
+                                (format!("{} {files} · {name}", self.pt_or_en("Cancelando", "Cancelling")), colors.window_sub_text_fg)
+                            }
+                            AttachmentJobState::Queued => {
+                                (format!("{}: {files} · {name}", self.pt_or_en("Na fila", "Queued")), colors.window_sub_text_fg)
+                            }
+                            AttachmentJobState::Failed(error) => (
+                                format!("{} {files} · {name}: {error}", self.pt_or_en("Falha ao enviar", "Could not send")),
+                                colors.attention_button_fg,
+                            ),
+                        };
+                        ui.push_id(job.id, |ui| {
+                            ui.allocate_ui_with_layout(
+                                vec2(ui.available_width(), ROW),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let failed = matches!(job.state, AttachmentJobState::Failed(_));
+                                    if job.state != AttachmentJobState::Cancelling
+                                        && ui
+                                            .small_button(if failed {
+                                                self.pt_or_en("Descartar", "Discard")
+                                            } else {
+                                                self.pt_or_en("Cancelar", "Cancel")
+                                            })
+                                            .clicked()
+                                    {
+                                        cancel = Some(job.id);
+                                    }
+                                    if failed && ui.small_button(self.pt_or_en("Tentar novamente", "Try again")).clicked() {
+                                        retry = Some(job.id);
+                                    }
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        ui.add(egui::Label::new(egui::RichText::new(&text).size(13.0).color(color)).truncate())
+                                            .on_hover_text(&text);
+                                    });
+                                },
+                            );
+                        });
+                    }
+                });
+            });
+        if let Some(job) = cancel {
+            self.cancel_attachment_job(job);
+        }
+        if let Some(job) = retry {
+            self.retry_attachment_job(job);
+        }
+    }
+
     /// Drops a peer's transient rows and failure entry once the session
     /// confirms the send (or the chat state resets).
     fn clear_transient_sends(&mut self, peer: i64) {
@@ -22763,10 +23032,9 @@ impl CacheChat {
         if self.peer != Some(peer) {
             return;
         }
-        self.pending_previews.retain(|(pending_peer, _), _| *pending_peer != peer);
         let before = self.history.len();
         self.history
-            .retain(|row| row.peer_id != peer || !row.send_state.is_transient());
+            .retain(|row| row.peer_id != peer || !row.send_state.is_transient() || is_upload_row(row));
         if self.history.len() != before {
             self.layout.clear();
         }
@@ -22779,7 +23047,7 @@ impl CacheChat {
         let failed = self
             .history
             .iter_mut()
-            .find(|row| row.peer_id == peer && row.send_state == chats::SendState::Pending)
+            .find(|row| row.peer_id == peer && row.send_state == chats::SendState::Pending && !is_upload_row(row))
             .map(|row| {
                 row.send_state = chats::SendState::Failed;
                 (row.text.clone(), row.reply_to_id)
@@ -22816,7 +23084,7 @@ impl CacheChat {
         if let Some(row) = self
             .history
             .iter_mut()
-            .find(|row| row.peer_id == peer && row.send_state == chats::SendState::Failed)
+            .find(|row| row.peer_id == peer && row.send_state == chats::SendState::Failed && !is_upload_row(row))
         {
             row.send_state = chats::SendState::Pending;
             self.layout.clear();
@@ -22838,7 +23106,7 @@ impl CacheChat {
             if let Some(row) = self
                 .history
                 .iter_mut()
-                .find(|row| row.peer_id == peer && row.send_state == chats::SendState::Pending)
+                .find(|row| row.peer_id == peer && row.send_state == chats::SendState::Pending && !is_upload_row(row))
             {
                 row.send_state = chats::SendState::Failed;
                 self.layout.clear();
@@ -22884,8 +23152,7 @@ impl CacheChat {
                     .strip_prefix("egui-attachment-")
                     .and_then(|rest| rest.split_once('-'))
                     .and_then(|(job, item)| Some((job.parse::<u64>().ok()?, item.parse::<usize>().ok()?)))
-                    && let Some(progress) = self.attachment_send.as_mut()
-                    && progress.job_id == job
+                    && let Some(progress) = self.attachment_jobs.iter_mut().find(|queued| queued.id == job)
                     && let Some(item) = progress.items.get_mut(item)
                 {
                     item.uploaded = bytes.min(item.total);
@@ -23318,13 +23585,21 @@ impl CacheChat {
     }
 
     fn cleanup_pasted_files(&mut self, peer: i64) {
-        let queue = self.attachments.get(&peer).map_or(&[][..], Vec::as_slice);
+        // Files of unfinished jobs are still to be read by the upload worker.
+        let queue: Vec<PathBuf> = self
+            .attachments
+            .get(&peer)
+            .into_iter()
+            .chain(self.attachment_jobs.iter().filter(|job| job.peer == peer).map(|job| &job.paths))
+            .flatten()
+            .cloned()
+            .collect();
         let stashed = self
             .draft_stashes
             .get(&peer)
             .map_or(&[][..], |stash| stash.attachments.as_slice());
         let remove_files = if let Some(files) = self.pasted_attachment_files.get_mut(&peer) {
-            prune_pasted_image_files(files, queue, stashed);
+            prune_pasted_image_files(files, &queue, stashed);
             files.is_empty()
         } else {
             false
@@ -25155,19 +25430,11 @@ impl CacheChat {
         if send_as_id.is_some() && !queued_attachments.is_empty() {
             ui.weak("A seleção de remetente vale para texto; remova os anexos para enviar.");
         }
-        // The album and compress choices live in the SendFilesBox modal.
-        let options = self
-            .attachment_options
-            .get(&peer)
-            .copied()
-            .unwrap_or_default();
         let mut begin_voice: Option<VoiceGesture> = None;
         // Set when the send button dispatched an immediate text send; the
         // pending bubble is entered after the closure, which holds the draft
         // borrow.
         let mut pending_send = None;
-        let mut sent_attachments = false;
-        let mut pending_attachments = None;
         let mut selected_bot_command: Option<String> = None;
         // tdesktop: a private bot chat with commands gets the blue "Menu"
         // pill left of the attach button (and no "/" button on the right).
@@ -25606,7 +25873,10 @@ impl CacheChat {
                 && self.sending.is_none()
                 && send_as_ready
                 && slowmode_left.is_none()
-                && ((!draft.text.trim().is_empty() && can_send_text) || has_attachment);
+                // Files leave through the SendFilesBox, never with this button.
+                && !has_attachment
+                && !draft.text.trim().is_empty()
+                && can_send_text;
             let can_schedule = ready
                 && can_send_text
                 && self.active_topic.is_none()
@@ -25834,30 +26104,6 @@ impl CacheChat {
                 // Toolbar entities and input replacements ride the wire as
                 // typing markers; the core parser turns them into entities.
                 let wire_text = draft.markdown_text();
-                let attachment_paths = if can_attach {
-                    self.attachments.get(&peer).cloned().unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                    sent_attachments = !attachment_paths.is_empty();
-                    let attachment_captions = self
-                            .attachment_captions
-                    .get(&peer)
-                    .cloned()
-                    .unwrap_or_default();
-                let attachment_job_id = next_attachment_job_id();
-                let attachment_sizes: Vec<u64> = attachment_paths
-                    .iter()
-                    .map(|path| path.metadata().ok().map_or(0, |metadata| metadata.len()))
-                    .collect();
-                let video_metadata = attachment_paths
-                    .iter()
-                    .map(|path| {
-                        self.attachment_media
-                            .get(path)
-                            .and_then(|preview| preview.video_upload_metadata())
-                    })
-                    .collect();
                 let mut immediate_send = None;
                 let request = match self.composing {
                     Some((id, true)) => Request::Edit {
@@ -25867,51 +26113,21 @@ impl CacheChat {
                     },
                     reply => {
                         let reply = reply.map(|(id, _)| id);
-                        match attachment_paths {
-                            paths if !paths.is_empty() => {
-                                pending_attachments = Some((paths.clone(), wire_text.clone(), reply));
-                                Request::Attach {
-                                    job_id: attachment_job_id,
-                                    peer,
-                                    paths,
-                                    caption: wire_text.clone(),
-                                    captions: attachment_captions,
-                                    reply,
-                                    send_as_id,
-                                    group_as_album: options.group_as_album,
-                                    compress_photos: options.compress_photos,
-                                    send_as_document: options.send_as_document,
-                                    video_metadata,
-                                    silent: self.send_silent,
-                                }
-                            }
-                            _ => {
-                                immediate_send = Some((wire_text.clone(), reply));
-                                Request::Send {
-                                    peer,
-                                    topic: self.active_topic.as_ref().filter(|topic| topic.peer == peer).map(|topic| topic.id),
-                                    text: wire_text,
-                                    reply,
-                                    schedule_date: None,
-                                    send_as_id,
-                                    silent: self.send_silent,
-                                }
-                            }
+                        immediate_send = Some((wire_text.clone(), reply));
+                        Request::Send {
+                            peer,
+                            topic: self.active_topic.as_ref().filter(|topic| topic.peer == peer).map(|topic| topic.id),
+                            text: wire_text,
+                            reply,
+                            schedule_date: None,
+                            send_as_id,
+                            silent: self.send_silent,
                         }
                     }
                 };
                 if self.request.send(request).is_ok() {
                     self.sending = Some(peer);
                     self.send_silent = false;
-                    if !attachment_sizes.is_empty() {
-                        self.attachment_send = Some(AttachmentSendProgress {
-                            job_id: attachment_job_id,
-                            items: attachment_sizes
-                                .into_iter()
-                                .map(|total| AttachmentItemProgress { uploaded: 0, total })
-                                .collect(),
-                        });
-                    }
                     self.sending_closed_edit_draft = using_closed_edit_draft.then_some(peer);
                     // Keep the composer keyboard-focused after sending, like
                     // tdesktop: one-shot refocus on the next frame.
@@ -25947,7 +26163,7 @@ impl CacheChat {
         if attachment_queue_full {
             self.notify(format!("A fila aceita até {MAX_ATTACHMENT_FILES} arquivos."));
         }
-        if pending_send.is_some() || sent_attachments {
+        if pending_send.is_some() {
             // The message left the composer; Telegram clears the input so the
             // next message starts empty.
             if let Some(draft) = self.drafts.get_mut(&peer) {
@@ -25955,9 +26171,6 @@ impl CacheChat {
                 draft.selection = (0, 0);
             }
             self.draft_sent(peer);
-        }
-        if let Some((paths, caption, reply)) = pending_attachments {
-            self.begin_pending_attachments(peer, &paths, caption, reply, ui.ctx());
         }
         if let Some((text, reply)) = pending_send {
             self.begin_pending_send(peer, text, reply);
@@ -26570,15 +26783,8 @@ impl CacheChat {
             }
         }
         let queued_attachments = self.attachments.get(&peer).cloned().unwrap_or_default();
-        let options = self
-            .attachment_options
-            .get(&peer)
-            .copied()
-            .unwrap_or_default();
         let mut begin_voice: Option<VoiceGesture> = None;
         let mut pending_send = None;
-        let mut sent_attachments = false;
-        let mut pending_attachments = None;
         let bot_chat = self.dialogs.iter().any(|dialog| dialog.id == peer && dialog.bot);
         let mut selected_bot_command = None;
 
@@ -26777,7 +26983,10 @@ impl CacheChat {
             && self.sending.is_none()
             && send_as_ready
             && slowmode_left.is_none()
-            && ((!draft.text.trim().is_empty() && can_send_text) || has_attachment);
+            // Files leave through the SendFilesBox, never with this button.
+            && !has_attachment
+            && !draft.text.trim().is_empty()
+            && can_send_text;
         let can_schedule = ready
             && can_send_text
             && self.active_topic.is_none()
@@ -27217,29 +27426,6 @@ impl CacheChat {
         };
         if clicked {
             let wire_text = draft.markdown_text();
-            let attachment_paths = if can_attach {
-                self.attachments.get(&peer).cloned().unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let attachment_captions = self
-                .attachment_captions
-                .get(&peer)
-                .cloned()
-                .unwrap_or_default();
-            let attachment_job_id = next_attachment_job_id();
-            let attachment_sizes: Vec<u64> = attachment_paths
-                .iter()
-                .map(|path| path.metadata().ok().map_or(0, |metadata| metadata.len()))
-                .collect();
-            let video_metadata = attachment_paths
-                .iter()
-                .map(|path| {
-                    self.attachment_media
-                        .get(path)
-                        .and_then(|preview| preview.video_upload_metadata())
-                })
-                .collect();
             let mut immediate_send = None;
             let request = match self.composing {
                 Some((id, true)) => Request::Edit {
@@ -27249,51 +27435,21 @@ impl CacheChat {
                 },
                 reply => {
                     let reply = reply.map(|(id, _)| id);
-                    match attachment_paths {
-                        paths if !paths.is_empty() => {
-                            pending_attachments = Some((paths.clone(), wire_text.clone(), reply));
-                            Request::Attach {
-                                job_id: attachment_job_id,
-                                peer,
-                                paths,
-                                caption: wire_text.clone(),
-                                captions: attachment_captions,
-                                reply,
-                                send_as_id,
-                                group_as_album: options.group_as_album,
-                                compress_photos: options.compress_photos,
-                                send_as_document: options.send_as_document,
-                                video_metadata,
-                                silent: self.send_silent,
-                            }
-                        }
-                        _ => {
-                            immediate_send = Some((wire_text.clone(), reply));
-                            Request::Send {
-                                peer,
-                                topic: self.active_topic.as_ref().filter(|topic| topic.peer == peer).map(|topic| topic.id),
-                                text: wire_text,
-                                reply,
-                                schedule_date: None,
-                                send_as_id,
-                                silent: self.send_silent,
-                            }
-                        }
+                    immediate_send = Some((wire_text.clone(), reply));
+                    Request::Send {
+                        peer,
+                        topic: self.active_topic.as_ref().filter(|topic| topic.peer == peer).map(|topic| topic.id),
+                        text: wire_text,
+                        reply,
+                        schedule_date: None,
+                        send_as_id,
+                        silent: self.send_silent,
                     }
                 }
             };
             if self.request.send(request).is_ok() {
                 self.sending = Some(peer);
                 self.send_silent = false;
-                if !attachment_sizes.is_empty() {
-                    self.attachment_send = Some(AttachmentSendProgress {
-                        job_id: attachment_job_id,
-                        items: attachment_sizes
-                            .into_iter()
-                            .map(|total| AttachmentItemProgress { uploaded: 0, total })
-                            .collect(),
-                    });
-                }
                 self.sending_closed_edit_draft = using_closed_edit_draft.then_some(peer);
                 self.composer_focus_pending = true;
                 pending_send = immediate_send;
@@ -27322,7 +27478,7 @@ impl CacheChat {
                 "A fila aceita até {MAX_ATTACHMENT_FILES} arquivos."
             ));
         }
-        if pending_send.is_some() || sent_attachments {
+        if pending_send.is_some() {
             // The message left the composer; Telegram clears the input so the
             // next message starts empty.
             if let Some(draft) = self.drafts.get_mut(&peer) {
@@ -27330,9 +27486,6 @@ impl CacheChat {
                 draft.selection = (0, 0);
             }
             self.draft_sent(peer);
-        }
-        if let Some((paths, caption, reply)) = pending_attachments {
-            self.begin_pending_attachments(peer, &paths, caption, reply, ui.ctx());
         }
         if let Some((text, reply)) = pending_send {
             self.begin_pending_send(peer, text, reply);
@@ -27964,13 +28117,11 @@ impl CacheChat {
         }
         let mut captions = vec![caption.clone()];
         captions.resize(paths.len(), String::new());
-        self.attachment_captions.insert(peer, captions.clone());
+        self.attachment_captions.insert(peer, captions);
         self.attachment_options.insert(peer, options);
         if send {
-            // The box closes as soon as the upload starts: progress shows on
-            // the optimistic thumbnails already in the chat.
-            let pending_paths = paths.clone();
-            let pending_caption = caption.clone();
+            // The box closes at once and the composer is free: the job owns
+            // the files from here and shows in the chat and the queue strip.
             let video_metadata = paths
                 .iter()
                 .map(|path| {
@@ -27979,54 +28130,36 @@ impl CacheChat {
                         .and_then(crate::attachment_media::AttachmentPreview::video_upload_metadata)
                 })
                 .collect();
-            let job_id = next_attachment_job_id();
-            let sizes = paths
-                .iter()
-                .map(|path| path.metadata().ok().map_or(0, |metadata| metadata.len()))
-                .collect::<Vec<_>>();
-            let request = Request::Attach {
-                job_id,
+            let id = next_attachment_job_id();
+            let (rows, previews) = self.pending_attachment_rows(peer, id, &paths, &caption, reply, ctx);
+            self.attachment_jobs.push(AttachmentJob {
+                id,
                 peer,
+                items: attachment_progress_items(&paths),
                 paths,
                 caption,
-                captions,
                 reply,
                 send_as_id,
-                group_as_album: options.group_as_album,
-                compress_photos: options.compress_photos,
-                send_as_document: options.send_as_document,
+                options,
                 video_metadata,
-                silent: self.send_silent,
-            };
-            if self.request.send(request).is_ok() {
-                self.send_silent = false;
-                self.begin_pending_attachments(
-                    peer,
-                    &pending_paths,
-                    pending_caption,
-                    reply,
-                    ctx,
-                );
-                self.sending = Some(peer);
-                self.attachment_send = Some(AttachmentSendProgress {
-                    job_id,
-                    items: sizes
-                        .into_iter()
-                        .map(|total| AttachmentItemProgress { uploaded: 0, total })
-                        .collect(),
-                });
-                self.sending_closed_edit_draft = None;
-                self.composer_focus_pending = true;
-                ctx.data_mut(|data| data.remove_temp::<usize>(egui::Id::new(("attachment-caption-focus", peer))));
-                // The upload leaves the box: the queue now lives in the
-                // optimistic chat bubbles until the session confirms it.
-                self.attachments.remove(&peer);
-                self.attachment_captions.remove(&peer);
-                self.attachment_options.remove(&peer);
-                self.attachment_thumbnails.clear();
-            } else {
-                self.error = Some("Não foi possível iniciar o envio.".into());
+                silent: std::mem::take(&mut self.send_silent),
+                state: AttachmentJobState::Queued,
+                rows,
+                previews,
+            });
+            if reply.is_some() {
+                self.composing = None;
             }
+            self.force_latest = true;
+            // The closed caption must not hold the keyboard against the composer.
+            ctx.memory_mut(|memory| memory.stop_text_input());
+            self.composer_focus_pending = true;
+            ctx.data_mut(|data| data.remove_temp::<usize>(egui::Id::new(("attachment-caption-focus", peer))));
+            self.attachments.remove(&peer);
+            self.attachment_captions.remove(&peer);
+            self.attachment_options.remove(&peer);
+            self.attachment_thumbnails.clear();
+            self.pump_attachment_jobs();
         }
     }
 
@@ -41578,7 +41711,11 @@ impl CacheChat {
         let metrics = theme.metrics;
         let colors = theme.colors;
         let is_v2 = crate::theme::is_visual_v2(ui.ctx());
+        // Reconnecting resumes a queue that was waiting for the session.
+        self.pump_attachment_jobs();
+        self.sync_upload_rows();
         if self.peer.is_none() {
+            self.attachment_queue_strip(ui);
             // Web K and tdesktop show only the wallpaper plus a hint pill, no topbar.
             crate::bubble::paint_date_pill(
                 ui.painter(),
@@ -42096,6 +42233,7 @@ impl CacheChat {
                     });
             }
         }
+        self.attachment_queue_strip(ui);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if !is_v2 {
             self.show_music_mini_player(ui);
@@ -42983,7 +43121,7 @@ impl CacheChat {
                     )
                         .clicked()
                 {
-                    retry_send = Some(key.0);
+                    retry_send = Some(key);
                 }
                 if has_spoiler
                     && !self.revealed_spoilers.contains(&key)
@@ -43169,17 +43307,11 @@ impl CacheChat {
                 }
                 // A queued attachment shows its upload progress as a ring on
                 // the optimistic bubble.
-                if row.send_state.is_transient()
+                if row.send_state == chats::SendState::Pending
                     && matches!(row.kind.as_str(), "photo" | "video")
                     && let Some(rect) = output.media_rect
                 {
-                    let progress = self.attachment_send.as_ref().map_or(0.0, |job| {
-                        let uploaded: u64 = job.items.iter().map(|item| item.uploaded).sum();
-                        let total: u64 = job.items.iter().map(|item| item.total).sum();
-                        (total > 0)
-                            .then_some(uploaded as f32 / total as f32)
-                            .unwrap_or(0.0)
-                    });
+                    let progress = self.upload_job(key).map_or(0.0, AttachmentJob::progress);
                     paint_upload_ring(ui.painter(), rect.center(), 24.0, progress, Color32::WHITE);
                 }
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -44025,8 +44157,11 @@ impl CacheChat {
         if let Some(key) = open_comments {
             self.open_comments(key, ui.ctx());
         }
-        if let Some(peer) = retry_send {
-            self.retry_failed_send(peer);
+        if let Some(key) = retry_send {
+            match self.upload_job(key).map(|job| job.id) {
+                Some(job) => self.retry_attachment_job(job),
+                None => self.retry_failed_send(key.0),
+            }
         }
     }
 }
@@ -53163,10 +53298,7 @@ mod attachment_caption_tests {
             assert_eq!(attached.len(), 1, "v2={visual_v2}");
             assert_eq!(attached[0].2, "legenda");
             assert!(!d.box_open());
-            // The composer keeps the pending focus while the upload is in
-            // flight, then takes it once the session confirms.
-            assert!(d.app.composer_focus_pending, "v2={visual_v2}");
-            d.app.sending = None;
+            // The composer is free while the upload runs.
             d.frames(3);
             assert!(d.ctx.memory(|m| m.focused()).is_some(), "composer refocused, v2={visual_v2}");
             assert!(!d.app.composer_focus_pending, "v2={visual_v2}");
@@ -53276,6 +53408,198 @@ mod attachment_caption_tests {
             d.type_text("?");
             assert_eq!(d.draft(), "texto!?", "v2={visual_v2}");
         }
+    }
+
+    fn attach_jobs(d: &BoxDriver) -> Vec<(u64, i64, String)> {
+        d.requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::Attach { job_id, peer, caption, .. } => Some((job_id, peer, caption)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn outcome(rows: Vec<MessageRow>, sent_count: usize, error: Option<&str>, cancelled: bool) -> AttachmentSendOutcome {
+        AttachmentSendOutcome { rows, sent_count, error: error.map(str::to_owned), cancelled }
+    }
+
+    fn upload_rows(d: &BoxDriver) -> Vec<chats::SendState> {
+        d.app.history.iter().filter(|row| is_upload_row(row)).map(|row| row.send_state).collect()
+    }
+
+    fn send_image(d: &mut BoxDriver, caption: &str) {
+        d.paste_with_typed_text(caption);
+        d.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!d.box_open(), "the box closes on send");
+    }
+
+    #[test]
+    fn uploads_leave_the_composer_free_and_run_in_order() {
+        for v2 in [false, true] {
+            let mut d = BoxDriver::new(v2, true);
+            let pasted_exists = |d: &BoxDriver| d.app.attachment_jobs.iter().all(|job| job.paths.iter().all(|path| path.exists()));
+            d.app.send_silent = true;
+            d.app.composing = Some((12, false));
+            send_image(&mut d, "um");
+            assert!(d.app.composing.is_none() && !d.app.send_silent, "one-shot options leave with the job, v2={v2}");
+            assert_eq!((d.app.attachment_jobs[0].reply, d.app.attachment_jobs[0].silent), (Some(12), true));
+            send_image(&mut d, "dois");
+            send_image(&mut d, "três");
+            let started = attach_jobs(&d);
+            assert_eq!(started.len(), 1, "one upload at a time, v2={v2}");
+            assert_eq!(started[0].2, "um");
+            assert!(pasted_exists(&d), "queued pasted images stay on disk, v2={v2}");
+            assert_eq!(upload_rows(&d), [chats::SendState::Pending; 3], "v2={v2}");
+            assert!(d.texts.iter().any(|(text, _)| text.contains("2 na fila")), "v2={v2}: {:?}", d.texts);
+
+            // A text goes out during the upload; its answer keeps the bubbles.
+            d.type_text("texto");
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            let requests = d.requests();
+            assert!(matches!(&requests[..], [Request::Send { text, reply: None, .. }] if text == "texto"), "v2={v2}");
+            let (updates, receiver) = mpsc::channel();
+            d.app.updates = receiver;
+            let mut row = fixture_message(d.peer, last_sent_id(&d.app.history).unwrap() + 1, "texto", 1_700_000_000);
+            row.outgoing = true;
+            updates.send(Update::Sent { peer: d.peer, result: Ok(Some(row.clone())) }).unwrap();
+            d.app.receive(&d.ctx.clone());
+            d.frames(3);
+            assert!(d.app.history.iter().any(|shown| shown.id == row.id && shown.text == "texto"), "v2={v2}");
+            assert_eq!(upload_rows(&d).len(), 3, "v2={v2}");
+
+            // A newer draft and reply survive the completion; the next job starts.
+            d.type_text("rascunho");
+            d.app.composing = Some((12, false));
+            let peer = d.peer;
+            d.app.finish_attachment_job(started[0].0, outcome(vec![], 1, None, false));
+            d.frames(2);
+            assert_eq!(d.draft(), "rascunho", "v2={v2}");
+            assert_eq!(d.app.composing, Some((12, false)), "v2={v2}");
+            let next = attach_jobs(&d);
+            assert_eq!(next.iter().map(|job| (job.1, job.2.as_str())).collect::<Vec<_>>(), [(peer, "dois")], "v2={v2}");
+
+            // So does a newer attachment box.
+            d.app.queue_attachments(peer, vec![PathBuf::from("fixtures/preview.jpg")]);
+            d.frames(2);
+            d.app.finish_attachment_job(next[0].0, outcome(vec![], 1, None, false));
+            d.frames(2);
+            assert!(d.box_open(), "v2={v2}");
+            assert_eq!(d.caption(), "rascunho", "v2={v2}");
+            assert_eq!(attach_jobs(&d)[0].2, "três", "v2={v2}");
+        }
+    }
+
+    #[test]
+    fn upload_queue_keeps_each_chat_across_switches() {
+        let mut d = BoxDriver::new(false, true);
+        let first = d.peer;
+        send_image(&mut d, "daqui");
+        let mut dialog = d.app.dialogs.iter().find(|row| row.id == first).unwrap().clone();
+        dialog.id = first + 1;
+        d.app.dialogs.push(dialog);
+        d.app.open(first + 1);
+        d.peer = first + 1;
+        d.frames(3);
+        assert!(upload_rows(&d).is_empty(), "the bubble stays in its own chat");
+        send_image(&mut d, "de lá");
+        let started = attach_jobs(&d);
+        assert_eq!(started.iter().map(|job| job.1).collect::<Vec<_>>(), [first]);
+        d.app.finish_attachment_job(started[0].0, outcome(vec![fixture_message(first, 900, "daqui", 1_700_000_000)], 1, None, false));
+        assert!(d.app.history.iter().all(|row| row.peer_id == first + 1));
+        assert_eq!(attach_jobs(&d).iter().map(|job| job.1).collect::<Vec<_>>(), [first + 1]);
+        d.app.open(first);
+        d.frames(2);
+        assert!(upload_rows(&d).is_empty(), "no ghost bubble after returning");
+    }
+
+    #[test]
+    fn failed_upload_keeps_its_files_without_blocking_and_retries() {
+        for v2 in [false, true] {
+            let mut d = BoxDriver::new(v2, true);
+            send_image(&mut d, "falha");
+            send_image(&mut d, "segue");
+            let failed = attach_jobs(&d)[0].0;
+            let path = d.app.attachment_jobs[0].paths[0].clone();
+            d.app.finish_attachment_job(failed, outcome(vec![], 0, Some("sem rede"), false));
+            d.frames(3);
+            let running = attach_jobs(&d);
+            assert_eq!(running[0].2, "segue", "v2={v2}");
+            assert!(path.exists(), "the pasted image waits for the retry, v2={v2}");
+            assert_eq!(upload_rows(&d), [chats::SendState::Failed, chats::SendState::Pending], "v2={v2}");
+            assert!(d.texts.iter().any(|(text, _)| text.contains("sem rede")), "v2={v2}: {:?}", d.texts);
+            d.click_label("Tentar novamente");
+            assert!(attach_jobs(&d).is_empty(), "the retry waits its turn, v2={v2}");
+            d.app.finish_attachment_job(running[0].0, outcome(vec![], 1, None, false));
+            let retried = attach_jobs(&d);
+            assert_eq!(retried[0].2, "falha", "v2={v2}");
+            assert_ne!(retried[0].0, failed);
+            d.app.finish_attachment_job(retried[0].0, outcome(vec![], 1, None, false));
+            d.frames(2);
+            assert!(d.app.attachment_jobs.is_empty() && upload_rows(&d).is_empty(), "v2={v2}");
+            assert!(!path.exists(), "sent pasted images are cleaned up, v2={v2}");
+        }
+    }
+
+    #[test]
+    fn partly_sent_upload_retries_only_the_tail_without_repeating_the_caption() {
+        let mut d = BoxDriver::new(false, true);
+        let peer = d.peer;
+        d.app.queue_attachments(peer, vec![PathBuf::from("fixtures/preview.jpg"), PathBuf::from("fixtures/motion.gif")]);
+        d.frames(3);
+        d.type_text("legenda");
+        d.key(egui::Key::Enter, egui::Modifiers::NONE);
+        let id = attach_jobs(&d)[0].0;
+        d.app.finish_attachment_job(id, outcome(vec![], 1, Some("caiu"), false));
+        let id = d.app.attachment_jobs[0].id;
+        d.app.retry_attachment_job(id);
+        assert_eq!(attach_requests(d.requests()), [(peer, 1, String::new(), vec![String::new()])]);
+    }
+
+    #[test]
+    fn cancel_works_for_running_and_queued_uploads_and_lock_clears_the_queue() {
+        for v2 in [false, true] {
+            let mut d = BoxDriver::new(v2, true);
+            for caption in ["um", "dois", "três"] {
+                send_image(&mut d, caption);
+            }
+            let running = attach_jobs(&d)[0].0;
+            let queued = d.app.attachment_jobs[1].id;
+            d.app.cancel_attachment_job(queued);
+            // The strip's first button belongs to the running job.
+            d.frames(2);
+            d.click_label("Cancelar");
+            assert!(
+                d.requests.try_iter().any(|request| matches!(request, Request::CancelAttachments { job_id } if job_id == running)),
+                "v2={v2}"
+            );
+            assert_eq!(d.app.attachment_jobs[0].state, AttachmentJobState::Cancelling, "v2={v2}");
+            d.app.finish_attachment_job(running, outcome(vec![], 0, None, true));
+            assert_eq!(attach_jobs(&d).iter().map(|job| job.2.as_str()).collect::<Vec<_>>(), ["três"], "v2={v2}");
+            let last = d.app.attachment_jobs[0].id;
+            d.app.clear_locked_view(&d.ctx.clone());
+            assert!(d.app.attachment_jobs.is_empty(), "v2={v2}");
+            assert!(d.requests.try_iter().any(|request| matches!(request, Request::CancelAttachments { job_id } if job_id == last)));
+            // The late answer of a cleared job changes nothing.
+            d.app.finish_attachment_job(last, outcome(vec![], 0, Some("tarde"), false));
+            assert!(d.app.attachment_jobs.is_empty() && d.app.notice.is_none(), "v2={v2}");
+        }
+    }
+
+    #[test]
+    fn upload_queue_waits_for_the_connection_and_speaks_english() {
+        let mut d = BoxDriver::new(false, true);
+        d.app.connected = false;
+        d.app.language = "en".into();
+        let peer = d.peer;
+        d.app.queue_attachments(peer, vec![PathBuf::from("fixtures/preview.jpg")]);
+        d.frames(3);
+        d.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(attach_jobs(&d).is_empty());
+        assert!(d.texts.iter().any(|(text, _)| text.starts_with("Queued: 1 file")), "{:?}", d.texts);
+        d.app.connected = true;
+        d.frames(1);
+        assert_eq!(attach_jobs(&d).len(), 1);
     }
 
     #[test]
