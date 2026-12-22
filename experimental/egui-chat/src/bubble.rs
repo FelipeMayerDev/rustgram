@@ -14,6 +14,8 @@ use crate::visual_v2::{WebV2Metrics, v2_chat_column_rect};
 use crate::{appearance::Icon, icons};
 
 pub const UNREAD_DIVIDER_HEIGHT: f32 = 32.0;
+/// Space between the divider and the first unread message.
+const UNREAD_DIVIDER_GAP: f32 = 8.0;
 
 /// Visual v2 (Telegram Web K) bubble drop shadow `rgba(16, 35, 47, 0.15)`.
 const V2_BUBBLE_SHADOW_RGB: (u8, u8, u8) = (16, 16, 16);
@@ -3180,7 +3182,7 @@ impl Bubble {
         self.height
             + self.buttons_height
             + if self.day.is_some() { day_height } else { 0.0 }
-            + if self.unread_divider { UNREAD_DIVIDER_HEIGHT } else { 0.0 }
+            + if self.unread_divider { UNREAD_DIVIDER_HEIGHT + UNREAD_DIVIDER_GAP } else { 0.0 }
             + self.gap_below
     }
 
@@ -3316,7 +3318,7 @@ impl Bubble {
         }
         if self.unread_divider {
             paint_unread_divider(p, column, top + UNREAD_DIVIDER_HEIGHT * 0.5, theme, is_v2);
-            top += UNREAD_DIVIDER_HEIGHT;
+            top += UNREAD_DIVIDER_HEIGHT + UNREAD_DIVIDER_GAP;
         }
 
         if let Some(label) = &self.service {
@@ -3594,7 +3596,7 @@ impl Bubble {
                 );
                 // Desktop places the thumbnail before the quote, Web after it.
                 let thumb_left = self.reply_thumb && !is_v2;
-                let text_x = inner_x + if thumb_left { 54.0 } else { 8.0 };
+                let text_x = area.left() + if thumb_left { 54.0 } else { 8.0 };
                 let clip_rect = Rect::from_min_max(
                     pos2(text_x - 3.0, area.top()),
                     pos2(area.right() - if self.reply_thumb && is_v2 { 48.0 } else { 5.0 }, area.bottom()),
@@ -5293,6 +5295,7 @@ mod tests {
         let ctx = egui::Context::default();
         let theme = theme::DEFAULT_THEME;
         appearance::apply_theme(&ctx, theme);
+        let mut quotes = Vec::new();
         let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
             for outgoing in [false, true] {
                 let target = test_message(1, false, 11, "Ana", "Mensagem original citada");
@@ -5311,6 +5314,7 @@ mod tests {
                     None, None, false, false,
                 );
                 let quote = painted.reply_rect.expect("quote block");
+                quotes.push(quote);
                 let sticker = painted.media_rect.expect("large sticker");
                 assert!((quote.top() - sticker.top()).abs() < 0.5, "quote and sticker align at top");
                 if outgoing {
@@ -5330,6 +5334,7 @@ mod tests {
                     None, None, false, false,
                 );
                 assert!(narrow_painted.reply_rect.unwrap().bottom() <= narrow_painted.media_rect.unwrap().top());
+                quotes.push(narrow_painted.reply_rect.unwrap());
                 assert!(narrow.width <= 250.0, "narrow bubble must respect available width");
             }
             let (text_width, show_thumb) = super::v1_sticker_reply_text_width(72.0, true, true);
@@ -5337,6 +5342,15 @@ mod tests {
             assert!(text_width >= 40.0);
         });
         result.textures_delta.clear();
+        // The quoted name is painted inside its own box, never over the sticker.
+        let names: Vec<_> = result.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "Ana" => Some(text.pos),
+            _ => None,
+        }).collect();
+        assert_eq!(names.len(), quotes.len());
+        for (name, quote) in names.iter().zip(&quotes) {
+            assert!(quote.contains(*name), "{name:?} outside {quote:?}");
+        }
     }
 
     #[test]
