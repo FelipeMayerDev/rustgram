@@ -46,16 +46,7 @@ pub fn show(ctx: &Context, fixture: bool) -> bool {
             ui.add_space(12.0);
 
             ui.vertical_centered(|ui| {
-                let (logo, _) = ui.allocate_exact_size(vec2(72.0, 72.0), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(logo.center(), 32.0, theme.colors.active_button_bg);
-                ui.painter().text(
-                    logo.center(),
-                    Align2::CENTER_CENTER,
-                    "O",
-                    FontId::proportional(34.0),
-                    Color32::WHITE,
-                );
+                crate::appearance::app_icon(ui, 72.0);
                 ui.add_space(7.0);
                 ui.label(egui::RichText::new("Rustgram").size(23.0).strong());
                 ui.label(

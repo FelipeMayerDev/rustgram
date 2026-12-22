@@ -101,6 +101,12 @@ pub struct Handles {
 pub struct DialogCursor {
     pub iter: DialogIter,
     pub loaded: usize,
+    /// Cached (peer, last message) pairs when the walk began.
+    pub before: Vec<(i64, i32)>,
+    /// Chats the walk returned so far.
+    pub seen: std::collections::HashSet<i64>,
+    /// Defunct groups it skipped; the server's total counts them.
+    pub skipped: usize,
 }
 
 pub type RecentMessages = Arc<std::sync::Mutex<

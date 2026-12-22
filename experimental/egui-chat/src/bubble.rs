@@ -352,7 +352,7 @@ fn media_time_overlay_bg(visual_v2: bool, colors: theme::Palette) -> Color32 {
 }
 
 /// Full-row selection highlight band spanning the entire history viewport width behind a
-/// selected bubble in Visual v2 (`rgba(119, 48, 144, 0.40)` in Night).
+/// selected bubble in Visual v2 (`rgba(46, 155, 224, 0.30)` in Night).
 fn v2_selection_row_rect(history: Rect, bubble: Rect, buttons_height: f32) -> Rect {
     Rect::from_min_max(
         pos2(history.left(), bubble.top() - 2.0),
@@ -3315,7 +3315,7 @@ impl Bubble {
             };
         }
         if self.unread_divider {
-            paint_unread_divider(p, column, top + UNREAD_DIVIDER_HEIGHT * 0.5, theme);
+            paint_unread_divider(p, column, top + UNREAD_DIVIDER_HEIGHT * 0.5, theme, is_v2);
             top += UNREAD_DIVIDER_HEIGHT;
         }
 
@@ -4405,8 +4405,10 @@ impl Bubble {
                     rect.right() - self.pad_x - 4.5,
                     time_y + self.meta.size().y * 0.52,
                 );
+                // The dialog list shares this token on its own surface; here it sits on the bubble.
+                let tick = theme::ensure_contrast(colors.sent_tick, colors.msg_out_bg, 2.8);
                 match row.send_state {
-                    chats::SendState::Pending => appearance::draw_send_clock(p, center, colors.sent_tick),
+                    chats::SendState::Pending => appearance::draw_send_clock(p, center, tick),
                     chats::SendState::Failed => {
                         retry_rect = Some(appearance::draw_send_failed(p, center, colors.send_failed_fg));
                     }
@@ -4415,9 +4417,9 @@ impl Bubble {
                             pos2(rect.right() - self.pad_x, time_y + self.meta.size().y * 0.52);
                         let read = row.id <= read_outbox;
                         if is_v2 {
-                            appearance::draw_checkmarks_v2(p, right_center, read, colors.sent_tick);
+                            appearance::draw_checkmarks_v2(p, right_center, read, tick);
                         } else {
-                            appearance::draw_checkmarks(p, right_center, read, colors.sent_tick);
+                            appearance::draw_checkmarks(p, right_center, read, tick);
                         }
                     }
                 }
@@ -4725,10 +4727,7 @@ fn paint_date_pill_at(
     p.galley(rect.center() - galley.size() * 0.5, galley, pill.fg);
 }
 
-fn paint_unread_divider(p: &egui::Painter, history: Rect, center_y: f32, theme: Theme) {
-    // tdesktop HistoryView::UnreadBar::paint: full-width historyUnreadBarBg
-    // strip, 1px historyUnreadBarBorder lines top and bottom, centered
-    // historyUnreadBarFg label.
+fn paint_unread_divider(p: &egui::Painter, history: Rect, center_y: f32, theme: Theme, is_v2: bool) {
     let colors = theme.colors;
     let label = p.layout_no_wrap(
         "Mensagens não lidas".to_owned(),
@@ -4739,10 +4738,21 @@ fn paint_unread_divider(p: &egui::Painter, history: Rect, center_y: f32, theme: 
         pos2(history.left(), center_y - UNREAD_DIVIDER_HEIGHT * 0.5),
         vec2(history.width(), UNREAD_DIVIDER_HEIGHT),
     );
-    p.rect_filled(bar, 0.0, colors.history_unread_bar_bg);
-    let line = |y: f32| Rect::from_x_y_ranges(bar.x_range(), y..=y + 1.0);
-    p.rect_filled(line(bar.top()), 0.0, colors.history_unread_bar_border);
-    p.rect_filled(line(bar.bottom() - 1.0), 0.0, colors.history_unread_bar_border);
+    if is_v2 {
+        let inset = 12.0;
+        let gap = label.size().x * 0.5 + 10.0;
+        let center = bar.center().x;
+        if center - gap > bar.left() + inset {
+            let stroke = Stroke::new(1.0, colors.history_unread_bar_fg.gamma_multiply(0.55));
+            p.hline(bar.left() + inset..=center - gap, center_y, stroke);
+            p.hline(center + gap..=bar.right() - inset, center_y, stroke);
+        }
+    } else {
+        p.rect_filled(bar, 0.0, colors.history_unread_bar_bg);
+        let line = |y: f32| Rect::from_x_y_ranges(bar.x_range(), y..=y + 1.0);
+        p.rect_filled(line(bar.top()), 0.0, colors.history_unread_bar_border);
+        p.rect_filled(line(bar.bottom() - 1.0), 0.0, colors.history_unread_bar_border);
+    }
     p.galley(bar.center() - label.size() * 0.5, label, colors.history_unread_bar_fg);
 }
 
@@ -5017,35 +5027,47 @@ mod tests {
     #[test]
     fn unread_bar_paints_theme_tokens_in_v1_and_v2_day_and_night() {
         use eframe::egui::{self, Shape, pos2, vec2};
-        for (theme, light) in [
-            (super::theme::DEFAULT_THEME, false),
-            (super::theme::LIGHT_THEME, true),
-            (crate::visual_v2::WEB_V2_NIGHT_THEME, false),
-            (crate::visual_v2::WEB_V2_DAY_THEME, true),
+        for (theme, light, is_v2) in [
+            (super::theme::DEFAULT_THEME, false, false),
+            (super::theme::LIGHT_THEME, true, false),
+            (crate::visual_v2::WEB_V2_NIGHT_THEME, false, true),
+            (crate::visual_v2::WEB_V2_DAY_THEME, true, true),
         ] {
             let ctx = egui::Context::default();
             super::appearance::apply_theme(&ctx, theme);
             let result = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let history = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0));
-                super::paint_unread_divider(ui.painter(), history, 100.0, theme);
+                super::paint_unread_divider(ui.painter(), history, 100.0, theme, is_v2);
             });
+            let mut lines = Vec::new();
             let mut fills = Vec::new();
             let mut label = None;
             for clipped in &result.shapes {
                 match &clipped.shape {
                     Shape::Rect(rect) => fills.push((rect.rect, rect.fill)),
-                    Shape::Text(text) => label = Some(text.fallback_color),
+                    Shape::LineSegment { points, .. } => lines.push(*points),
+                    Shape::Text(text) => label = Some(text),
                     _ => {}
                 }
             }
             let colors = theme.colors;
+            let label = label.expect("unread label");
+            assert_eq!(label.fallback_color, colors.history_unread_bar_fg);
+            if is_v2 {
+                assert!(fills.is_empty());
+                assert_eq!(lines.len(), 2);
+                assert!(lines.iter().flatten().all(|p| p.y == 100.0));
+                assert!(lines[0][1].x < label.pos.x);
+                assert!(lines[1][0].x > label.pos.x + label.galley.size().x);
+                assert_eq!(lines[0][1].x + lines[1][0].x, 600.0);
+                continue;
+            }
             let (bar, bg) = fills[0];
             assert_eq!(bg, colors.history_unread_bar_bg);
             assert_eq!(bar.height(), super::UNREAD_DIVIDER_HEIGHT);
             assert_eq!(bar.width(), 600.0);
             assert!(fills[1..].iter().all(|(r, c)| r.height() == 1.0 && *c == colors.history_unread_bar_border));
             assert_eq!(fills.len(), 3, "bar + top/bottom border");
-            assert_eq!(label, Some(colors.history_unread_bar_fg));
             // Day themes must not paint the old solid near-black strip.
             assert_eq!(bg.r() > 0xF0, light);
         }
@@ -5966,18 +5988,18 @@ mod tests {
         let day = crate::visual_v2::WEB_V2_DAY_THEME;
         let classic = theme::DEFAULT_THEME;
 
-        // Exact Web K Night/Day bubble & text/time colors.
+        // Brand Night/Day bubble & text/time colors.
         assert_eq!(night.colors.msg_in_bg, Color32::from_rgb(0x21, 0x21, 0x21));
-        assert_eq!(night.colors.msg_out_bg, Color32::from_rgb(0x76, 0x6A, 0xC8));
+        assert_eq!(night.colors.msg_out_bg, Color32::from_rgb(0x1D, 0x5C, 0x8C));
         assert_eq!(night.colors.history_text_out_fg, Color32::from_rgb(0xFF, 0xFF, 0xFF));
         assert_eq!(
             night.colors.msg_out_date_fg,
-            Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 0xA6)
+            Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 0xC0)
         );
         assert_eq!(day.colors.msg_in_bg, Color32::from_rgb(0xFF, 0xFF, 0xFF));
-        assert_eq!(day.colors.msg_out_bg, Color32::from_rgb(0xEE, 0xFF, 0xDE));
+        assert_eq!(day.colors.msg_out_bg, Color32::from_rgb(0xDC, 0xEF, 0xFC));
         assert_eq!(day.colors.history_text_out_fg, Color32::from_rgb(0x00, 0x00, 0x00));
-        assert_eq!(day.colors.msg_out_date_fg, Color32::from_rgb(0x4F, 0xAE, 0x4E));
+        assert_eq!(day.colors.msg_out_date_fg, Color32::from_rgb(0x2A, 0x6A, 0x96));
 
         // Web A shadow rgba(16, 16, 16, 0.61).
         assert_eq!(V2_BUBBLE_SHADOW_RGB, (16, 16, 16));
@@ -6007,7 +6029,7 @@ mod tests {
         );
         assert_eq!(v2_day_reply.radius, 4);
         assert_eq!(v2_day_reply.bar_width, 2.0);
-        assert_eq!(v2_day_reply.bar_color, Color32::from_rgb(0x4F, 0xAE, 0x4E));
+        assert_eq!(v2_day_reply.bar_color, Color32::from_rgb(0x18, 0x77, 0xB5));
 
         // Classic v1 reply quote box stays 5px radius, 2.5px bar.
         let v1_reply = reply_box_style(
@@ -6027,7 +6049,7 @@ mod tests {
         let day = crate::visual_v2::WEB_V2_DAY_THEME;
         let classic = theme::DEFAULT_THEME;
 
-        // Date pill: radius 14px, padding 4.5px 10px, Night rgba(119,48,144,0.40) / Day rgba(0,0,0,0.22).
+        // Date pill: radius 14px, padding 4.5px 10px, Night rgba(46,155,224,0.30) / Day rgba(0,0,0,0.22).
         let text_sz = vec2(64.0, 20.0);
         let pill_night = date_pill_geometry(text_sz, true, night);
         assert_eq!(pill_night.radius, 13);
@@ -6042,7 +6064,7 @@ mod tests {
         assert_eq!(pill_day.radius, 13);
         assert_eq!(
             pill_day.bg,
-            Color32::from_rgba_unmultiplied_const(0x4A, 0x95, 0x45, 0x99)
+            Color32::from_rgba_unmultiplied_const(0x36, 0x54, 0x6F, 0xCC)
         );
         assert_eq!(pill_day.fg, Color32::WHITE);
 
@@ -6071,7 +6093,7 @@ mod tests {
             Color32::from_rgba_unmultiplied(0, 0, 0, 128)
         );
 
-        // Full-row selection highlight spans the entire history width with rgba(119,48,144,0.40).
+        // Full-row selection highlight spans the entire history width with rgba(46,155,224,0.30).
         let bubble = Rect::from_min_size(pos2(450.0, 120.0), vec2(260.0, 48.0));
         let sel_row = v2_selection_row_rect(history, bubble, 0.0);
         assert_eq!(sel_row.left(), history.left());
@@ -6079,7 +6101,7 @@ mod tests {
         assert!(sel_row.width() > v2_col.width());
         assert_eq!(
             night.colors.msg_select_overlay,
-            Color32::from_rgba_unmultiplied_const(119, 48, 144, 0x66)
+            Color32::from_rgba_unmultiplied_const(0x2E, 0x9B, 0xE0, 0x4D)
         );
     }
 
@@ -6232,7 +6254,7 @@ mod tests {
 
         // 2. Visual v2 Night path: centered 696px column, 15/5/0 radii, curved tail mesh,
         // shadow, #212121 / #8774E1 bubbles, 4px/2px reply strip, 14px date pill, #00000059
-        // media overlay, and full-row rgba(119,48,144,0.40) selection highlight.
+        // media overlay, and full-row rgba(46,155,224,0.30) selection highlight.
         let (v2_out, v2_shapes) = run_pass(true, true);
         let v2_rects = collect_rects(&v2_shapes);
         let expected_col = bubble_column_rect(history, true, crate::visual_v2::WEB_V2_NIGHT_THEME);
@@ -6249,9 +6271,9 @@ mod tests {
             r.fill == Color32::from_rgb(0x21, 0x21, 0x21)
                 && r.corner_radius == CornerRadius { nw: 6, ne: 15, sw: 6, se: 15 }
         }));
-        // Outgoing #766AC8 bubble with 6px tail corner.
+        // Outgoing #1D5C8C bubble with 6px tail corner.
         assert!(v2_rects.iter().any(|r| {
-            r.fill == Color32::from_rgb(0x76, 0x6A, 0xC8)
+            r.fill == Color32::from_rgb(0x1D, 0x5C, 0x8C)
                 && r.corner_radius == CornerRadius { nw: 15, ne: 15, sw: 15, se: 6 }
         }));
         // Outgoing reply quote box: rgba(255,255,255,0.10), radius 4px, 2px #FFFFFF left bar.
@@ -6272,14 +6294,14 @@ mod tests {
         assert!(v2_rects.iter().any(|r| {
             r.fill == Color32::from_rgba_unmultiplied_const(0, 0, 0, 0x59)
         }));
-        // Full-row selection highlight spanning full history width with rgba(119,48,144,0.40).
+        // Full-row selection highlight spanning full history width with rgba(46,155,224,0.30).
         assert!(v2_rects.iter().any(|r| {
-            r.fill == Color32::from_rgba_unmultiplied_const(119, 48, 144, 0x66)
+            r.fill == Color32::from_rgba_unmultiplied_const(0x2E, 0x9B, 0xE0, 0x4D)
                 && (r.rect.width() - history.width()).abs() < 1.0
                 && r.corner_radius == CornerRadius::ZERO
         }));
 
-        // 3. Visual v2 Day path: #FFFFFF incoming, #EEFFDE outgoing, rgba(0,0,0,0.22) date pill.
+        // 3. Visual v2 Day path: #FFFFFF incoming, #DCEFFC outgoing, rgba(0,0,0,0.22) date pill.
         let (_v2_day_out, v2_day_shapes) = run_pass(true, false);
         let v2_day_rects = collect_rects(&v2_day_shapes);
         assert!(v2_day_rects.iter().any(|r| {
@@ -6287,11 +6309,11 @@ mod tests {
                 && r.corner_radius == CornerRadius { nw: 6, ne: 15, sw: 6, se: 15 }
         }));
         assert!(v2_day_rects.iter().any(|r| {
-            r.fill == Color32::from_rgb(0xEE, 0xFF, 0xDE)
+            r.fill == Color32::from_rgb(0xDC, 0xEF, 0xFC)
                 && r.corner_radius == CornerRadius { nw: 15, ne: 15, sw: 15, se: 6 }
         }));
         assert!(v2_day_rects.iter().any(|r| {
-            r.fill == Color32::from_rgba_unmultiplied_const(0x4A, 0x95, 0x45, 0x99)
+            r.fill == Color32::from_rgba_unmultiplied_const(0x36, 0x54, 0x6F, 0xCC)
                 && r.corner_radius == CornerRadius::same(13)
         }));
     }

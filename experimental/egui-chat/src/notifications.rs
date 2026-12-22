@@ -93,6 +93,9 @@ impl Notifier for DesktopNotifier {
             // Sender photo like Telegram: image hint for spec daemons, app icon for mako/dunst.
             if let Some(path) = picture.as_deref().and_then(|p| p.to_str()) {
                 notification.image_path(path).icon(path);
+            } else {
+                #[cfg(target_os = "linux")]
+                notification.icon("rustgram");
             }
             // The freedesktop new-message sound; daemons without it fall
             // back to their own default when the hint names a missing file.

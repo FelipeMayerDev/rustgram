@@ -44,6 +44,7 @@ mod voice_recording;
 mod autostart;
 mod shortcuts;
 mod tray;
+const APP_ICON: &[u8] = include_bytes!("../../../native/icons/128x128@2x.png");
 #[allow(dead_code, unexpected_cfgs)]
 #[path = "../../../native/src/countries.rs"]
 mod countries;
@@ -545,6 +546,7 @@ fn main() -> eframe::Result {
         eframe::NativeOptions {
             renderer: eframe::Renderer::Glow,
             viewport: egui::ViewportBuilder::default()
+                .with_icon(eframe::icon_data::from_png_bytes(APP_ICON).expect("invalid Rustgram icon"))
                 .with_app_id(app_id)
                 .with_inner_size(match responsive_columns_variant {
                     _ if locale_formatting_fixture => [840.0, 550.0],
@@ -630,7 +632,7 @@ fn main() -> eframe::Result {
                 };
                 let preferences = if main_menu_fixture {
                     layout::Preferences {
-                        night_mode: true,
+                        night_mode: !light_theme_fixture,
                         visual_v2: false,
                         ..preferences
                     }

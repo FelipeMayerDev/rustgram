@@ -49,8 +49,10 @@ impl Default for Theme {
     }
 }
 
-/// Canonical Telegram Desktop 7.3.2 Night theme (`night.tdesktop-theme`) palette, in tdesktop role names.
-/// Fields without an `st::` role are marked egui-only.
+/// Palette in tdesktop role names. Per-field hex docs record the Telegram Desktop 7.3.2 Night
+/// reference (`night.tdesktop-theme`); [`DEFAULT_THEME`] recolors the accent and muted roles
+/// after the app icon: blue acts (links, buttons, selection, outgoing bubbles), orange signals
+/// (unread counters, active line). Fields without an `st::` role are marked egui-only.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Palette {
@@ -441,8 +443,8 @@ pub struct Palette {
     /// `history_bg.gamma_multiply(0.30)`, which derived the veil from
     /// `history_bg` and turned gray on the day theme's white background.
     /// The night value is exactly what that path rendered (#0E1621 × 0.30,
-    /// alpha #4D) so night pixels don't shift; day dims toward the neutral
-    /// black veil tdesktop layers over its day patterns.
+    /// alpha #4D) so night pixels don't shift; day washes with its own
+    /// pale blue history surface.
     #[serde(deserialize_with = "color")]
     pub wallpaper_scrim_fg: Color32,
     /// Black scrim behind the open navigation drawer; egui-only (`layerBg`).
@@ -713,40 +715,40 @@ pub const DEFAULT_THEME: Theme = Theme {
         history_scroll_bg: Color32::from_rgb(0x0E, 0x16, 0x21),
         filter_input_inactive_bg: Color32::from_rgb(0x24, 0x2F, 0x3D),
         dialogs_bg_over: Color32::from_rgb(0x20, 0x2B, 0x36),
-        dialogs_bg_active: Color32::from_rgb(0x2B, 0x52, 0x78),
+        dialogs_bg_active: Color32::from_rgb(0x1D, 0x56, 0x84),
         border: Color32::from_rgb(0x0A, 0x12, 0x1B),
         window_shadow_fg: Color32::BLACK,
         divider: Color32::from_rgb(0x11, 0x1A, 0x24),
         window_fg: Color32::from_rgb(0xF5, 0xF5, 0xF5),
         history_text_out_fg: Color32::from_rgb(0xE4, 0xEC, 0xF2),
-        dialogs_text_fg: Color32::from_rgb(0x7F, 0x91, 0xA4),
-        dialogs_date_fg: Color32::from_rgb(0x86, 0x96, 0xA8),
-        msg_in_date_fg: Color32::from_rgb(0x6D, 0x7F, 0x8F),
-        msg_out_date_fg: Color32::from_rgb(0x7D, 0xA8, 0xD3),
-        window_active_text_fg: Color32::from_rgb(0x6A, 0xB3, 0xF3),
-        window_bg_active: Color32::from_rgb(0x52, 0x88, 0xC1),
-        active_button_bg: Color32::from_rgb(0x2F, 0x6E, 0xA5),
+        dialogs_text_fg: Color32::from_rgb(0x87, 0x99, 0xAB),
+        dialogs_date_fg: Color32::from_rgb(0x87, 0x99, 0xAB),
+        msg_in_date_fg: Color32::from_rgb(0x84, 0x96, 0xA6),
+        msg_out_date_fg: Color32::from_rgb(0xA9, 0xCD, 0xEB),
+        window_active_text_fg: Color32::from_rgb(0x5B, 0xB8, 0xF5),
+        window_bg_active: Color32::from_rgb(0x19, 0x76, 0xB3),
+        active_button_bg: Color32::from_rgb(0x19, 0x76, 0xB3),
         attention_button_fg: Color32::from_rgb(0xEC, 0x39, 0x42),
         connecting_bar_bg: Color32::from_rgb(0xE1, 0xA5, 0x3F),
         updating_bar_bg: Color32::from_rgb(0x20, 0x2B, 0x36),
         dialogs_draft_fg: Color32::from_rgb(0xFF, 0x52, 0x5D),
         msg_in_bg: Color32::from_rgb(0x18, 0x25, 0x33),
-        msg_out_bg: Color32::from_rgb(0x2B, 0x52, 0x78),
-        msg_in_bg_selected: Color32::from_rgb(0x2E, 0x70, 0xA5),
+        msg_out_bg: Color32::from_rgb(0x1D, 0x56, 0x84),
+        msg_in_bg_selected: Color32::from_rgb(0x25, 0x6C, 0xA3),
         reply_in_bg: Color32::from_rgb(0x21, 0x32, 0x45),
-        reply_out_bg: Color32::from_rgb(0x32, 0x5E, 0x87),
-        msg_in_reply_bar_color: Color32::from_rgb(0x42, 0x9B, 0xDB),
-        msg_out_reply_bar_color: Color32::from_rgb(0x65, 0xB9, 0xF4),
-        history_link_in_fg: Color32::from_rgb(0x70, 0xBA, 0xF5),
-        history_link_out_fg: Color32::from_rgb(0x83, 0xCA, 0xFF),
-        msg_in_mono_fg: Color32::from_rgb(0x5A, 0x8C, 0xB7),
-        msg_out_mono_fg: Color32::from_rgb(0xAE, 0xD1, 0xF3),
+        reply_out_bg: Color32::from_rgb(0x28, 0x63, 0x8F),
+        msg_in_reply_bar_color: Color32::from_rgb(0x5B, 0xB8, 0xF5),
+        msg_out_reply_bar_color: Color32::from_rgb(0x8C, 0xCD, 0xF8),
+        history_link_in_fg: Color32::from_rgb(0x5B, 0xB8, 0xF5),
+        history_link_out_fg: Color32::from_rgb(0xA5, 0xD8, 0xFB),
+        msg_in_mono_fg: Color32::from_rgb(0x82, 0xB4, 0xDC),
+        msg_out_mono_fg: Color32::from_rgb(0xCF, 0xE6, 0xF8),
         code_in_bg: Color32::from_rgba_unmultiplied_const(0x0E, 0x16, 0x21, 0x90),
         code_out_bg: Color32::from_rgba_unmultiplied_const(0x14, 0x2B, 0x42, 0x90),
         spoiler_in_bg: Color32::from_rgb(0x36, 0x4B, 0x61),
         spoiler_out_bg: Color32::from_rgb(0x49, 0x76, 0xA2),
         msg_service_bg: Color32::from_rgba_unmultiplied_const(0x21, 0x30, 0x40, 0xD5),
-        dialogs_unread_bg: Color32::from_rgb(0x40, 0x82, 0xBC),
+        dialogs_unread_bg: Color32::from_rgb(0xC8, 0x44, 0x0F),
         dialogs_unread_bg_soft: Color32::from_rgba_unmultiplied_const(0x70, 0x75, 0x79, 0x66),
         dialogs_unread_bg_muted: Color32::from_rgb(0x3E, 0x54, 0x6A),
         fab_bg: Color32::from_rgb(0x1D, 0x2B, 0x3A),
@@ -757,24 +759,24 @@ pub const DEFAULT_THEME: Theme = Theme {
         rail_fg: Color32::from_rgb(0x76, 0x8C, 0x9E),
         menu_icon_fg: Color32::from_rgb(0x6C, 0x78, 0x83),
         menu_icon_fg_over: Color32::from_rgb(0xDC, 0xDC, 0xDC),
-        sent_tick: Color32::from_rgb(0x6B, 0xBF, 0xFF),
-        list_sender: Color32::from_rgb(0x73, 0xB9, 0xF5),
+        sent_tick: Color32::from_rgb(0x6B, 0xC0, 0xF7),
+        list_sender: Color32::from_rgb(0x5B, 0xB8, 0xF5),
         window_fg_active: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         window_bold_fg: Color32::from_rgb(0xE9, 0xE8, 0xE8),
-        window_sub_text_fg: Color32::from_rgb(0x70, 0x84, 0x99),
+        window_sub_text_fg: Color32::from_rgb(0x87, 0x99, 0xAB),
         window_bg_over: Color32::from_rgb(0x23, 0x2E, 0x3C),
         window_bg_ripple: Color32::from_rgb(0x24, 0x30, 0x3D),
         dialogs_ripple_bg: Color32::from_rgb(0x25, 0x31, 0x3D),
         dialogs_name_fg: Color32::from_rgb(0xF5, 0xF5, 0xF5),
         dialogs_draft_fg_active: Color32::from_rgb(0xA9, 0xCA, 0xF0),
         dialogs_unread_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        dialogs_verified_icon_bg: Color32::from_rgb(0x6A, 0xB3, 0xF3),
+        dialogs_verified_icon_bg: Color32::from_rgb(0x5B, 0xB8, 0xF5),
         dialogs_verified_icon_fg: Color32::from_rgb(0x17, 0x21, 0x2B),
         dialogs_menu_icon_fg: Color32::from_rgb(0x6C, 0x78, 0x83),
         dialogs_menu_icon_fg_over: Color32::from_rgb(0xDC, 0xDC, 0xDC),
         filter_input_active_bg: Color32::from_rgb(0x24, 0x2F, 0x3D),
-        placeholder_fg: Color32::from_rgb(0x6D, 0x78, 0x83),
-        placeholder_fg_active: Color32::from_rgb(0x4F, 0x5B, 0x67),
+        placeholder_fg: Color32::from_rgb(0x8E, 0x9C, 0xAA),
+        placeholder_fg_active: Color32::from_rgb(0x8E, 0x9C, 0xAA),
         menu_bg: Color32::from_rgb(0x17, 0x21, 0x2B),
         menu_bg_over: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         menu_bg_ripple: Color32::from_rgb(0x1F, 0x29, 0x34),
@@ -786,12 +788,12 @@ pub const DEFAULT_THEME: Theme = Theme {
         title_button_bg_active: Color32::from_rgb(0x24, 0x2F, 0x3D),
         title_button_close_bg_over: Color32::from_rgb(0xE9, 0x25, 0x39),
         input_border_fg: Color32::from_rgb(0x31, 0x3C, 0x49),
-        active_line_fg: Color32::from_rgb(0x63, 0x96, 0xCB),
-        msg_out_bg_selected: Color32::from_rgb(0x2E, 0x70, 0xA5),
+        active_line_fg: Color32::from_rgb(0xFF, 0x7A, 0x45),
+        msg_out_bg_selected: Color32::from_rgb(0x25, 0x6C, 0xA3),
         msg_in_date_fg_selected: Color32::from_rgb(0x6A, 0x9C, 0xC5),
         msg_out_date_fg_selected: Color32::from_rgb(0x56, 0xB2, 0xA6),
-        msg_in_service_fg: Color32::from_rgb(0x71, 0xBA, 0xFA),
-        msg_out_service_fg: Color32::from_rgb(0x90, 0xCA, 0xFF),
+        msg_in_service_fg: Color32::from_rgb(0x5B, 0xB8, 0xF5),
+        msg_out_service_fg: Color32::from_rgb(0xA5, 0xD8, 0xFB),
         history_text_in_fg: Color32::from_rgb(0xF5, 0xF5, 0xF5),
         msg_service_bg_selected: Color32::from_rgb(0x2E, 0x7A, 0xB4),
         msg_select_overlay: Color32::from_rgba_unmultiplied_const(0x35, 0x85, 0xD4, 0x4C),
@@ -802,18 +804,18 @@ pub const DEFAULT_THEME: Theme = Theme {
         history_scroll_bg_over: Color32::from_rgba_unmultiplied_const(0x5A, 0x5D, 0x61, 0x6B),
         scroll_bar_bg: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 0x53),
         scroll_bg: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 0x1A),
-        active_button_bg_over: Color32::from_rgb(0x34, 0x76, 0xAB),
-        active_button_bg_ripple: Color32::from_rgb(0x3B, 0x7C, 0xB1),
+        active_button_bg_over: Color32::from_rgb(0x20, 0x83, 0xC4),
+        active_button_bg_ripple: Color32::from_rgb(0x2A, 0x8F, 0xD0),
         active_button_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         active_button_fg_over: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         active_button_secondary_fg: Color32::from_rgb(0x9A, 0xBF, 0xE7),
         light_button_bg: Color32::from_rgb(0x17, 0x21, 0x2B),
         light_button_bg_over: Color32::from_rgb(0x1D, 0x2A, 0x39),
         light_button_bg_ripple: Color32::from_rgb(0x22, 0x31, 0x43),
-        light_button_fg: Color32::from_rgb(0x6A, 0xB2, 0xF2),
+        light_button_fg: Color32::from_rgb(0x5B, 0xB8, 0xF5),
         attention_button_bg_over: Color32::from_rgba_unmultiplied_const(0x59, 0x2A, 0x2A, 0x64),
         attention_button_bg_ripple: Color32::from_rgba_unmultiplied_const(0x68, 0x32, 0x32, 0x64),
-        slider_bg_active: Color32::from_rgb(0x4A, 0x81, 0xBC),
+        slider_bg_active: Color32::from_rgb(0x19, 0x76, 0xB3),
         slider_bg_inactive: Color32::from_rgb(0x36, 0x45, 0x54),
         checkbox_fg: Color32::from_rgb(0x4F, 0x62, 0x76),
         peer_name_fg: [
@@ -857,18 +859,18 @@ pub const DEFAULT_THEME: Theme = Theme {
         selection_bar_fg: Color32::from_rgb(0xF5, 0xF5, 0xF5),
         send_failed_fg: Color32::from_rgb(0xEC, 0x39, 0x42),
         search_highlight_bg: Color32::from_rgba_unmultiplied_const(0x35, 0x85, 0xD4, 0x4C),
-        search_highlight_active_bg: Color32::from_rgb(0x35, 0x85, 0xD4),
-        msg_waveform_in_active_fg: Color32::from_rgb(0x6A, 0xB3, 0xF3),
+        search_highlight_active_bg: Color32::from_rgb(0xC8, 0x44, 0x0F),
+        msg_waveform_in_active_fg: Color32::from_rgb(0x5B, 0xB8, 0xF5),
         msg_waveform_in_inactive_fg: Color32::from_rgb(0x3B, 0x5E, 0x84),
-        msg_waveform_out_active_fg: Color32::from_rgb(0x83, 0xCA, 0xFF),
+        msg_waveform_out_active_fg: Color32::from_rgb(0xA5, 0xD8, 0xFB),
         msg_waveform_out_inactive_fg: Color32::from_rgba_unmultiplied_const(0xE4, 0xEC, 0xF2, 0x4C),
         shell_shadow_fg: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 0x4D),
         wallpaper_scrim_fg: Color32::from_rgba_unmultiplied_const(0x04, 0x07, 0x0A, 0x4D),
         drawer_scrim_fg: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 0xA4),
-        shared_media_placeholder_bg: Color32::from_rgb(0x2B, 0x52, 0x78),
+        shared_media_placeholder_bg: Color32::from_rgb(0x21, 0x32, 0x45),
         history_unread_bar_bg: Color32::from_rgb(0x17, 0x21, 0x2B),
         history_unread_bar_border: Color32::from_rgb(0x0A, 0x12, 0x1B),
-        history_unread_bar_fg: Color32::from_rgb(0x6A, 0xB3, 0xF3),
+        history_unread_bar_fg: Color32::from_rgb(0xFF, 0x94, 0x68),
     },
     metrics: Metrics {
         top_bar_height: 54.0,
@@ -934,9 +936,9 @@ pub const DEFAULT_THEME: Theme = Theme {
         border: Color32::from_rgb(0x0F, 0x19, 0x23),
         hover: Color32::from_rgb(0x20, 0x2B, 0x36),
         text: Color32::from_rgb(0xF5, 0xF5, 0xF5),
-        muted: Color32::from_rgb(0x6C, 0x78, 0x83),
+        muted: Color32::from_rgb(0x8E, 0x9C, 0xAA),
         icon: Color32::from_rgb(0xB9, 0xC4, 0xCE),
-        accent: Color32::from_rgb(0x6A, 0xB3, 0xF3),
+        accent: Color32::from_rgb(0x5B, 0xB8, 0xF5),
         danger: Color32::from_rgb(0xEC, 0x39, 0x42),
         reactions_fill: Color32::from_rgb(0x24, 0x2F, 0x3D),
         width: 248.0,
@@ -949,86 +951,85 @@ pub const DEFAULT_THEME: Theme = Theme {
     },
     sidebar_icons: SidebarIconsStyle {
         archive_avatar: Color32::from_rgb(0x3E, 0x54, 0x6A),
-        saved_avatar_top: Color32::from_rgb(0x6A, 0xB3, 0xF3),
-        saved_avatar_bottom: Color32::from_rgb(0x40, 0x82, 0xBC),
+        saved_avatar_top: Color32::from_rgb(0x21, 0x96, 0xDB),
+        saved_avatar_bottom: Color32::from_rgb(0xE8, 0x57, 0x1F),
         glyph: Color32::WHITE,
         special_avatar_radius: 23.0,
     },
 };
 
-/// Telegram Desktop 7.3.2 day theme (`colors.palette` day defaults, with the
-/// accent family sampled from `docs/screenshots/light.webp`), for every role
-/// above. Metrics and typography are shared with the night theme.
+/// Brand day theme: Telegram Desktop 7.3.2 day surfaces with the app icon's
+/// blue and orange, for every role above. Metrics and typography are shared with the night theme.
 pub const LIGHT_THEME: Theme = Theme {
     colors: Palette {
         window_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        history_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        history_bg: Color32::from_rgb(0xDC, 0xE7, 0xF0),
         history_scroll_bar_bg: Color32::from_rgba_unmultiplied_const(0x42, 0x59, 0x7D, 0x7A),
         history_scroll_bg: Color32::from_rgba_unmultiplied_const(0x42, 0x59, 0x7D, 0x4C),
         filter_input_inactive_bg: Color32::from_rgb(0xF2, 0xF4, 0xF5),
         dialogs_bg_over: Color32::from_rgb(0xF1, 0xF1, 0xF1),
-        dialogs_bg_active: Color32::from_rgb(0x43, 0x88, 0xF5),
+        dialogs_bg_active: Color32::from_rgb(0x18, 0x77, 0xB5),
         border: Color32::from_rgb(0xDB, 0xDB, 0xDB),
         window_shadow_fg: Color32::BLACK,
         divider: Color32::from_rgb(0xEB, 0xEB, 0xEB),
         window_fg: Color32::from_rgb(0x00, 0x00, 0x00),
         history_text_out_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        dialogs_text_fg: Color32::from_rgb(0x99, 0x99, 0x99),
-        dialogs_date_fg: Color32::from_rgb(0x99, 0x99, 0x99),
-        msg_in_date_fg: Color32::from_rgb(0xA0, 0xAC, 0xB6),
+        dialogs_text_fg: Color32::from_rgb(0x62, 0x6D, 0x78),
+        dialogs_date_fg: Color32::from_rgb(0x62, 0x6D, 0x78),
+        msg_in_date_fg: Color32::from_rgb(0x62, 0x6D, 0x78),
         msg_out_date_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        window_active_text_fg: Color32::from_rgb(0x3D, 0x8E, 0xE7),
-        window_bg_active: Color32::from_rgb(0x42, 0x9A, 0xED),
-        active_button_bg: Color32::from_rgb(0x42, 0x9A, 0xED),
+        window_active_text_fg: Color32::from_rgb(0x18, 0x77, 0xB5),
+        window_bg_active: Color32::from_rgb(0x18, 0x77, 0xB5),
+        active_button_bg: Color32::from_rgb(0x18, 0x77, 0xB5),
         attention_button_fg: Color32::from_rgb(0xD1, 0x4E, 0x4E),
         connecting_bar_bg: Color32::from_rgb(0xE1, 0xA5, 0x3F),
         updating_bar_bg: Color32::from_rgb(0xF1, 0xF1, 0xF1),
         dialogs_draft_fg: Color32::from_rgb(0xDD, 0x4B, 0x39),
         msg_in_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        msg_out_bg: Color32::from_rgb(0x3E, 0x8E, 0xE7),
-        msg_in_bg_selected: Color32::from_rgb(0xC2, 0xDC, 0xF2),
+        msg_out_bg: Color32::from_rgb(0x18, 0x77, 0xB5),
+        msg_in_bg_selected: Color32::from_rgb(0xCB, 0xE3, 0xF4),
         reply_in_bg: Color32::from_rgb(0xEF, 0xF3, 0xF6),
-        reply_out_bg: Color32::from_rgb(0x4B, 0x97, 0xE8),
-        msg_in_reply_bar_color: Color32::from_rgb(0x37, 0xA1, 0xDE),
-        msg_out_reply_bar_color: Color32::from_rgb(0x8F, 0xC2, 0xF5),
-        history_link_in_fg: Color32::from_rgb(0x3D, 0x8E, 0xE7),
+        reply_out_bg: Color32::from_rgb(0x14, 0x6A, 0xA3),
+        msg_in_reply_bar_color: Color32::from_rgb(0x18, 0x77, 0xB5),
+        msg_out_reply_bar_color: Color32::from_rgb(0xB9, 0xDD, 0xF6),
+        history_link_in_fg: Color32::from_rgb(0x18, 0x77, 0xB5),
         history_link_out_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         msg_in_mono_fg: Color32::from_rgb(0x4E, 0x73, 0x91),
-        msg_out_mono_fg: Color32::from_rgb(0xD6, 0xE9, 0xFC),
+        msg_out_mono_fg: Color32::WHITE,
         code_in_bg: Color32::from_rgba_unmultiplied_const(0xED, 0xF2, 0xF7, 0xE6),
         code_out_bg: Color32::from_rgba_unmultiplied_const(0x1E, 0x5B, 0x96, 0xB8),
         spoiler_in_bg: Color32::from_rgb(0xDD, 0xE3, 0xE9),
         spoiler_out_bg: Color32::from_rgb(0x2E, 0x6B, 0xA9),
-        msg_service_bg: Color32::from_rgba_unmultiplied_const(0x4A, 0x6E, 0x92, 0x99),
-        dialogs_unread_bg: Color32::from_rgb(0x42, 0x9A, 0xED),
+        msg_service_bg: Color32::from_rgba_unmultiplied_const(0x36, 0x54, 0x6F, 0xCC),
+        dialogs_unread_bg: Color32::from_rgb(0xC8, 0x44, 0x0F),
         dialogs_unread_bg_soft: Color32::from_rgba_unmultiplied_const(0x70, 0x75, 0x79, 0x33),
-        dialogs_unread_bg_muted: Color32::from_rgb(0xBB, 0xBB, 0xBB),
+        dialogs_unread_bg_muted: Color32::from_rgb(0x6C, 0x78, 0x83),
         fab_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         fab_hover: Color32::from_rgb(0xF1, 0xF3, 0xF5),
-        fab_fg: Color32::from_rgb(0x99, 0x99, 0x99),
+        fab_fg: Color32::from_rgb(0x74, 0x80, 0x8B),
         rail_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         rail_active: Color32::from_rgb(0xEF, 0xF3, 0xF6),
         rail_fg: Color32::from_rgb(0x8A, 0x99, 0xA8),
-        menu_icon_fg: Color32::from_rgb(0x99, 0x99, 0x99),
+        menu_icon_fg: Color32::from_rgb(0x74, 0x80, 0x8B),
         menu_icon_fg_over: Color32::from_rgb(0x8A, 0x8A, 0x8A),
-        sent_tick: Color32::from_rgb(0x42, 0x9A, 0xED),
-        list_sender: Color32::from_rgb(0x3D, 0x8E, 0xE7),
+        sent_tick: Color32::from_rgb(0x18, 0x77, 0xB5),
+        list_sender: Color32::from_rgb(0x18, 0x77, 0xB5),
         window_fg_active: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         window_bold_fg: Color32::from_rgb(0x22, 0x22, 0x22),
-        window_sub_text_fg: Color32::from_rgb(0x99, 0x99, 0x99),
+        window_sub_text_fg: Color32::from_rgb(0x62, 0x6D, 0x78),
         window_bg_over: Color32::from_rgb(0xF1, 0xF1, 0xF1),
         window_bg_ripple: Color32::from_rgb(0xE5, 0xE5, 0xE5),
         dialogs_ripple_bg: Color32::from_rgb(0xE5, 0xE5, 0xE5),
         dialogs_name_fg: Color32::from_rgb(0x22, 0x22, 0x22),
         dialogs_draft_fg_active: Color32::from_rgb(0xC6, 0xE1, 0xF7),
         dialogs_unread_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        dialogs_verified_icon_bg: Color32::from_rgb(0x42, 0x9A, 0xED),
+        dialogs_verified_icon_bg: Color32::from_rgb(0x18, 0x77, 0xB5),
         dialogs_verified_icon_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        dialogs_menu_icon_fg: Color32::from_rgb(0x99, 0x99, 0x99),
+        dialogs_menu_icon_fg: Color32::from_rgb(0x74, 0x80, 0x8B),
         dialogs_menu_icon_fg_over: Color32::from_rgb(0x8A, 0x8A, 0x8A),
         filter_input_active_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        placeholder_fg: Color32::from_rgb(0x99, 0x99, 0x99),
-        placeholder_fg_active: Color32::from_rgb(0xAA, 0xAA, 0xAA),
+        placeholder_fg: Color32::from_rgb(0x62, 0x6D, 0x78),
+        placeholder_fg_active: Color32::from_rgb(0x62, 0x6D, 0x78),
         menu_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         menu_bg_over: Color32::from_rgb(0xF1, 0xF1, 0xF1),
         menu_bg_ripple: Color32::from_rgb(0xE5, 0xE5, 0xE5),
@@ -1040,12 +1041,12 @@ pub const LIGHT_THEME: Theme = Theme {
         title_button_bg_active: Color32::from_rgb(0xF1, 0xF1, 0xF1),
         title_button_close_bg_over: Color32::from_rgb(0xE8, 0x11, 0x23),
         input_border_fg: Color32::from_rgb(0xE0, 0xE0, 0xE0),
-        active_line_fg: Color32::from_rgb(0x37, 0xA1, 0xDE),
-        msg_out_bg_selected: Color32::from_rgb(0x34, 0x77, 0xCB),
+        active_line_fg: Color32::from_rgb(0xE4, 0x53, 0x1A),
+        msg_out_bg_selected: Color32::from_rgb(0x11, 0x5C, 0x8F),
         msg_in_date_fg_selected: Color32::from_rgb(0x6A, 0x9C, 0xC5),
         msg_out_date_fg_selected: Color32::from_rgb(0xCF, 0xE6, 0xFB),
-        msg_in_service_fg: Color32::from_rgb(0x3D, 0x8E, 0xE7),
-        msg_out_service_fg: Color32::from_rgb(0xD8, 0xEA, 0xFC),
+        msg_in_service_fg: Color32::from_rgb(0x18, 0x77, 0xB5),
+        msg_out_service_fg: Color32::from_rgb(0xE8, 0xF4, 0xFD),
         history_text_in_fg: Color32::from_rgb(0x00, 0x00, 0x00),
         msg_service_bg_selected: Color32::from_rgba_unmultiplied_const(0x7A, 0x97, 0xB2, 0xA2),
         msg_select_overlay: Color32::from_rgba_unmultiplied_const(0x35, 0x8C, 0xD4, 0x4C),
@@ -1056,18 +1057,18 @@ pub const LIGHT_THEME: Theme = Theme {
         history_scroll_bg_over: Color32::from_rgba_unmultiplied_const(0x42, 0x59, 0x7D, 0x6B),
         scroll_bar_bg: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 0x53),
         scroll_bg: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 0x1A),
-        active_button_bg_over: Color32::from_rgb(0x3A, 0x9E, 0xEB),
-        active_button_bg_ripple: Color32::from_rgb(0x1F, 0x87, 0xDB),
+        active_button_bg_over: Color32::from_rgb(0x14, 0x69, 0xA2),
+        active_button_bg_ripple: Color32::from_rgb(0x11, 0x5C, 0x8F),
         active_button_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         active_button_fg_over: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         active_button_secondary_fg: Color32::from_rgb(0xCC, 0xE9, 0xFF),
         light_button_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         light_button_bg_over: Color32::from_rgb(0xE3, 0xF1, 0xFA),
         light_button_bg_ripple: Color32::from_rgb(0xC9, 0xE4, 0xF6),
-        light_button_fg: Color32::from_rgb(0x3D, 0x8E, 0xE7),
+        light_button_fg: Color32::from_rgb(0x18, 0x77, 0xB5),
         attention_button_bg_over: Color32::from_rgba_unmultiplied_const(0xFC, 0xDF, 0xDE, 0xFF),
         attention_button_bg_ripple: Color32::from_rgba_unmultiplied_const(0xF4, 0xC3, 0xC2, 0xFF),
-        slider_bg_active: Color32::from_rgb(0x42, 0x9A, 0xED),
+        slider_bg_active: Color32::from_rgb(0x18, 0x77, 0xB5),
         slider_bg_inactive: Color32::from_rgb(0xE1, 0xEA, 0xEF),
         checkbox_fg: Color32::from_rgb(0xB3, 0xB3, 0xB3),
         // tdesktop day `historyPeer*NameFg` (red, orange, purple, green, sea,
@@ -1095,14 +1096,14 @@ pub const LIGHT_THEME: Theme = Theme {
         search_highlight_active_bg: Color32::from_rgb(0xF5, 0xAB, 0x5C),
         // Day voice waveforms: played bars take the accent family on white and
         // lighten on the blue outgoing bubble; pending bars fade translucent.
-        msg_waveform_in_active_fg: Color32::from_rgb(0x42, 0x9A, 0xED),
+        msg_waveform_in_active_fg: Color32::from_rgb(0x18, 0x77, 0xB5),
         msg_waveform_in_inactive_fg: Color32::from_rgb(0xD4, 0xDE, 0xE6),
-        msg_waveform_out_active_fg: Color32::from_rgb(0xD6, 0xE9, 0xFC),
+        msg_waveform_out_active_fg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         msg_waveform_out_inactive_fg: Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 0x4D),
         // Shared translucent shadow: see the field docs on the night palette.
         shell_shadow_fg: DEFAULT_THEME.colors.shell_shadow_fg,
-        // Day wallpaper veil: neutral black at 18 % (see the field doc).
-        wallpaper_scrim_fg: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 0x2E),
+        // Day wallpaper veil: a light wash of the history surface.
+        wallpaper_scrim_fg: Color32::from_rgba_unmultiplied_const(0xDC, 0xE7, 0xF0, 0x40),
         // tdesktop day `layerBg`: 50 % black behind the open drawer.
         drawer_scrim_fg: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 0x7F),
         // Muted placeholder tile: the day row-hover gray, not the loud
@@ -1110,7 +1111,7 @@ pub const LIGHT_THEME: Theme = Theme {
         shared_media_placeholder_bg: Color32::from_rgb(0xF1, 0xF1, 0xF1),
         history_unread_bar_bg: Color32::from_rgb(0xFC, 0xFB, 0xFA),
         history_unread_bar_border: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 0x18),
-        history_unread_bar_fg: Color32::from_rgb(0x53, 0x8B, 0xB4),
+        history_unread_bar_fg: Color32::from_rgb(0xB8, 0x3C, 0x0B),
     },
     metrics: DEFAULT_THEME.metrics,
     typography: DEFAULT_THEME.typography,
@@ -1125,9 +1126,9 @@ pub const LIGHT_THEME: Theme = Theme {
         border: Color32::from_rgb(0xEA, 0xEA, 0xEA),
         hover: Color32::from_rgb(0xF1, 0xF1, 0xF1),
         text: Color32::from_rgb(0x00, 0x00, 0x00),
-        muted: Color32::from_rgb(0x99, 0x99, 0x99),
+        muted: Color32::from_rgb(0x62, 0x6D, 0x78),
         icon: Color32::from_rgb(0x80, 0x88, 0x90),
-        accent: Color32::from_rgb(0x3D, 0x8E, 0xE7),
+        accent: Color32::from_rgb(0x18, 0x77, 0xB5),
         danger: Color32::from_rgb(0xD1, 0x4E, 0x4E),
         reactions_fill: Color32::from_rgb(0xF2, 0xF4, 0xF5),
         width: 248.0,
@@ -1140,8 +1141,8 @@ pub const LIGHT_THEME: Theme = Theme {
     },
     sidebar_icons: SidebarIconsStyle {
         archive_avatar: Color32::from_rgb(0xBB, 0xBB, 0xBB),
-        saved_avatar_top: Color32::from_rgb(0x4A, 0xA6, 0xEF),
-        saved_avatar_bottom: Color32::from_rgb(0x2F, 0x86, 0xD8),
+        saved_avatar_top: Color32::from_rgb(0x21, 0x96, 0xDB),
+        saved_avatar_bottom: Color32::from_rgb(0xE8, 0x57, 0x1F),
         glyph: Color32::WHITE,
         special_avatar_radius: 23.0,
     },
@@ -1193,7 +1194,8 @@ pub fn high_contrast(mut theme: Theme) -> Theme {
     theme
 }
 
-pub(crate) fn ensure_contrast(fg: Color32, bg: Color32, minimum: f32) -> Color32 {
+/// WCAG contrast ratio between two opaque colors.
+fn contrast(a: Color32, b: Color32) -> f32 {
     fn luminance(c: Color32) -> f32 {
         let channel = |v: u8| {
             let v = f32::from(v) / 255.0;
@@ -1201,10 +1203,11 @@ pub(crate) fn ensure_contrast(fg: Color32, bg: Color32, minimum: f32) -> Color32
         };
         0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
     }
-    let contrast = |a: Color32, b: Color32| {
-        let (hi, lo) = { let (a, b) = (luminance(a), luminance(b)); if a >= b { (a, b) } else { (b, a) } };
-        (hi + 0.05) / (lo + 0.05)
-    };
+    let (hi, lo) = { let (a, b) = (luminance(a), luminance(b)); if a >= b { (a, b) } else { (b, a) } };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub(crate) fn ensure_contrast(fg: Color32, bg: Color32, minimum: f32) -> Color32 {
     if contrast(fg, bg) >= minimum { return fg; }
     let black = Color32::from_rgb(0x10, 0x10, 0x10);
     let white = Color32::WHITE;
@@ -1672,7 +1675,7 @@ mod tests {
         );
         assert_eq!(
             LIGHT_THEME.colors.msg_out_bg,
-            Color32::from_rgb(0x3E, 0x8E, 0xE7)
+            Color32::from_rgb(0x18, 0x77, 0xB5)
         );
         LIGHT_THEME.validate().unwrap();
     }
@@ -1718,7 +1721,7 @@ mod tests {
         );
         assert_eq!(
             current(&ctx).colors.msg_out_bg,
-            Color32::from_rgb(0x76, 0x6A, 0xC8)
+            Color32::from_rgb(0x1D, 0x5C, 0x8C)
         );
 
         set_night(&ctx, false);
@@ -1792,6 +1795,46 @@ mod tests {
         assert_eq!(restored.colors.window_bg, Color32::from_rgb(12, 34, 56));
         assert_eq!(restored.metrics.dialog_row_height, 61.0);
         assert_eq!(restored.typography.message, 19.0);
+    }
+
+    #[test]
+    fn brand_themes_keep_text_readable_without_high_contrast() {
+        for (name, theme) in [
+            ("v1 night", DEFAULT_THEME),
+            ("v1 day", LIGHT_THEME),
+            ("v2 night", crate::visual_v2::WEB_V2_NIGHT_THEME),
+            ("v2 day", crate::visual_v2::WEB_V2_DAY_THEME),
+        ] {
+            let c = theme.colors;
+            for (role, fg, bg, minimum) in [
+                ("text", c.window_fg, c.window_bg, 7.0),
+                ("preview", c.dialogs_text_fg, c.window_bg, 4.5),
+                ("sub text", c.window_sub_text_fg, c.window_bg, 4.5),
+                ("placeholder", c.placeholder_fg, c.filter_input_inactive_bg, 4.5),
+                ("accent text", c.window_active_text_fg, c.window_bg, 4.5),
+                ("incoming text", c.history_text_in_fg, c.msg_in_bg, 7.0),
+                ("incoming date", over(c.msg_in_date_fg, c.msg_in_bg), c.msg_in_bg, 4.5),
+                ("incoming link", c.history_link_in_fg, c.msg_in_bg, 4.5),
+                ("outgoing text", c.history_text_out_fg, c.msg_out_bg, 4.5),
+                ("outgoing date", over(c.msg_out_date_fg, c.msg_out_bg), c.msg_out_bg, 4.5),
+                ("outgoing link", c.history_link_out_fg, c.msg_out_bg, 4.5),
+                ("active row", c.window_fg_active, c.dialogs_bg_active, 4.5),
+                ("button", c.active_button_fg, c.active_button_bg, 4.5),
+                ("button hover", c.active_button_fg_over, c.active_button_bg_over, 4.0),
+                ("unread badge", c.dialogs_unread_fg, c.dialogs_unread_bg, 4.5),
+                ("active line", c.active_line_fg, c.window_bg, 3.0),
+                ("saved glyph, blue end", theme.sidebar_icons.glyph, theme.sidebar_icons.saved_avatar_top, 3.0),
+                ("saved glyph, orange end", theme.sidebar_icons.glyph, theme.sidebar_icons.saved_avatar_bottom, 3.0),
+            ] {
+                let ratio = contrast(fg, bg);
+                assert!(ratio >= minimum, "{name}: {role} is {ratio:.2}:1, needs {minimum}:1");
+            }
+        }
+    }
+
+    /// Flattens a translucent (premultiplied) foreground onto an opaque surface.
+    fn over(fg: Color32, bg: Color32) -> Color32 {
+        bg.blend(fg)
     }
 
     #[test]

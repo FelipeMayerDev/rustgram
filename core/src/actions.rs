@@ -22,6 +22,12 @@ fn dialog_peer(peer: &PeerRef) -> tl::enums::InputDialogPeer {
     tl::types::InputDialogPeer { peer: peer.into() }.into()
 }
 
+/// The paged walk buffers rows ahead; after a local change to the list they
+/// are stale and would undo it, so the next page starts over.
+async fn restart_dialog_walk(tg: &Telegram) {
+    *tg.dialog_cursor.lock().await = None;
+}
+
 pub async fn pin_dialog(tg: &Telegram, peer_id: i64, pinned: bool) -> Result<(), UiError> {
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
@@ -30,7 +36,8 @@ pub async fn pin_dialog(tg: &Telegram, peer_id: i64, pinned: bool) -> Result<(),
         peer: dialog_peer(&peer),
     };
     handles.client.invoke(&request).await?;
-    Ok(())
+    restart_dialog_walk(tg).await;
+    with_db(&handles.db, |conn| cache::set_pinned(conn, peer_id, pinned))
 }
 
 /// The "unread" mark of a chat, which official clients set by hand.
@@ -59,7 +66,8 @@ pub async fn archive(tg: &Telegram, peer_id: i64, archived: bool) -> Result<(), 
         ],
     };
     handles.client.invoke(&request).await?;
-    Ok(())
+    restart_dialog_walk(tg).await;
+    with_db(&handles.db, |conn| cache::set_archived(conn, peer_id, archived))
 }
 
 /// Empties the chat for the user only. Not available for channels.
@@ -85,6 +93,7 @@ pub async fn clear_history(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
             break;
         }
     }
+    restart_dialog_walk(tg).await;
     with_db(&handles.db, |conn| cache::forget_chat(conn, peer_id))?;
     Ok(())
 }
@@ -95,6 +104,7 @@ pub async fn delete_chat(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     handles.client.delete_dialog(peer).await?;
+    restart_dialog_walk(tg).await;
     with_db(&handles.db, |conn| cache::forget_chat(conn, peer_id))?;
     Ok(())
 }
@@ -617,7 +627,7 @@ pub async fn forward_with_options(
         .flatten()
         .map(|message| chats::message_row(&message, to_peer_id))
         .collect();
-    with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
+    with_db(&handles.db, |conn| cache::save_sent_messages(conn, &rows))?;
     Ok(rows)
 }
 
@@ -1002,7 +1012,7 @@ async fn send_and_cache(
 ) -> Result<MessageRow, UiError> {
     let sent = handles.client.send_message(peer, message).await?;
     let row = chats::message_row(&sent, peer_id);
-    with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
+    with_db(&handles.db, |conn| cache::save_sent_messages(conn, std::slice::from_ref(&row)))?;
     Ok(row)
 }
 
@@ -1946,7 +1956,7 @@ pub async fn send_album_as(
     for sent in handles.client.get_messages_by_id(peer, &ids).await?.into_iter().flatten() {
         rows.push(chats::message_row(&sent, peer_id));
     }
-    with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
+    with_db(&handles.db, |conn| cache::save_sent_messages(conn, &rows))?;
     Ok(rows)
 }
 

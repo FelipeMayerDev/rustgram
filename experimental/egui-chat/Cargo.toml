@@ -2,7 +2,7 @@
 
 [package]
 name = "rustgram-egui-chat"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.98"
 publish = false
@@ -98,3 +98,6 @@ version = "2"
 # See the root Cargo.toml: grammers-mtsender with non-blocking DC connects.
 [patch.crates-io]
 grammers-mtsender = { path = "../../core/vendor/grammers-mtsender-0.12.0" }
+
+[build-dependencies]
+embed-resource = "3"

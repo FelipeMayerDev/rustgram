@@ -1455,6 +1455,7 @@ mod tests {
     use super::*;
 
     // Current Telegram safe prime, also used by grammers' MTProto auth flow.
+    #[cfg(feature = "voip-engine-api")]
     const TEST_DH_PRIME: [u8; 256] = [
         0xC7, 0x1C, 0xAE, 0xB9, 0xC6, 0xB1, 0xC9, 0x04, 0x8E, 0x6C, 0x52, 0x2F, 0x70, 0xF1, 0x3F,
         0x73, 0x98, 0x0D, 0x40, 0x23, 0x8E, 0x3E, 0x21, 0xC1, 0x49, 0x34, 0xD0, 0x37, 0x56, 0x3D,
@@ -1607,6 +1608,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "voip-engine-api")]
     fn telegram_dh_transport_simulation_interoperates_and_checks_commitment() {
         let caller = DhExchange::from_server(&TEST_DH_PRIME, 3, b"fixture entropy A").unwrap();
         let callee = DhExchange::from_server(&TEST_DH_PRIME, 3, b"fixture entropy B").unwrap();
@@ -1623,6 +1625,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "voip-engine-api")]
     fn telegram_dh_rejects_public_values_outside_documented_interval() {
         let p = BigNum::from_slice(&TEST_DH_PRIME).unwrap();
         assert!(validate_public(&[0; 256], &p).is_err());

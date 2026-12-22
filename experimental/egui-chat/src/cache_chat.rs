@@ -693,6 +693,7 @@ fn notification_option(
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
+            ui.set_width((ui.available_width() - 40.0).max(1.0));
             ui.label(egui::RichText::new(title).size(15.0).strong());
             ui.label(egui::RichText::new(description).color(muted));
         });
@@ -3180,6 +3181,8 @@ pub(crate) enum Request {
     SubmitLoginPassword(String),
     BackToPhone(PhoneLoginStage),
     Dialogs,
+    /// The next page of the server's dialog list, after `Dialogs`.
+    MoreDialogs,
     FetchStories,
     /// The stories of one peer around `id`, for the full-screen viewer.
     FetchStoryItems { peer: i64, id: i32 },
@@ -4224,6 +4227,12 @@ pub(crate) enum Update {
     PickerThumbnail(i64, Option<ColorImage>),
     PickerAnimation(i64, Vec<ColorImage>),
     CachedDialogs(Vec<DialogRow>),
+    /// A further page of the server's list; `done` ends the walk.
+    MoreDialogs(Result<online::DialogPage, String>),
+    /// The chats left after a complete walk; any other row is gone.
+    ListedDialogs(HashSet<i64>),
+    /// This account deleted or left the chat from here.
+    ChatDeleted(i64),
     ArchivedUnread(Option<i32>),
     Connected(Result<(), String>),
     Search {
@@ -7729,6 +7738,7 @@ fn worker(
                 | Request::PinDialog { .. }
                 | Request::ClearHistory(_)
                 | Request::DeleteChat(_)
+                | Request::MoreDialogs
                 | Request::Mute { .. }
                 | Request::SetSilent { .. }
                 | Request::PeerInfo(_)
@@ -8542,21 +8552,38 @@ fn online_worker(
                 let result = runtime.block_on(async {
                     let cached = online::cached_dialogs(&telegram).await.unwrap_or_default();
                     if !cached.is_empty() {
-                        sink.publish(Update::CachedDialogs(cached.clone()));
+                        sink.publish(Update::CachedDialogs(cached));
                     }
                     let page = online::load_dialogs(&telegram, true).await?;
                     let mut rows = page.dialogs;
-                    if !page.done {
-                        let known: std::collections::HashSet<_> =
-                            rows.iter().map(|row| row.id).collect();
-                        rows.extend(cached.into_iter().filter(|row| !known.contains(&row.id)));
-                    }
-                    Ok::<_, rustgram_core::error::UiError>(rows)
+                    // The store already dropped what the server proved gone;
+                    // every other chat below this page stays listed.
+                    let known: HashSet<_> = rows.iter().map(|row| row.id).collect();
+                    let cached = online::cached_dialogs(&telegram).await?;
+                    rows.extend(cached.into_iter().filter(|row| !known.contains(&row.id)));
+                    Ok::<_, rustgram_core::error::UiError>((rows, page.done))
                 });
-                sink.publish(Update::Dialogs(result.map_err(live_error)));
+                match result {
+                    Ok((rows, done)) => {
+                        sink.publish(Update::Dialogs(Ok(rows)));
+                        sink.publish(Update::MoreDialogs(Ok(online::DialogPage { dialogs: Vec::new(), done })));
+                    }
+                    Err(error) => sink.publish(Update::Dialogs(Err(live_error(error)))),
+                }
                 sink.publish(Update::ArchivedUnread(
                     runtime.block_on(online::archived_unread_peers(&telegram)),
                 ));
+            }
+            Request::MoreDialogs => {
+                let result = runtime.block_on(online::load_dialogs(&telegram, false));
+                let done = result.as_ref().is_ok_and(|page| page.done);
+                sink.publish(Update::MoreDialogs(result.map_err(live_error)));
+                if done {
+                    // The complete walk pruned chats gone from the server.
+                    if let Ok(rows) = runtime.block_on(online::cached_dialogs(&telegram)) {
+                        sink.publish(Update::ListedDialogs(rows.iter().map(|row| row.id).collect()));
+                    }
+                }
             }
             Request::FetchTelegramThemes { sequence } => {
                 let result = runtime
@@ -9924,6 +9951,7 @@ fn online_worker(
             Request::DeleteChat(peer) => {
                 let result = runtime.block_on(async {
                     actions::delete_chat(&telegram, peer).await?;
+                    sink.publish(Update::ChatDeleted(peer));
                     online::cached_dialogs(&telegram).await
                 });
                 sink.publish(Update::Dialogs(result.map_err(live_error)));
@@ -11503,6 +11531,12 @@ fn keep_fresh_details(old: &[DialogRow], new: &mut [DialogRow]) {
         let Some(old) = fresh.get(&row.id) else {
             continue;
         };
+        // The cache stores neither presence nor send permissions.
+        row.presence = old.presence.clone();
+        row.can_post = old.can_post;
+        row.can_send_text = old.can_send_text;
+        row.can_send_media = old.can_send_media;
+        row.can_send_polls = old.can_send_polls;
         if old.last_id == row.last_id {
             row.details = old.details.clone();
         } else {
@@ -11904,8 +11938,7 @@ fn drawer_night_mode_row(ui: &mut Ui, opacity: f32, night: bool) -> egui::Respon
 }
 
 
-/// The Settings section list in tdesktop's order. Stickers has no Rustgram
-/// counterpart yet; Proxy lives under Advanced like upstream.
+/// Common Telegram settings in both layouts. Proxy lives under Advanced.
 fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static str)] {
     &[
         (
@@ -11926,6 +11959,7 @@ fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
             "Privacy & Security",
             "privacy security blocked users unblock passcode auto-lock",
         ),
+        ("devices", Icon::InfoSidebar, "Devices", "sessions devices sessões dispositivos"),
         (
             "settings-nav-data",
             Icon::File,
@@ -11934,15 +11968,16 @@ fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
         ),
         (
             "settings-nav-chat",
-            Icon::Animations,
+            Icon::AllChats,
             "Chat Settings",
-            "chat settings appearance wallpaper interface scale message text size message alignment incoming outgoing left right large emoji visual v2 telegram web rounded",
+            "chat settings appearance wallpaper interface scale message text size message alignment incoming outgoing left right large emoji emojis papel de parede escala",
         ),
+        ("stickers", Icon::Sticker, "Stickers and Emoji", "stickers emoji figurinhas pacotes coleções"),
         (
             "settings-nav-power",
             Icon::Animations,
             "Power Saving",
-            "power saving economia energia bateria gifs video stickers emoji efeitos pre-carregamento prefetch texturas cache repaint diagnostico",
+            "power saving economia energia bateria gifs video stickers emoji efeitos pre-carregamento prefetch",
         ),
         (
             "settings-nav-language",
@@ -11960,7 +11995,7 @@ fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
             "settings-nav-advanced",
             Icon::Settings,
             "Advanced",
-            "advanced general autostart startup connection proxy keyboard shortcuts mcp model context protocol avançado permissoes permissões escopo",
+            "advanced general autostart startup connection proxy keyboard shortcuts avançado inicialização",
         ),
         (
             "settings-nav-about",
@@ -11968,12 +12003,21 @@ fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
             "About",
             "about version help information",
         ),
-        (
-            "settings-nav-rustgram",
-            Icon::Settings,
-            "Rustgram",
-            "rustgram application themes visual v2 omarchy contrast mcp integrations",
-        ),
+        ("shortcuts", Icon::Edit, "Keyboard Shortcuts", "atalhos teclado shortcuts"),
+        ("faq", Icon::Link, "Telegram FAQ", "help ajuda perguntas frequentes"),
+        ("features", Icon::Channel, "Telegram Features", "recursos novidades features"),
+        ("support", Icon::Contact, "Ask a Question", "support ajuda suporte dúvida"),
+        ("logout", Icon::LogOut, "Log Out", "sair logout encerrar sessão"),
+    ]
+}
+
+fn rustgram_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static str)] {
+    &[
+        ("appearance", Icon::Wallpaper, "Appearance", "visual v2 v1 omarchy high contrast alto contraste sistema tema"),
+        ("alignment", Icon::AllChats, "Message Alignment", "incoming outgoing left right esquerda direita mensagens"),
+        ("themes", Icon::Photo, "Telegram themes", "temas catálogo restaurar perfil conversa reset"),
+        ("performance", Icon::Animations, "Performance and diagnostics", "texturas textura memória cache texture repaint diagnóstico"),
+        ("mcp", Icon::Bot, "MCP · Telegram", "mcp integrations servidor integrações permissões escopo ferramentas"),
     ]
 }
 
@@ -12071,6 +12115,42 @@ fn settings_text(source: &str, language: &str) -> String {
         "Language" => "Idioma",
         "Folder Settings" => "Configurações de pastas",
         "Advanced" => "Avançado",
+        "Stickers and Emoji" => "Stickers e emojis",
+        "Sticker sets" => "Coleções de stickers",
+        "No sticker sets" => "Nenhuma coleção de stickers",
+        "Load sticker sets" => "Carregar coleções",
+        "Connect to manage sticker sets." => "Conecte-se para gerenciar as coleções.",
+        "Devices" => "Dispositivos",
+        "Chat wallpaper" => "Papel de parede",
+        "Solid color" => "Cor sólida",
+        "Log Out" => "Sair da conta",
+        "Large Emoji" => "Emojis grandes",
+        "Show emoji-only messages at a larger size." => "Ampliar mensagens que contêm apenas emojis.",
+        "Desktop notifications" => "Notificações na área de trabalho",
+        "Show a desktop alert when a new message arrives." => "Exibir um alerta ao receber uma mensagem.",
+        "Private chats" => "Conversas privadas",
+        "Alerts for one-on-one conversations." => "Alertas de conversas individuais.",
+        "Groups" => "Grupos",
+        "Alerts for messages posted in groups." => "Alertas de mensagens em grupos.",
+        "Channels" => "Canais",
+        "Alerts for posts in channels." => "Alertas de publicações em canais.",
+        "Show sender name" => "Mostrar remetente",
+        "Include the sender name in message alerts." => "Incluir o nome de quem enviou a mensagem.",
+        "Message preview" => "Prévia da mensagem",
+        "Show message text in desktop alerts." => "Exibir o texto da mensagem no alerta.",
+        "Notification sound" => "Som de notificação",
+        "Let the desktop play its new-message sound." => "Usar o som de notificação do sistema.",
+        "Include muted chats" => "Incluir conversas silenciadas",
+        "Show alerts for chats muted in Telegram." => "Mostrar alertas de conversas silenciadas no Telegram.",
+        "With previews off, alerts say “New message”." => "Sem prévias, o alerta mostra “Nova mensagem”.",
+        "Telegram FAQ" => "Perguntas frequentes",
+        "Telegram Features" => "Recursos do Telegram",
+        "Ask a Question" => "Fazer uma pergunta",
+        "Performance and diagnostics" => "Desempenho e diagnóstico",
+        "Search Rustgram" => "Buscar no Rustgram",
+        "Reset conversation theme" => "Restaurar tema local da conversa",
+        "Reset profile theme" => "Restaurar tema local do perfil",
+        "Remove shared Telegram theme" => "Remover tema compartilhado no Telegram",
         "Rustgram" => "Rustgram",
         "Customize Rustgram appearance, themes, and integrations." => "Personalize a aparência, os temas e as integrações do Rustgram.",
         "Follow Omarchy" => "Seguir Omarchy",
@@ -14034,6 +14114,12 @@ pub struct CacheChat {
     mcp_revocation_notice: Option<String>,
     mcp_autostart_armed: bool,
     dialogs_loaded: bool,
+    /// The server's whole list was walked once; refreshes need only its top.
+    dialogs_complete: bool,
+    /// A `MoreDialogs` request is in flight.
+    dialogs_paging: bool,
+    /// Chats with a message but no list row, already asked from the server.
+    unlisted_peers: HashSet<i64>,
     folders_loaded: bool,
     // Single-instance forwarding state.
     instance_inbox: Option<std::sync::mpsc::Receiver<String>>,
@@ -14389,7 +14475,7 @@ pub struct CacheChat {
     settings_power_saving: bool,
     language: String,
     settings_advanced: bool,
-    settings_rustgram: bool,
+    settings_extra_page: Option<(&'static str, &'static str)>,
     autostart: bool,
     shortcut_bindings: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::ShortcutBinding>,
     shortcut_capture: Option<crate::shortcuts::ShortcutAction>,
@@ -15373,6 +15459,9 @@ impl CacheChat {
             mcp_revocation_notice: None,
             mcp_autostart_armed: true,
             dialogs_loaded: false,
+            dialogs_complete: false,
+            dialogs_paging: false,
+            unlisted_peers: HashSet::new(),
             folders_loaded: false,
             instance_inbox: None,
             pending_link: None,
@@ -15714,7 +15803,7 @@ impl CacheChat {
             settings_language: settings_language_fixture,
             settings_power_saving: false,
             settings_advanced: false,
-            settings_rustgram: false,
+            settings_extra_page: None,
             autostart: !autostart_settings_fixture && preferences.autostart,
             shortcut_bindings,
             shortcut_capture: None,
@@ -19278,7 +19367,7 @@ impl CacheChat {
             .frame(frame)
             .backdrop_color(Color32::from_black_alpha(170))
             .show(ctx, |ui| {
-                ui.set_width(640.0);
+                ui.set_width((ctx.content_rect().width() - 72.0).clamp(1.0, 480.0));
                 ui.heading(pane.title());
                 ui.add_space(6.0);
                 ui.label(
@@ -19292,7 +19381,10 @@ impl CacheChat {
                     | PrivacyPane::Forwards => {
                         self.privacy_rule_editor(ui, &theme, pane, &mut close, &mut save);
                     }
-                    PrivacyPane::Sessions => self.privacy_sessions_body(ui, &theme),
+                    PrivacyPane::Sessions => {
+                        menu_scroll_area(ui).max_height((ctx.content_rect().height() - 180.0).clamp(80.0, 480.0))
+                            .show(ui, |ui| self.privacy_sessions_body(ui, &theme));
+                    }
                     PrivacyPane::CloudPassword => self.privacy_cloud_password_body(ui, &theme),
                 }
             });
@@ -19936,6 +20028,104 @@ impl CacheChat {
         }
     }
 
+    /// Adopts a whole-list snapshot. The open chat keeps its row even when the
+    /// snapshot lacks it (a contact without messages yet, a chat not cached).
+    fn replace_dialogs(&mut self, mut dialogs: Vec<DialogRow>) {
+        keep_fresh_details(&self.dialogs, &mut dialogs);
+        DialogRow::keep_read_outbox(&self.dialogs, &mut dialogs);
+        let kept = self.peer.filter(|peer| !dialogs.iter().any(|dialog| dialog.id == *peer))
+            .and_then(|peer| self.dialogs.iter().position(|dialog| dialog.id == peer))
+            .map(|index| self.dialogs.swap_remove(index));
+        self.dialogs = dialogs;
+        self.dialogs.extend(kept);
+        self.filter();
+    }
+
+    /// Adds one further page of the server's list to the rows already shown.
+    fn merge_dialog_page(&mut self, mut rows: Vec<DialogRow>) {
+        if rows.is_empty() {
+            return;
+        }
+        let cloud: Vec<_> = rows.iter_mut()
+            .filter_map(|row| Some((row.id, row.details.draft.take()?))).collect();
+        for (peer, draft) in cloud { self.apply_cloud_draft(peer, draft); }
+        DialogRow::keep_read_outbox(&self.dialogs, &mut rows);
+        let mut index: HashMap<i64, usize> =
+            self.dialogs.iter().enumerate().map(|(index, row)| (row.id, index)).collect();
+        for row in rows {
+            match index.get(&row.id) {
+                Some(&at) => self.dialogs[at] = row,
+                None => {
+                    index.insert(row.id, self.dialogs.len());
+                    self.dialogs.push(row);
+                }
+            }
+        }
+        // Same order as the cached list: pinned as stored, then most recent.
+        self.dialogs.sort_by_key(|row| (!row.pinned, if row.pinned { 0 } else { -row.last_date }));
+        self.filter();
+    }
+
+    /// A chat with messages but no row (older than the pages seen so far, or
+    /// brand new) comes from the server, which also knows whether it is
+    /// archived or muted. Asked once until its row shows up.
+    fn request_unlisted_dialog(&mut self, peer: i64) {
+        if self.dialogs.iter().any(|row| row.id == peer) {
+            self.unlisted_peers.remove(&peer);
+        } else if self.live && self.connected && self.unlisted_peers.insert(peer) {
+            let _ = self.request.send(Request::Dialogs);
+        }
+    }
+
+    /// Moves a chat's row forward to a message just received or sent.
+    fn advance_dialog(&mut self, message: &MessageRow) {
+        let peer_id = message.peer_id;
+        self.request_unlisted_dialog(peer_id);
+        // The startup catch-up (getDifference) replays messages the
+        // fresh dialog list already covers; counting them again made
+        // read chats show stale badges and jump to the top.
+        let Some(index) = self
+            .dialogs
+            .iter()
+            .position(|row| row.id == peer_id && message.id > row.last_id)
+        else {
+            return;
+        };
+        let dialog = &mut self.dialogs[index];
+        dialog.last_text = chats::mask_spoilers(&message.text, &message.entities).into_owned();
+        dialog.last_date = message.date;
+        dialog.last_id = message.id;
+        dialog.last_outgoing = message.outgoing || dialog.kind == "saved";
+        dialog.details.last_album.clear();
+        // The preview prefix/media of the previous last message is stale.
+        dialog.details.last_sender = message.sender_name.clone();
+        dialog.details.last_kind =
+            if message.kind == "text" { String::new() } else { message.kind.clone() };
+        dialog.details.last_has_image = false;
+        dialog.details.last_sticker_emoji.clear();
+        dialog.details.last_file_name = if message.kind == "document" {
+            message.file_name.clone()
+        } else {
+            String::new()
+        };
+        if self.peer != Some(peer_id)
+            && !message.outgoing
+            && dialog.read_inbox.is_none_or(|read| message.id > read)
+        {
+            dialog.unread = dialog.unread.saturating_add(1);
+        }
+        bump_dialog(&mut self.dialogs, index);
+        self.filter();
+    }
+
+    /// Telegram does not echo this client's own messages as updates, so the
+    /// acknowledged row advances the chat. Scheduled ones are still to come.
+    fn advance_sent_dialog(&mut self, message: &MessageRow) {
+        if message.date <= Local::now().timestamp() + 60 {
+            self.advance_dialog(message);
+        }
+    }
+
     fn request_dialogs(&mut self) -> bool {
         let sent = self.request.send(Request::Dialogs).is_ok();
         // The stories bar rides along: it refetches whenever dialogs do.
@@ -20079,6 +20269,9 @@ impl CacheChat {
         crate::chat_playback::clear_gifs();
         self.dialogs.clear();
         self.dialogs_loaded = false;
+        self.dialogs_complete = false;
+        self.dialogs_paging = false;
+        self.unlisted_peers.clear();
         self.filtered.clear();
         self.search.clear();
         self.contacts.clear();
@@ -20162,6 +20355,7 @@ impl CacheChat {
         self.error = None;
         self.drawer_open = false;
         self.settings_open = false;
+        self.rustgram_open = false;
         self.settings_search.clear();
         self.settings_security = false;
         self.settings_shortcuts = false;
@@ -20563,30 +20757,61 @@ impl CacheChat {
                 Update::ArchivedUnread(count) => {
                     self.archived_unread_server = count.or(self.archived_unread_server);
                 }
-                Update::CachedDialogs(mut dialogs) => {
+                Update::CachedDialogs(dialogs) => {
                     // The cache has no fresh details (mentions, sender, file
                     // names); without this a refresh blanked them until the
                     // network reload landed — or for good on FLOOD_WAIT.
                     // Do not set `dialogs_loaded = true` here: folder-scoped MCP
                     // requires an authoritative `Update::Dialogs(Ok(_))` snapshot.
-                    keep_fresh_details(&self.dialogs, &mut dialogs);
-                    DialogRow::keep_read_outbox(&self.dialogs, &mut dialogs);
-                    self.dialogs = dialogs;
-                    self.filter();
+                    self.replace_dialogs(dialogs);
                 }
                 Update::Dialogs(Ok(mut dialogs)) => {
                     let cloud: Vec<_> = dialogs.iter_mut()
                         .filter_map(|row| Some((row.id, row.details.draft.take()?))).collect();
                     for (peer, draft) in cloud { self.apply_cloud_draft(peer, draft); }
                     self.connection_activity = None;
-                    keep_fresh_details(&self.dialogs, &mut dialogs);
-                    DialogRow::keep_read_outbox(&self.dialogs, &mut dialogs);
-                    let kept = self.peer.filter(|peer| !dialogs.iter().any(|dialog| dialog.id == *peer))
-                        .and_then(|peer| self.dialogs.iter().position(|dialog| dialog.id == peer))
-                        .map(|index| self.dialogs.swap_remove(index));
-                    self.dialogs = dialogs;
-                    self.dialogs.extend(kept);
+                    // A dialog snapshot can arrive without the corresponding live
+                    // message. Repair only a newly advanced main-chat preview.
+                    if self.live && self.connected && self.history_established
+                        && !self.pending && self.pending_jump.is_none()
+                        && self.active_topic.is_none() && self.newer_cursor.is_none()
+                        && let Some(peer) = self.peer
+                        && !self.forum_topics.get(&peer).is_some_and(|page| page.forum)
+                        && let Some(next) = dialogs.iter().find(|row| row.id == peer)
+                        && next.last_id > self.history.last().map_or(0, |row| row.id)
+                        && self.dialogs.iter().any(|row| row.id == peer && row.last_id < next.last_id)
+                    {
+                        self.page_window(None, PageWindow::Older);
+                    }
+                    self.replace_dialogs(dialogs);
                     self.dialogs_loaded = true;
+                }
+                Update::MoreDialogs(Ok(page)) => {
+                    self.dialogs_paging = false;
+                    self.merge_dialog_page(page.dialogs);
+                    self.dialogs_complete |= page.done;
+                    if self.live && self.connected && !self.dialogs_complete {
+                        self.dialogs_paging = self.request.send(Request::MoreDialogs).is_ok();
+                    }
+                }
+                // The rows already listed stay; the next refresh walks again.
+                Update::MoreDialogs(Err(_)) => self.dialogs_paging = false,
+                Update::ListedDialogs(listed) => {
+                    let open = self.peer;
+                    self.dialogs.retain(|row| listed.contains(&row.id) || open == Some(row.id));
+                    self.filter();
+                }
+                Update::ChatDeleted(peer) => {
+                    self.dialogs.retain(|row| row.id != peer);
+                    self.page_stashes.remove(&peer);
+                    self.layout_stashes.remove(&peer);
+                    if self.peer == Some(peer) {
+                        self.cancel_voice();
+                        self.peer = None;
+                        let _ = self.request.send(Request::ActiveChat(None));
+                        self.composing = None;
+                        self.search_open = false;
+                    }
                     self.filter();
                 }
                 Update::Dialogs(Err(err)) => {
@@ -21773,6 +21998,9 @@ impl CacheChat {
                             // The optimistic row leaves once the server named
                             // the message; the acknowledged row replaces it.
                             self.clear_transient_sends(peer);
+                            if let Some(row) = &row {
+                                self.advance_sent_dialog(row);
+                            }
                             if row.is_some() {
                                 if let Some(seconds) = self
                                     .peer_info
@@ -21812,6 +22040,7 @@ impl CacheChat {
                     match result {
                         Ok(row) => {
                             self.poll_composer = None;
+                            self.advance_sent_dialog(&row);
                             if self.peer == Some(peer) {
                                 self.composing = None;
                                 self.upsert(row);
@@ -21857,6 +22086,9 @@ impl CacheChat {
                             self.attachment_options.entry(peer).or_default(),
                             queued,
                         );
+                    }
+                    if let Some(row) = outcome.rows.iter().max_by_key(|row| row.id) {
+                        self.advance_sent_dialog(row);
                     }
                     if self.peer == Some(peer) {
                         self.composing = None;
@@ -22095,7 +22327,9 @@ impl CacheChat {
                             self.picker.sticker_sets = None;
                             self.picker.sets_pending = false;
                             self.picker.loaded.remove(&PickerTab::Stickers);
-                            if self.picker.tab == PickerTab::Stickers {
+                            if matches!(self.settings_extra_page, Some(("stickers", _))) {
+                                self.load_settings_stickers();
+                            } else if self.picker.tab == PickerTab::Stickers {
                                 self.picker.select_tab(
                                     PickerTab::Stickers,
                                     self.connected,
@@ -22712,6 +22946,7 @@ impl CacheChat {
                     bump_dialog(&mut self.dialogs, index);
                     self.filter();
                 }
+                self.request_unlisted_dialog(peer_id);
                 if let Some(page) = self.forum_topics.get_mut(&peer_id)
                     && let Some(topic) = page.topics.iter_mut().find(|topic| topic.id == topic_id)
                 {
@@ -22765,41 +23000,7 @@ impl CacheChat {
                 if self.peer == Some(peer_id) && self.at_bottom {
                     self.force_latest = true;
                 }
-                // The startup catch-up (getDifference) replays messages the
-                // fresh dialog list already covers; counting them again made
-                // read chats show stale badges and jump to the top.
-                if let Some(index) = self
-                    .dialogs
-                    .iter()
-                    .position(|row| row.id == peer_id && message.id > row.last_id)
-                {
-                    let dialog = &mut self.dialogs[index];
-                    dialog.last_text =
-                        chats::mask_spoilers(&message.text, &message.entities).into_owned();
-                    dialog.last_date = message.date;
-                    dialog.last_id = message.id;
-                    dialog.last_outgoing = message.outgoing || dialog.kind == "saved";
-                    dialog.details.last_album.clear();
-                    // The preview prefix/media of the previous last message is stale.
-                    dialog.details.last_sender = message.sender_name.clone();
-                    dialog.details.last_kind =
-                        if message.kind == "text" { String::new() } else { message.kind.clone() };
-                    dialog.details.last_has_image = false;
-                    dialog.details.last_sticker_emoji.clear();
-                    dialog.details.last_file_name = if message.kind == "document" {
-                        message.file_name.clone()
-                    } else {
-                        String::new()
-                    };
-                    if self.peer != Some(peer_id)
-                        && !message.outgoing
-                        && dialog.read_inbox.is_none_or(|read| message.id > read)
-                    {
-                        dialog.unread = dialog.unread.saturating_add(1);
-                    }
-                    bump_dialog(&mut self.dialogs, index);
-                    self.filter();
-                }
+                self.advance_dialog(&message);
                 if self.active_topic.as_ref().is_some_and(|active| active.peer == peer_id) {
                     // A main-chat message must never enter the selected forum
                     // thread. Keep it in the suspended main history instead.
@@ -31171,7 +31372,7 @@ impl CacheChat {
         if !self.settings_open {
             return;
         }
-        if self.settings_account
+        if !self.settings_home && self.settings_account
             && !self.my_account_fixture
             && self.connected
             && !self.my_account_requested
@@ -31204,35 +31405,19 @@ impl CacheChat {
         let theme = crate::theme::current(ctx);
         let v2 = crate::theme::is_visual_v2(ctx);
         let screen = ctx.content_rect();
-        let size = if v2 {
-            vec2((screen.width() - 32.0).max(280.0).min(760.0), (screen.height() - 32.0).max(260.0).min(660.0))
-        } else {
-            vec2((screen.width() - 48.0).clamp(520.0, 780.0), (screen.height() - 48.0).clamp(360.0, 560.0))
-        };
-        let frame = if v2 {
-            egui::Frame::popup(&ctx.global_style())
-                .fill(theme.colors.filter_input_inactive_bg)
-                .inner_margin(egui::Margin::same(16))
-                .corner_radius(24)
-                .stroke(egui::Stroke::new(1.0, theme.photo_menu.border))
-                .shadow(egui::Shadow {
-                    offset: [0, 8],
-                    blur: 24,
-                    spread: 0,
-                    color: egui::Color32::from_black_alpha(96),
-                })
-        } else {
-            egui::Frame::popup(&ctx.global_style())
-                .fill(theme.colors.window_bg)
-                .inner_margin(egui::Margin::same(0))
-                .corner_radius(12)
-                .stroke(egui::Stroke::new(1.0, theme.colors.border))
-        };
+        let size = vec2(
+            (screen.width() - 72.0).clamp(1.0, 480.0),
+            (screen.height() - 72.0).clamp(1.0, if self.rustgram_open && self.settings_home { 368.0 } else { 648.0 }),
+        );
+        let frame = egui::Frame::popup(&ctx.global_style())
+            .fill(theme.colors.filter_input_inactive_bg)
+            .inner_margin(egui::Margin::same(18))
+            .corner_radius(if v2 { 24 } else { 14 })
+            .stroke(egui::Stroke::new(1.0, theme.colors.border));
         let mut close = false;
         let mut open_about = false;
         let mut back_clicked = false;
         let mut notification_preferences_changed = false;
-        let mut message_alignment_changed = false;
         let description = if self.settings_account {
             "View and edit your profile name, username, and bio. Phone number is read-only."
         } else if self.settings_general {
@@ -31251,8 +31436,8 @@ impl CacheChat {
             "Choose a language for the interface and date formatting."
         } else if self.settings_advanced {
             "Connection details, startup, and shortcuts."
-        } else if self.settings_rustgram {
-            "Customize Rustgram appearance, themes, and integrations."
+        } else if self.settings_extra_page.is_some() {
+            ""
         } else if self.settings_shortcuts {
             "Customize actions with key combinations that work for you."
         } else {
@@ -31285,8 +31470,8 @@ impl CacheChat {
                     "Language"
                 } else if self.settings_advanced {
                     "Advanced"
-                } else if self.settings_rustgram {
-                    "Rustgram"
+                } else if let Some((_, label)) = self.settings_extra_page {
+                    label
                 } else if self.settings_shortcuts {
                     "Keyboard Shortcuts"
                 } else {
@@ -31294,7 +31479,7 @@ impl CacheChat {
                 };
                 ui.horizontal(|ui| {
                     if self.settings_home {
-                        ui.heading(settings_text("Settings", &self.language));
+                        ui.heading(settings_text(if self.rustgram_open { "Rustgram" } else { "Settings" }, &self.language));
                     } else {
                         let (back_rect, _) =
                             ui.allocate_exact_size(vec2(34.0, 34.0), egui::Sense::hover());
@@ -31311,7 +31496,15 @@ impl CacheChat {
                             back_clicked = true;
                         }
                         ui.add_space(4.0);
-                        ui.heading(settings_text(title, &self.language));
+                        ui.allocate_ui_with_layout(
+                            vec2((ui.available_width() - 48.0).max(1.0), 34.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(egui::Label::new(
+                                    egui::RichText::new(settings_text(title, &self.language)).heading(),
+                                ).wrap());
+                            },
+                        );
                     }
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -31332,288 +31525,98 @@ impl CacheChat {
                 });
                 ui.add_space(14.0);
                 if self.settings_home {
-                    if v2 {
-                        egui::Frame::new()
-                            .fill(theme.colors.window_bg)
-                            .corner_radius(19)
-                            .inner_margin(egui::Margin::symmetric(14, 7))
-                            .show(ui, |ui| {
-                                ui.add_sized(
-                                    vec2(ui.available_width(), 24.0),
-                                    egui::TextEdit::singleline(&mut self.settings_search)
-                                        .frame(egui::Frame::NONE)
-                                        .hint_text(settings_text("Search settings", &self.language)),
-                                );
-                            });
-                        ui.add_space(12.0);
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let query = self.settings_search.trim().to_lowercase();
-                                let mut shown = 0;
-                                crate::visual_v2::section_card_frame(&theme.colors, 24)
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.label(
-                                            egui::RichText::new(settings_text("Settings", &self.language))
-                                                .size(13.0)
-                                                .strong()
-                                                .color(theme.colors.window_active_text_fg),
-                                        );
-                                        ui.add_space(8.0);
-                                        for &(id, icon, source_label, keywords) in settings_nav_items() {
-                                            if !v2 && id == "settings-nav-rustgram" { continue; }
-                                            let label = settings_text(source_label, &self.language);
-                                            if !query.is_empty()
-                                                && !keywords.contains(&query)
-                                                && !label.to_lowercase().contains(&query)
-                                            {
-                                                continue;
-                                            }
-                                            shown += 1;
-                                            let badge_bg = match id {
-                                                "settings-nav-account" => Color32::from_rgb(0x5C, 0xAF, 0xFA),
-                                                "settings-nav-notifications" => Color32::from_rgb(0xFF, 0x59, 0x5A),
-                                                "settings-nav-privacy" => Color32::from_rgb(0x5C, 0xC8, 0x5E),
-                                                "settings-nav-data" => Color32::from_rgb(0x28, 0xC9, 0xB7),
-                                                "settings-nav-chat" => Color32::from_rgb(0x87, 0x74, 0xE1),
-                                                "settings-nav-power" => Color32::from_rgb(0x34, 0xC7, 0x59),
-                                                "settings-nav-language" => Color32::from_rgb(0xFF, 0x8A, 0xAC),
-                                                "settings-nav-folders" => Color32::from_rgb(0x40, 0x8A, 0xCF),
-                                                "settings-nav-advanced" => Color32::from_rgb(0xF6, 0x81, 0x36),
-                                                _ => Color32::from_rgb(0x70, 0x75, 0x79),
-                                            };
-                                            let (row_rect, row_resp) = ui.allocate_exact_size(
-                                                vec2(ui.available_width(), 40.0),
-                                                egui::Sense::click(),
-                                            );
-                                            row_resp.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::Role::Button,
-                                                    true,
-                                                    &label,
-                                                )
-                                            });
-                                            if row_resp.hovered() {
-                                                ui.painter().rect_filled(
-                                                    row_rect,
-                                                    12,
-                                                    theme.colors.menu_item_bg_over,
-                                                );
-                                                ui.ctx().set_cursor_icon(
-                                                    egui::CursorIcon::PointingHand,
-                                                );
-                                            }
-                                            let badge_center = pos2(
-                                                row_rect.left() + 20.0,
-                                                row_rect.center().y,
-                                            );
-                                            ui.painter().circle_filled(badge_center, 14.0, badge_bg);
-                                            crate::icons::draw(
-                                                ui.painter(),
-                                                badge_center,
-                                                icon,
-                                                15.0,
-                                                Color32::WHITE,
-                                            );
-                                            ui.painter().text(
-                                                pos2(row_rect.left() + 46.0, row_rect.center().y),
-                                                Align2::LEFT_CENTER,
-                                                &label,
-                                                appearance::themed_font(
-                                                    ui.ctx(),
-                                                    appearance::STYLE_MENU,
-                                                ),
-                                                theme.colors.window_fg,
-                                            );
-                                            if row_resp.clicked() {
-                                                match id {
-                                                    "settings-nav-account" => {
-                                                        self.clear_settings_sections();
-                                                        self.settings_account = true;
-                                                        self.settings_home = false;
-                                                        self.settings_search.clear();
-                                                    }
-                                                    "settings-nav-notifications" => {
-                                                        self.clear_settings_sections();
-                                                        self.settings_notifications = true;
-                                                        self.settings_home = false;
-                                                        self.settings_search.clear();
-                                                    }
-                                                    "settings-nav-privacy" => {
-                                                        self.clear_settings_sections();
-                                                        self.open_privacy_security();
-                                                        self.settings_home = false;
-                                                    }
-                                                    "settings-nav-data" => {
-                                                        self.clear_settings_sections();
-                                                        self.open_data_storage();
-                                                        self.settings_home = false;
-                                                    }
-                                                    "settings-nav-chat" => {
-                                                        self.clear_settings_sections();
-                                                        self.settings_home = false;
-                                                        self.settings_search.clear();
-                                                    }
-                                                    "settings-nav-power" => {
-                                                        self.clear_settings_sections();
-                                                        self.settings_power_saving = true;
-                                                        self.settings_home = false;
-                                                        self.settings_search.clear();
-                                                    }
-                                                    "settings-nav-language" => {
-                                                        self.clear_settings_sections();
-                                                        self.settings_language = true;
-                                                        self.settings_home = false;
-                                                        self.settings_search.clear();
-                                                    }
-                                                    "settings-nav-folders" => {
-                                                        self.open_folder_editor(None);
-                                                        close = true;
-                                                    }
-                                                    "settings-nav-advanced" => {
-                                                        self.clear_settings_sections();
-                                                        self.settings_advanced = true;
-                                                        self.settings_home = false;
-                                                        self.settings_search.clear();
-                                                    }
-                                                    "settings-nav-about" => {
-                                                        open_about = true;
-                                                    }
-                                                    "settings-nav-rustgram" => {
-                                                        self.clear_settings_sections();
-                                                        self.settings_rustgram = true;
-                                                        self.settings_home = false;
-                                                        self.settings_search.clear();
-                                                    }
-                                                    _ => {}
-                                                }
-                                            }
-                                        }
-                                        if shown == 0 {
-                                            ui.weak(settings_text("No categories found", &self.language));
-                                        }
-                                    });
-                            });
-                    } else {
-                    // tdesktop classic settings: rounded search, one toggle
-                    // row, then contiguous icon rows with an 8px inset.
-                    let search_width = ui.available_width();
+                    let items = if self.rustgram_open { rustgram_nav_items() } else { settings_nav_items() };
+                    let hint = if self.rustgram_open { "Search Rustgram" } else { "Search settings" };
                     egui::Frame::new()
-                        .fill(theme.colors.filter_input_inactive_bg)
-                        .corner_radius(10)
+                        .fill(theme.colors.window_bg)
+                        .corner_radius(if v2 { 20 } else { 10 })
                         .inner_margin(egui::Margin::symmetric(14, 7))
                         .show(ui, |ui| {
                             ui.add_sized(
-                                vec2(search_width - 28.0, 24.0),
+                                vec2(ui.available_width(), 24.0),
                                 egui::TextEdit::singleline(&mut self.settings_search)
                                     .frame(egui::Frame::NONE)
-                                    .hint_text(settings_text(
-                                        "Search settings",
-                                        &self.language,
-                                    )),
+                                    .hint_text(settings_text(hint, &self.language)),
                             );
                         });
-                    ui.add_space(10.0);
-                    egui::ScrollArea::vertical()
+                    ui.add_space(12.0);
+                    let query = self.settings_search.trim().to_lowercase();
+                    menu_scroll_area(ui)
+                        .id_salt(("settings-home", self.rustgram_open, &query))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                             egui::Frame::new()
-                                .inner_margin(egui::Margin::symmetric(8, 0))
+                                .fill(theme.colors.window_bg)
+                                .corner_radius(if v2 { 18 } else { 10 })
+                                .inner_margin(egui::Margin::symmetric(6, 8))
                                 .show(ui, |ui| {
-                            let query = self.settings_search.trim().to_lowercase();
-                            let mut shown = 0;
-                            for &(id, icon, source_label, keywords) in settings_nav_items() {
-                                if id == "settings-nav-rustgram" { continue; }
-                                let label = settings_text(source_label, &self.language);
-                                if !query.is_empty()
-                                    && !keywords.contains(&query)
-                                    && !label.to_lowercase().contains(&query)
-                                {
-                                    continue;
-                                }
-                                shown += 1;
-                                if drawer_row(ui, id, icon, &label, true, None, false, 1.0, None)
-                                    .clicked()
-                                {
-                                    match id {
-                                        "settings-nav-account" => {
-                                            self.clear_settings_sections();
-                                            self.settings_account = true;
-                                            self.settings_home = false;
-                                            self.settings_search.clear();
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let mut shown = 0;
+                                    for &(id, icon, source, keywords) in items {
+                                        let label = settings_text(source, &self.language);
+                                        if !query.is_empty() && !keywords.contains(&query)
+                                            && !source.to_lowercase().contains(&query)
+                                            && !label.to_lowercase().contains(&query) {
+                                            continue;
                                         }
-                                        "settings-nav-notifications" => {
-                                            self.clear_settings_sections();
-                                            self.settings_notifications = true;
-                                            self.settings_home = false;
-                                            self.settings_search.clear();
+                                        if shown > 0 && query.is_empty() && matches!(id,
+                                            "settings-nav-chat" | "settings-nav-advanced" | "faq" | "mcp") {
+                                            ui.add_space(6.0);
+                                            ui.separator();
+                                            ui.add_space(6.0);
                                         }
-                                        "settings-nav-privacy" => {
-                                            self.clear_settings_sections();
-                                            self.open_privacy_security();
-                                            self.settings_home = false;
+                                        shown += 1;
+                                        let external = matches!(id, "faq" | "features" | "support");
+                                        let row = drawer_row(ui, id, icon, &label, true, external.then_some("↗"), id == "logout", 1.0, None);
+                                        if !row.clicked() { continue; }
+                                        match id {
+                                            "settings-nav-folders" => { self.open_folder_editor(None); close = true; }
+                                            "settings-nav-about" => open_about = true,
+                                            "logout" => {
+                                                close = true;
+                                                self.confirm_logout = true;
+                                            }
+                                            "devices" => {
+                                                self.retry_privacy_sessions();
+                                                self.privacy_pane = Some(PrivacyPane::Sessions);
+                                            }
+                                            "faq" => ctx.open_url(egui::OpenUrl::new_tab("https://telegram.org/faq")),
+                                            "features" => ctx.open_url(egui::OpenUrl::new_tab("https://telegram.org/blog")),
+                                            "support" => ctx.open_url(egui::OpenUrl::new_tab("https://telegram.org/support")),
+                                            _ => {
+                                                self.clear_settings_sections();
+                                                self.settings_home = false;
+                                                self.settings_search.clear();
+                                                match id {
+                                                    "settings-nav-account" => self.settings_account = true,
+                                                    "settings-nav-notifications" => self.settings_notifications = true,
+                                                    "settings-nav-privacy" => self.open_privacy_security(),
+                                                    "settings-nav-data" => self.open_data_storage(),
+                                                    "settings-nav-power" => self.settings_power_saving = true,
+                                                    "settings-nav-language" => self.settings_language = true,
+                                                    "settings-nav-advanced" => self.settings_advanced = true,
+                                                    "shortcuts" => self.settings_shortcuts = true,
+                                                    "settings-nav-chat" => {}
+                                                    "stickers" => {
+                                                        self.settings_extra_page = Some((id, source));
+                                                        self.load_settings_stickers();
+                                                    }
+                                                    _ => self.settings_extra_page = Some((id, source)),
+                                                }
+                                            }
                                         }
-                                        "settings-nav-data" => {
-                                            self.clear_settings_sections();
-                                            self.open_data_storage();
-                                            self.settings_home = false;
-                                        }
-                                        "settings-nav-chat" => {
-                                            self.clear_settings_sections();
-                                            self.settings_home = false;
-                                            self.settings_search.clear();
-                                        }
-                                        "settings-nav-power" => {
-                                            self.clear_settings_sections();
-                                            self.settings_power_saving = true;
-                                            self.settings_home = false;
-                                            self.settings_search.clear();
-                                        }
-                                        "settings-nav-language" => {
-                                            self.clear_settings_sections();
-                                            self.settings_language = true;
-                                            self.settings_home = false;
-                                            self.settings_search.clear();
-                                        }
-                                        "settings-nav-folders" => {
-                                            self.open_folder_editor(None);
-                                            close = true;
-                                        }
-                                        "settings-nav-advanced" => {
-                                            self.clear_settings_sections();
-                                            self.settings_advanced = true;
-                                            self.settings_home = false;
-                                            self.settings_search.clear();
-                                        }
-                                        "settings-nav-about" => {
-                                            open_about = true;
-                                        }
-                                        "settings-nav-rustgram" => {
-                                            self.clear_settings_sections();
-                                            self.settings_rustgram = true;
-                                            self.settings_home = false;
-                                            self.settings_search.clear();
-                                        }
-                                        _ => {}
                                     }
-                                }
-                            }
-                            if shown == 0 {
-                                ui.weak(settings_text("No categories found", &self.language));
-                            }
-                            });
+                                    if shown == 0 { ui.weak(settings_text("No categories found", &self.language)); }
+                                });
                         });
-                    }
-                } else {
+                } else if !description.is_empty() {
                     ui.label(egui::RichText::new(settings_text(description, &self.language))
                         .color(theme.colors.dialogs_text_fg));
+                    ui.add_space(14.0);
                 }
-                ui.add_space(18.0);
-                if self.settings_home {
-                    // The section list above is the whole home page.
-                } else if self.settings_account {
+                if self.settings_home { return; }
+                if self.settings_account {
                     let mut start_edit: Option<AccountEditField> = None;
                     let mut cancel_edit = false;
                     let mut submit_edit = false;
@@ -32065,352 +32068,372 @@ impl CacheChat {
                 } else if self.settings_general {
                             self.autostart_card(ui, &theme);
                         } else if self.settings_security {
-                            self.privacy_rows_card(ui, &theme);
-                            ui.add_space(14.0);
-                            egui::Frame::new()
-                                .fill(theme.colors.filter_input_inactive_bg)
-                                .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                                .corner_radius(10)
-                                .inner_margin(egui::Margin::same(18))
+                            menu_scroll_area(ui)
+                                .id_salt("settings-security")
+                                .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new("Automatic Lock")
-                                            .size(15.0)
-                                            .strong(),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Lock this profile after a period without keyboard, mouse, or touch input.",
-                                        )
-                                        .color(theme.colors.dialogs_text_fg),
-                                    );
+                                    self.privacy_rows_card(ui, &theme);
                                     ui.add_space(14.0);
-                                    ui.horizontal(|ui| {
-                                        for duration in crate::layout::AutoLockDuration::OPTIONS {
-                                            let button = egui::Button::new(duration.label())
-                                                .selected(self.auto_lock_duration == duration)
-                                                .corner_radius(7);
-                                            if ui.add(button).clicked() {
-                                                self.auto_lock_duration = duration;
-                                                self.last_user_activity = Instant::now();
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(16.0);
-                                    ui.separator();
-                                    ui.add_space(12.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new("Passcode protection")
-                                                .strong(),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.colored_label(
-                                                    if self.passcode_enabled {
-                                                        theme.colors.window_active_text_fg
-                                                    } else {
-                                                        theme.colors.dialogs_text_fg
-                                                    },
-                                                    if self.passcode_enabled {
-                                                        "Enabled"
-                                                    } else {
-                                                        "Not set"
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    });
-                                    ui.add_space(5.0);
-                                    let description = match (
-                                        self.passcode_enabled,
-                                        self.auto_lock_duration.duration(),
-                                    ) {
-                                        (false, _) => {
-                                            "Set a passcode in Rustgram to use automatic locking."
-                                        }
-                                        (true, None) => {
-                                            "This profile stays unlocked until you lock it with Ctrl+L."
-                                        }
-                                        (true, Some(_)) => "Your profile locks after the selected period without input.",
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(description)
-                                            .color(theme.colors.dialogs_text_fg),
-                                    );
-                                    self.passcode_settings_controls(ui, &theme);
-                                });
-                            ui.add_space(14.0);
-                            self.blocked_users_card(ui);
-                        } else if self.settings_data_storage {
-                            egui::Frame::new()
-                                .fill(theme.colors.filter_input_inactive_bg)
-                                .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                                .corner_radius(10)
-                                .inner_margin(egui::Margin::same(18))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
+                                    egui::Frame::new()
+                                        .fill(theme.colors.window_bg)
+                                        .stroke(egui::Stroke::new(1.0, theme.colors.border))
+                                        .corner_radius(10)
+                                        .inner_margin(egui::Margin::same(18))
+                                        .show(ui, |ui| {
                                             ui.label(
-                                                egui::RichText::new("Media Cache")
+                                                egui::RichText::new("Automatic Lock")
                                                     .size(15.0)
                                                     .strong(),
                                             );
                                             ui.add_space(4.0);
                                             ui.label(
                                                 egui::RichText::new(
-                                                    "Downloaded photos, videos, files, and avatars.",
+                                                    "Lock this profile after a period without keyboard, mouse, or touch input.",
+                                                )
+                                                .color(theme.colors.dialogs_text_fg),
+                                            );
+                                            ui.add_space(14.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                for duration in crate::layout::AutoLockDuration::OPTIONS {
+                                                    let button = egui::Button::new(duration.label())
+                                                        .selected(self.auto_lock_duration == duration)
+                                                        .corner_radius(7);
+                                                    if ui.add(button).clicked() {
+                                                        self.auto_lock_duration = duration;
+                                                        self.last_user_activity = Instant::now();
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(16.0);
+                                            ui.separator();
+                                            ui.add_space(12.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Passcode protection")
+                                                        .strong(),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.colored_label(
+                                                            if self.passcode_enabled {
+                                                                theme.colors.window_active_text_fg
+                                                            } else {
+                                                                theme.colors.dialogs_text_fg
+                                                            },
+                                                            if self.passcode_enabled {
+                                                                "Enabled"
+                                                            } else {
+                                                                "Not set"
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(5.0);
+                                            let description = match (
+                                                self.passcode_enabled,
+                                                self.auto_lock_duration.duration(),
+                                            ) {
+                                                (false, _) => {
+                                                    "Set a passcode in Rustgram to use automatic locking."
+                                                }
+                                                (true, None) => {
+                                                    "This profile stays unlocked until you lock it with Ctrl+L."
+                                                }
+                                                (true, Some(_)) => "Your profile locks after the selected period without input.",
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(description)
+                                                    .color(theme.colors.dialogs_text_fg),
+                                            );
+                                            self.passcode_settings_controls(ui, &theme);
+                                        });
+                                    ui.add_space(14.0);
+                                    self.blocked_users_card(ui);
+                                });
+                        } else if self.settings_data_storage {
+                            menu_scroll_area(ui)
+                                .id_salt("settings-data_storage")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    egui::Frame::new()
+                                        .fill(theme.colors.window_bg)
+                                        .stroke(egui::Stroke::new(1.0, theme.colors.border))
+                                        .corner_radius(10)
+                                        .inner_margin(egui::Margin::same(18))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new("Media Cache")
+                                                            .size(15.0)
+                                                            .strong(),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            "Downloaded photos, videos, files, and avatars.",
+                                                        )
+                                                        .color(theme.colors.dialogs_text_fg),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add_enabled(
+                                                                !self.cache_only
+                                                                    && !self.media_cache_loading
+                                                                    && !self.media_cache_clearing,
+                                                                egui::Button::new("Refresh"),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.refresh_media_cache_size();
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(22.0);
+                                            ui.label(
+                                                egui::RichText::new("Current size")
+                                                    .color(theme.colors.dialogs_text_fg),
+                                            );
+                                            ui.add_space(2.0);
+                                            ui.label(
+                                                egui::RichText::new(self.cache_size_label())
+                                                    .size(26.0)
+                                                    .strong(),
+                                            );
+                                            if self.cache_only {
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "Synthetic demo fixture · sample value only",
+                                                    )
+                                                    .color(theme.colors.window_active_text_fg),
+                                                );
+                                            }
+                                            ui.add_space(18.0);
+                                            self.storage_breakdown_rows(ui, &theme);
+                                            ui.add_space(18.0);
+                                            ui.horizontal(|ui| {
+                                                let label = if self.media_cache_clearing {
+                                                    "Clearing…"
+                                                } else {
+                                                    "Clear Cache"
+                                                };
+                                                let button = egui::Button::new(
+                                                    egui::RichText::new(label).color(Color32::WHITE),
+                                                )
+                                                .fill(theme.colors.attention_button_fg)
+                                                .corner_radius(7);
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.cache_only && !self.media_cache_clearing,
+                                                        button,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.confirm_clear_cache = true;
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "Only downloaded media and cache files are removed.",
+                                                    )
+                                                    .small()
+                                                    .color(theme.colors.dialogs_text_fg),
+                                                );
+                                            });
+                                            ui.add_space(14.0);
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Message history and account data are kept. Media can be downloaded again when needed.",
                                                 )
                                                 .color(theme.colors.dialogs_text_fg),
                                             );
                                         });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add_enabled(
-                                                        !self.cache_only
-                                                            && !self.media_cache_loading
-                                                            && !self.media_cache_clearing,
-                                                        egui::Button::new("Refresh"),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.refresh_media_cache_size();
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.add_space(22.0);
-                                    ui.label(
-                                        egui::RichText::new("Current size")
-                                            .color(theme.colors.dialogs_text_fg),
-                                    );
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        egui::RichText::new(self.cache_size_label())
-                                            .size(26.0)
-                                            .strong(),
-                                    );
-                                    if self.cache_only {
-                                        ui.add_space(6.0);
+                                    ui.add_space(14.0);
+                                    egui::Frame::new()
+                                        .fill(theme.colors.window_bg)
+                                        .stroke(egui::Stroke::new(1.0, theme.colors.border))
+                                        .corner_radius(10)
+                                        .inner_margin(egui::Margin::same(18))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new("Auto-download media")
+                                                    .size(15.0)
+                                                    .strong(),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Download media up to the size limit without tapping it.",
+                                                )
+                                                .color(theme.colors.dialogs_text_fg),
+                                            );
+                                            ui.add_space(8.0);
+                                            notification_option(
+                                                ui,
+                                                &mut self.auto_download.photos,
+                                                "Photos",
+                                                "Download photos as soon as they appear on screen.",
+                                                theme.colors.dialogs_text_fg,
+                                            );
+                                            notification_option(
+                                                ui,
+                                                &mut self.auto_download.videos,
+                                                "Videos",
+                                                "Download videos (and GIFs) as soon as they appear on screen.",
+                                                theme.colors.dialogs_text_fg,
+                                            );
+                                            notification_option(
+                                                ui,
+                                                &mut self.auto_download.voices,
+                                                "Voice messages",
+                                                "Download voice notes and audio for instant playback.",
+                                                theme.colors.dialogs_text_fg,
+                                            );
+                                            notification_option(
+                                                ui,
+                                                &mut self.auto_download.files,
+                                                "Files",
+                                                "Download document attachments automatically.",
+                                                theme.colors.dialogs_text_fg,
+                                            );
+                                            ui.separator();
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Up to")
+                                                        .color(theme.colors.dialogs_text_fg),
+                                                );
+                                                let limits = [1, 5, 10, 30, 50, 100, 0];
+                                                let selected = self.auto_download.limit_mb;
+                                                egui::ComboBox::from_id_salt("auto-download-limit")
+                                                    .width(90.0)
+                                                    .selected_text(if selected == 0 {
+                                                        "No limit".to_owned()
+                                                    } else {
+                                                        format!("{selected} MB")
+                                                    })
+                                                    .show_ui(ui, |ui| {
+                                                        for limit in limits {
+                                                            let label = if limit == 0 {
+                                                                "No limit".to_owned()
+                                                            } else {
+                                                                format!("{limit} MB")
+                                                            };
+                                                            if ui
+                                                                .selectable_label(
+                                                                    selected == limit,
+                                                                    label,
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.auto_download.limit_mb = limit;
+                                                            }
+                                                        }
+                                                    });
+                                            });
+                                            // FOLLOW-UP (gap M): the toggles above only
+                                            // feed `Preferences::auto_download`
+                                            // (`AutoDownloadSettings::allows`). Media is
+                                            // still fetched when a row renders
+                                            // (`Request::Image`, `Request::Audio`); a
+                                            // global prefetch pass over newly loaded
+                                            // pages consulting `allows` is next.
+                                        });
+                                });
+                        } else if self.settings_proxy {
+                            menu_scroll_area(ui)
+                                .id_salt("settings-proxy")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    self.proxy_settings_contents(ui);
+                                });
+                        } else if self.settings_notifications {
+                            menu_scroll_area(ui)
+                                .id_salt("settings-notifications")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    egui::Frame::new()
+                                        .fill(theme.colors.window_bg)
+                                        .stroke(egui::Stroke::new(1.0, theme.colors.border))
+                                        .corner_radius(10)
+                                        .inner_margin(egui::Margin::same(16))
+                                        .show(ui, |ui| {
+                                            notification_preferences_changed |= notification_option(
+                                                ui,
+                                                &mut self.notification_preferences.enabled,
+                                                &settings_text("Desktop notifications", &self.language),
+                                                &settings_text("Show a desktop alert when a new message arrives.", &self.language),
+                                                theme.colors.dialogs_text_fg,
+                                            );
+                                            ui.separator();
+                                            notification_preferences_changed |= notification_option(
+                                                ui,
+                                                &mut self.notification_preferences.private_chats,
+                                                &settings_text("Private chats", &self.language),
+                                                &settings_text("Alerts for one-on-one conversations.", &self.language),
+                                                theme.colors.dialogs_text_fg,
+                                            );
+                                            notification_preferences_changed |= notification_option(
+                                                ui,
+                                                &mut self.notification_preferences.groups,
+                                                &settings_text("Groups", &self.language),
+                                                &settings_text("Alerts for messages posted in groups.", &self.language),
+                                                theme.colors.dialogs_text_fg,
+                                            );
+                                            notification_preferences_changed |= notification_option(
+                                                ui,
+                                                &mut self.notification_preferences.channels,
+                                                &settings_text("Channels", &self.language),
+                                                &settings_text("Alerts for posts in channels.", &self.language),
+                                                theme.colors.dialogs_text_fg,
+                                            );
+                                            ui.separator();
+                                            notification_preferences_changed |= notification_option(
+                                                ui,
+                                                &mut self.notification_preferences.show_sender,
+                                                &settings_text("Show sender name", &self.language),
+                                                &settings_text("Include the sender name in message alerts.", &self.language),
+                                                theme.colors.dialogs_text_fg,
+                                            );
+                                            notification_preferences_changed |= notification_option(
+                                                ui,
+                                                &mut self.notification_preferences.show_preview,
+                                                &settings_text("Message preview", &self.language),
+                                                &settings_text("Show message text in desktop alerts.", &self.language),
+                                                theme.colors.dialogs_text_fg,
+                                            );
+                                            notification_preferences_changed |= notification_option(
+                                                ui,
+                                                &mut self.notification_preferences.sound,
+                                                &settings_text("Notification sound", &self.language),
+                                                &settings_text("Let the desktop play its new-message sound.", &self.language),
+                                                theme.colors.dialogs_text_fg,
+                                            );
+                                            ui.separator();
+                                            notification_preferences_changed |= notification_option(
+                                                ui,
+                                                &mut self.notification_preferences.include_muted,
+                                                &settings_text("Include muted chats", &self.language),
+                                                &settings_text("Show alerts for chats muted in Telegram.", &self.language),
+                                                theme.colors.dialogs_text_fg,
+                                            );
+                                        });
+                                    if !self.notification_preferences.show_preview {
+                                        ui.add_space(10.0);
                                         ui.label(
                                             egui::RichText::new(
-                                                "Synthetic demo fixture · sample value only",
-                                            )
-                                            .color(theme.colors.window_active_text_fg),
-                                        );
-                                    }
-                                    ui.add_space(18.0);
-                                    self.storage_breakdown_rows(ui, &theme);
-                                    ui.add_space(18.0);
-                                    ui.horizontal(|ui| {
-                                        let label = if self.media_cache_clearing {
-                                            "Clearing…"
-                                        } else {
-                                            "Clear Cache"
-                                        };
-                                        let button = egui::Button::new(
-                                            egui::RichText::new(label).color(Color32::WHITE),
-                                        )
-                                        .fill(theme.colors.attention_button_fg)
-                                        .corner_radius(7);
-                                        if ui
-                                            .add_enabled(
-                                                !self.cache_only && !self.media_cache_clearing,
-                                                button,
-                                            )
-                                            .clicked()
-                                        {
-                                            self.confirm_clear_cache = true;
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "Only downloaded media and cache files are removed.",
+                                                settings_text("With previews off, alerts say “New message”.", &self.language),
                                             )
                                             .small()
                                             .color(theme.colors.dialogs_text_fg),
                                         );
-                                    });
-                                    ui.add_space(14.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Message history and account data are kept. Media can be downloaded again when needed.",
-                                        )
-                                        .color(theme.colors.dialogs_text_fg),
-                                    );
+                                    }
                                 });
-                            ui.add_space(14.0);
-                            egui::Frame::new()
-                                .fill(theme.colors.filter_input_inactive_bg)
-                                .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                                .corner_radius(10)
-                                .inner_margin(egui::Margin::same(18))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new("Auto-download media")
-                                            .size(15.0)
-                                            .strong(),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Download media up to the size limit without tapping it.",
-                                        )
-                                        .color(theme.colors.dialogs_text_fg),
-                                    );
-                                    ui.add_space(8.0);
-                                    notification_option(
-                                        ui,
-                                        &mut self.auto_download.photos,
-                                        "Photos",
-                                        "Download photos as soon as they appear on screen.",
-                                        theme.colors.dialogs_text_fg,
-                                    );
-                                    notification_option(
-                                        ui,
-                                        &mut self.auto_download.videos,
-                                        "Videos",
-                                        "Download videos (and GIFs) as soon as they appear on screen.",
-                                        theme.colors.dialogs_text_fg,
-                                    );
-                                    notification_option(
-                                        ui,
-                                        &mut self.auto_download.voices,
-                                        "Voice messages",
-                                        "Download voice notes and audio for instant playback.",
-                                        theme.colors.dialogs_text_fg,
-                                    );
-                                    notification_option(
-                                        ui,
-                                        &mut self.auto_download.files,
-                                        "Files",
-                                        "Download document attachments automatically.",
-                                        theme.colors.dialogs_text_fg,
-                                    );
-                                    ui.separator();
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new("Up to")
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        let limits = [1, 5, 10, 30, 50, 100, 0];
-                                        let selected = self.auto_download.limit_mb;
-                                        egui::ComboBox::from_id_salt("auto-download-limit")
-                                            .width(90.0)
-                                            .selected_text(if selected == 0 {
-                                                "No limit".to_owned()
-                                            } else {
-                                                format!("{selected} MB")
-                                            })
-                                            .show_ui(ui, |ui| {
-                                                for limit in limits {
-                                                    let label = if limit == 0 {
-                                                        "No limit".to_owned()
-                                                    } else {
-                                                        format!("{limit} MB")
-                                                    };
-                                                    if ui
-                                                        .selectable_label(
-                                                            selected == limit,
-                                                            label,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        self.auto_download.limit_mb = limit;
-                                                    }
-                                                }
-                                            });
-                                    });
-                                    // FOLLOW-UP (gap M): the toggles above only
-                                    // feed `Preferences::auto_download`
-                                    // (`AutoDownloadSettings::allows`). Media is
-                                    // still fetched when a row renders
-                                    // (`Request::Image`, `Request::Audio`); a
-                                    // global prefetch pass over newly loaded
-                                    // pages consulting `allows` is next.
-                                });
-                        } else if self.settings_proxy {
-                            self.proxy_settings_contents(ui);
-                        } else if self.settings_notifications {
-                            egui::Frame::new()
-                                .fill(theme.colors.filter_input_inactive_bg)
-                                .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                                .corner_radius(10)
-                                .inner_margin(egui::Margin::same(16))
-                                .show(ui, |ui| {
-                                    notification_preferences_changed |= notification_option(
-                                        ui,
-                                        &mut self.notification_preferences.enabled,
-                                        "Desktop notifications",
-                                        "Show a desktop alert when a new message arrives.",
-                                        theme.colors.dialogs_text_fg,
-                                    );
-                                    ui.separator();
-                                    notification_preferences_changed |= notification_option(
-                                        ui,
-                                        &mut self.notification_preferences.private_chats,
-                                        "Private chats",
-                                        "Alerts for one-on-one conversations.",
-                                        theme.colors.dialogs_text_fg,
-                                    );
-                                    notification_preferences_changed |= notification_option(
-                                        ui,
-                                        &mut self.notification_preferences.groups,
-                                        "Groups",
-                                        "Alerts for messages posted in groups.",
-                                        theme.colors.dialogs_text_fg,
-                                    );
-                                    notification_preferences_changed |= notification_option(
-                                        ui,
-                                        &mut self.notification_preferences.channels,
-                                        "Channels",
-                                        "Alerts for posts in channels.",
-                                        theme.colors.dialogs_text_fg,
-                                    );
-                                    ui.separator();
-                                    notification_preferences_changed |= notification_option(
-                                        ui,
-                                        &mut self.notification_preferences.show_sender,
-                                        "Show sender name",
-                                        "Include the sender name in message alerts.",
-                                        theme.colors.dialogs_text_fg,
-                                    );
-                                    notification_preferences_changed |= notification_option(
-                                        ui,
-                                        &mut self.notification_preferences.show_preview,
-                                        "Message preview",
-                                        "Show message text in desktop alerts.",
-                                        theme.colors.dialogs_text_fg,
-                                    );
-                                    notification_preferences_changed |= notification_option(
-                                        ui,
-                                        &mut self.notification_preferences.sound,
-                                        "Notification sound",
-                                        "Let the desktop play its new-message sound.",
-                                        theme.colors.dialogs_text_fg,
-                                    );
-                                    ui.separator();
-                                    notification_preferences_changed |= notification_option(
-                                        ui,
-                                        &mut self.notification_preferences.include_muted,
-                                        "Include muted chats",
-                                        "Show alerts for chats muted in Telegram.",
-                                        theme.colors.dialogs_text_fg,
-                                    );
-                                });
-                            if !self.notification_preferences.show_preview {
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "With previews off, alerts say “New message”.",
-                                    )
-                                    .small()
-                                    .color(theme.colors.dialogs_text_fg),
-                                );
-                            }
                         } else if self.settings_shortcuts {
                             self.shortcut_settings_panel(ui);
                         } else if self.settings_power_saving {
@@ -32425,11 +32448,11 @@ impl CacheChat {
                                 .id_salt("advanced-settings-scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| self.advanced_settings_contents(ui, &theme));
-                        } else if self.settings_rustgram {
-                            egui::ScrollArea::vertical()
-                                .id_salt("rustgram-settings-scroll")
+                        } else if let Some((section, _)) = self.settings_extra_page {
+                            menu_scroll_area(ui)
+                                .id_salt(("settings-section", section))
                                 .auto_shrink([false, false])
-                                .show(ui, |ui| self.rustgram_settings_contents(ui, ctx, &theme));
+                                .show(ui, |ui| self.extra_settings_contents(ui, ctx, &theme, section));
                         } else {
                             menu_scroll_area(ui)
                                 .id_salt("chat-settings-scroll")
@@ -32445,48 +32468,24 @@ impl CacheChat {
                                         .corner_radius(if v2 { 24 } else { 10 })
                                         .inner_margin(egui::Margin::same(18))
                                         .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(settings_text("Message Alignment", &self.language))
-                                                    .size(15.0)
-                                                    .strong(),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.label(
-                                                egui::RichText::new(settings_text(
-                                                    "Choose the side used for incoming and your own messages independently.",
-                                                    &self.language,
-                                                ))
-                                                .color(theme.colors.dialogs_text_fg),
-                                            );
-                                            ui.add_space(10.0);
-                                            let incoming_label = settings_text("Incoming messages", &self.language);
-                                            let outgoing_label = settings_text("Your messages", &self.language);
-                                            let left_label = settings_text("Left", &self.language);
-                                            let right_label = settings_text("Right", &self.language);
-                                            for (label, align_left) in [
-                                                (incoming_label, &mut self.incoming_messages_left),
-                                                (outgoing_label, &mut self.outgoing_messages_left),
-                                            ] {
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.label(label);
-                                                    ui.add_space(8.0);
-                                                    for (side, left) in [
-                                                        (left_label.as_str(), true),
-                                                        (right_label.as_str(), false),
-                                                    ] {
-                                                        let selected = *align_left == left;
-                                                        if ui.add_sized(
-                                                            vec2(72.0, 32.0),
-                                                            egui::Button::new(side)
-                                                                .selected(selected)
-                                                                .corner_radius(7),
-                                                        ).clicked() && !selected {
-                                                            *align_left = left;
-                                                            message_alignment_changed = true;
-                                                        }
+                                            self.alignment_controls(ui, &theme);
+                                            ui.add_space(14.0);
+                                            ui.separator();
+                                            ui.add_space(14.0);
+                                            ui.strong(settings_text("Chat wallpaper", &self.language));
+                                            ui.horizontal_wrapped(|ui| {
+                                                let solid = !self.wallpaper_pattern && self.wallpaper_index == 0;
+                                                if ui.selectable_label(solid, settings_text("Solid color", &self.language)).clicked() {
+                                                    self.set_wallpaper_index(ctx, 0);
+                                                    self.set_wallpaper_pattern(ctx, false);
+                                                }
+                                                for (index, name) in appearance::wallpaper_names().enumerate() {
+                                                    let index = index as u8;
+                                                    if ui.selectable_label(!solid && self.wallpaper_index == index, name).clicked() {
+                                                        self.set_wallpaper_index(ctx, index);
                                                     }
-                                                });
-                                            }
+                                                }
+                                            });
                                             ui.add_space(18.0);
                                             ui.separator();
                                             ui.add_space(14.0);
@@ -32556,7 +32555,7 @@ impl CacheChat {
                                                 .color(theme.colors.dialogs_text_fg),
                                             );
                                             ui.add_space(16.0);
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 for size_option in
                                                     crate::layout::MessageTextSize::OPTIONS
                                                 {
@@ -32627,14 +32626,14 @@ impl CacheChat {
                                                 ui.add_space(8.0);
                                                 ui.vertical(|ui| {
                                                     ui.label(
-                                                        egui::RichText::new("Large Emoji")
+                                                        egui::RichText::new(settings_text("Large Emoji", &self.language))
                                                             .size(15.0)
                                                             .strong(),
                                                     );
                                                     ui.add_space(4.0);
                                                     ui.label(
                                                         egui::RichText::new(
-                                                            "Show emoji-only messages at a larger size.",
+                                                            settings_text("Show emoji-only messages at a larger size.", &self.language),
                                                         )
                                                         .color(theme.colors.dialogs_text_fg),
                                                     );
@@ -32649,10 +32648,6 @@ impl CacheChat {
                 self.notification_preferences,
             ));
         }
-        if message_alignment_changed {
-            self.save_now = true;
-            self.layout.clear();
-        }
         if back_clicked {
             self.reset_settings_transients(ctx);
             self.clear_settings_sections();
@@ -32661,6 +32656,8 @@ impl CacheChat {
         }
         if open_about || close || (modal.should_close() && !was_capturing_shortcut) {
             self.settings_open = false;
+            self.rustgram_open = false;
+            self.clear_settings_sections();
             self.settings_home = true;
             self.confirm_clear_cache = false;
             self.reset_settings_transients(ctx);
@@ -32699,76 +32696,204 @@ impl CacheChat {
         self.settings_language = false;
         self.settings_power_saving = false;
         self.settings_advanced = false;
-        self.settings_rustgram = false;
+        self.settings_extra_page = None;
     }
 
-    fn rustgram_settings_contents(&mut self, ui: &mut Ui, ctx: &egui::Context, theme: &crate::theme::Theme) {
-        crate::visual_v2::section_card_frame(&theme.colors, 20).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.heading("MCP");
-            let revoked = mcp::settings(ui, mcp::SettingsContext {
-                server: &mut self.mcp,
-                policy: &mut self.mcp_policy,
-                chat_filter: &mut self.mcp_chat_filter,
-                revocation_notice: &mut self.mcp_revocation_notice,
-                folders: &self.folders,
-                dialogs: &self.dialogs,
-                language: &self.language,
-                connected: self.live && self.connected && !self.signing_out,
-            });
-            if revoked { self.mcp_autostart_armed = false; }
-        });
+    fn alignment_controls(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
+        let mut message_alignment_changed = false;
+        if !self.rustgram_open { ui.strong(settings_text("Message Alignment", &self.language)); }
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(settings_text(
+                "Choose the side used for incoming and your own messages independently.",
+                &self.language,
+            ))
+            .color(theme.colors.dialogs_text_fg),
+        );
         ui.add_space(10.0);
-        crate::visual_v2::section_card_frame(&theme.colors, 20).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(settings_text("Appearance", &self.language)).strong());
-            let mut follow = self.follow_omarchy;
-            if ui.checkbox(&mut follow, settings_text("Follow Omarchy", &self.language)).changed() { self.set_follow_omarchy(ctx, follow); }
-            let mut contrast = self.high_contrast;
-            if ui.checkbox(&mut contrast, settings_text("High contrast", &self.language)).changed() { self.set_high_contrast(ctx, contrast); }
-            let mut system = self.follow_system_theme;
-            if ui.checkbox(&mut system, settings_text("Follow system theme", &self.language)).changed() { self.set_follow_system_theme(ctx, system); }
-            ui.separator();
-            ui.label(settings_text("Theme for this conversation", &self.language));
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(settings_text("Light", &self.language)).clicked() { self.set_chat_theme_mode(ctx, Some(false)); }
-                if ui.button(settings_text("Dark", &self.language)).clicked() { self.set_chat_theme_mode(ctx, Some(true)); }
-                if ui.button(settings_text("Global default", &self.language)).clicked() { self.set_chat_theme_mode(ctx, None); }
-            });
-            ui.label(settings_text("This preference applies to this conversation only.", &self.language));
-            let mut visual_v2 = self.visual_v2;
+        let incoming_label = settings_text("Incoming messages", &self.language);
+        let outgoing_label = settings_text("Your messages", &self.language);
+        let left_label = settings_text("Left", &self.language);
+        let right_label = settings_text("Right", &self.language);
+        for (label, align_left) in [
+            (incoming_label, &mut self.incoming_messages_left),
+            (outgoing_label, &mut self.outgoing_messages_left),
+        ] {
+            ui.label(label);
             ui.horizontal(|ui| {
-                ui.label("Visual v2");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    crate::visual_v2::v2_toggle_switch(ui, &mut visual_v2, theme.colors.window_active_text_fg, theme.colors.slider_bg_inactive);
-                });
+                let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0)
+                    .clamp(1.0, 140.0);
+                for (side, left) in [
+                    (left_label.as_str(), true),
+                    (right_label.as_str(), false),
+                ] {
+                    let selected = *align_left == left;
+                    if ui.add_sized(
+                        vec2(width, 32.0),
+                        egui::Button::new(side)
+                            .selected(selected)
+                            .corner_radius(7),
+                    ).clicked() && !selected {
+                        *align_left = left;
+                        message_alignment_changed = true;
+                    }
+                }
             });
-            if visual_v2 != self.visual_v2 { self.set_visual_v2(ctx, visual_v2); }
-        });
-        ui.add_space(10.0);
-        crate::visual_v2::section_card_frame(&theme.colors, 20).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(settings_text("Telegram themes", &self.language)).strong());
-            if !self.telegram_themes_requested && self.live && self.connected { self.request_telegram_themes(); }
-            if let Some(error) = &self.telegram_themes_error {
-                ui.colored_label(theme.photo_menu.danger, error);
-                if ui.button(settings_text("Retry loading themes", &self.language)).clicked() { self.request_telegram_themes(); }
-            } else if !self.telegram_themes_requested {
-                ui.label(settings_text("Connect to Telegram to load available themes.", &self.language));
+            ui.add_space(8.0);
+        }
+        if message_alignment_changed {
+            self.save_now = true;
+            self.layout.clear();
+        }
+    }
+
+    fn load_settings_stickers(&mut self) {
+        if self.connected && !self.picker.sets_pending && self.picker.sticker_sets.is_none() {
+            self.picker.sets_pending = self.request.send(Request::PickerStickerSets).is_ok();
+        }
+    }
+
+    fn settings_stickers(&mut self, ui: &mut Ui) {
+        if ui.checkbox(&mut self.large_emoji, settings_text("Large Emoji", &self.language)).changed() {
+            self.layout.clear();
+            self.save_now = true;
+        }
+        ui.add_space(12.0);
+        ui.strong(settings_text("Sticker sets", &self.language));
+        if !self.connected {
+            ui.weak(settings_text("Connect to manage sticker sets.", &self.language));
+            return;
+        }
+        let Some(sets) = &self.picker.sticker_sets else {
+            if self.picker.sets_pending {
+                ui.spinner();
+            } else if ui.button(settings_text("Load sticker sets", &self.language)).clicked() {
+                self.load_settings_stickers();
             }
-            if self.live && self.connected && ui.button(settings_text("Refresh Telegram catalog", &self.language)).clicked() { self.request_telegram_themes(); }
-            if self.telegram_themes.is_empty() && self.telegram_themes_error.is_none() {
-                ui.label(settings_text("No shared themes available.", &self.language));
-            }
-            let peer = self.peer;
-            for shared in self.telegram_themes.clone() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(if shared.title.is_empty() { shared.emoticon.clone() } else { shared.title.clone() });
-                    if shared.for_chat {
-                        if peer.is_some() && ui.button(settings_text("Use locally", &self.language)).clicked() { self.set_local_telegram_theme(ctx, Some(&shared.id), true); }
-                        if let Some(peer) = peer && ui.button(settings_text("Apply in Telegram", &self.language)).clicked() { let _ = self.request.send(Request::SetTelegramChatTheme { peer, emoticon: Some(shared.emoticon.clone()) }); }
-                    } else if ui.button(settings_text("Use for this profile", &self.language)).clicked() { self.set_local_telegram_theme(ctx, Some(&shared.id), false); }
+            return;
+        };
+        let mut action = None;
+        let mut count = 0;
+        for set in sets.iter().filter(|set| !set.short_name.is_empty()) {
+            count += 1;
+            ui.separator();
+            ui.horizontal(|ui| {
+                let id = ui.make_persistent_id(("settings-pack", &set.short_name));
+                if let Some(selected) = photo_menu::sticker_set_button(ui, id, &set.short_name, set.archived) {
+                    action = Some(selected);
+                }
+                ui.add(egui::Label::new(set.title.as_deref().unwrap_or(&set.short_name)).truncate());
+            });
+        }
+        if count == 0 {
+            ui.weak(settings_text("No sticker sets", &self.language));
+        }
+        if let Some(action) = action {
+            if matches!(action, photo_menu::StickerSetAction::Remove(_)) {
+                self.sticker_set_confirm = Some(action);
+                self.sticker_set_confirm_pending = true;
+            } else {
+                let _ = self.request.send(Request::StickerSetInstall {
+                    short_name: action.short_name().to_owned(),
+                    archived: matches!(action, photo_menu::StickerSetAction::Archive(_)),
                 });
+            }
+        }
+    }
+
+    fn extra_settings_contents(
+        &mut self, ui: &mut Ui, ctx: &egui::Context, theme: &crate::theme::Theme, section: &str,
+    ) {
+        if section == "mcp" {
+            if mcp::settings(
+                ui,
+                theme,
+                mcp::SettingsContext {
+                    server: &mut self.mcp,
+                    policy: &mut self.mcp_policy,
+                    chat_filter: &mut self.mcp_chat_filter,
+                    revocation_notice: &mut self.mcp_revocation_notice,
+                    folders: &self.folders,
+                    dialogs: &self.dialogs,
+                    language: &self.language,
+                    connected: self.live && self.connected && !self.signing_out,
+                },
+            ) {
+                self.mcp_autostart_armed = false;
+            }
+            return;
+        }
+        if section == "performance" {
+            self.performance_settings_contents(ui, theme);
+            return;
+        }
+        let radius = if crate::theme::is_visual_v2(ctx) { 20 } else { 10 };
+        crate::visual_v2::section_card_frame(&theme.colors, radius).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if section == "stickers" {
+                self.settings_stickers(ui);
+            } else if section == "alignment" {
+                self.alignment_controls(ui, theme);
+            } else if section == "appearance" {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                let mut follow = self.follow_omarchy;
+                if ui.checkbox(&mut follow, settings_text("Follow Omarchy", &self.language)).changed() { self.set_follow_omarchy(ctx, follow); }
+                let mut contrast = self.high_contrast;
+                if ui.checkbox(&mut contrast, settings_text("High contrast", &self.language)).changed() { self.set_high_contrast(ctx, contrast); }
+                let mut system = self.follow_system_theme;
+                if ui.checkbox(&mut system, settings_text("Follow system theme", &self.language)).changed() { self.set_follow_system_theme(ctx, system); }
+                ui.separator();
+                if self.peer.is_some() {
+                    ui.label(settings_text("Theme for this conversation", &self.language));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(settings_text("Light", &self.language)).clicked() { self.set_chat_theme_mode(ctx, Some(false)); }
+                        if ui.button(settings_text("Dark", &self.language)).clicked() { self.set_chat_theme_mode(ctx, Some(true)); }
+                        if ui.button(settings_text("Global default", &self.language)).clicked() { self.set_chat_theme_mode(ctx, None); }
+                    });
+                    ui.label(settings_text("This preference applies to this conversation only.", &self.language));
+                }
+                let mut visual_v2 = self.visual_v2;
+                ui.horizontal(|ui| {
+                    ui.label("Visual v2");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        crate::visual_v2::v2_toggle_switch(ui, &mut visual_v2, theme.colors.window_active_text_fg, theme.colors.slider_bg_inactive);
+                    });
+                });
+                if visual_v2 != self.visual_v2 { self.set_visual_v2(ctx, visual_v2); }
+            } else if section == "themes" {
+                if self.peer.is_some() && ui.button(settings_text("Reset conversation theme", &self.language)).clicked() {
+                    self.set_local_telegram_theme(ctx, None, true);
+                }
+                if ui.button(settings_text("Reset profile theme", &self.language)).clicked() {
+                    self.set_local_telegram_theme(ctx, None, false);
+                }
+                if let Some(peer) = self.peer
+                    && ui.button(settings_text("Remove shared Telegram theme", &self.language)).clicked()
+                {
+                    let _ = self.request.send(Request::SetTelegramChatTheme { peer, emoticon: None });
+                }
+                ui.separator();
+                if !self.telegram_themes_requested && self.live && self.connected { self.request_telegram_themes(); }
+                if let Some(error) = &self.telegram_themes_error {
+                    ui.colored_label(theme.photo_menu.danger, error);
+                    if ui.button(settings_text("Retry loading themes", &self.language)).clicked() { self.request_telegram_themes(); }
+                } else if !self.telegram_themes_requested {
+                    ui.label(settings_text("Connect to Telegram to load available themes.", &self.language));
+                }
+                if self.live && self.connected && ui.button(settings_text("Refresh Telegram catalog", &self.language)).clicked() { self.request_telegram_themes(); }
+                if self.telegram_themes.is_empty() && self.telegram_themes_error.is_none() {
+                    ui.label(settings_text("No shared themes available.", &self.language));
+                }
+                let peer = self.peer;
+                for shared in self.telegram_themes.clone() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(if shared.title.is_empty() { shared.emoticon.clone() } else { shared.title.clone() });
+                        if shared.for_chat {
+                            if peer.is_some() && ui.button(settings_text("Use locally", &self.language)).clicked() { self.set_local_telegram_theme(ctx, Some(&shared.id), true); }
+                            if let Some(peer) = peer && ui.button(settings_text("Apply in Telegram", &self.language)).clicked() { let _ = self.request.send(Request::SetTelegramChatTheme { peer, emoticon: Some(shared.emoticon.clone()) }); }
+                        } else if ui.button(settings_text("Use for this profile", &self.language)).clicked() { self.set_local_telegram_theme(ctx, Some(&shared.id), false); }
+                    });
+                }
             }
         });
     }
@@ -32952,7 +33077,6 @@ impl CacheChat {
     /// diagnostics.
     fn power_saving_settings_contents(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
         let v2 = crate::theme::is_visual_v2(ui.ctx());
-        let english = crate::rich_text::language_is_english(&self.language);
         let card_fill = if v2 {
             theme.colors.window_bg
         } else {
@@ -33106,7 +33230,27 @@ impl CacheChat {
                 });
             });
 
-        ui.add_space(12.0);
+        if changed {
+            self.apply_power_settings_change(ui.ctx());
+        }
+    }
+
+    fn performance_settings_contents(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
+        let v2 = crate::theme::is_visual_v2(ui.ctx());
+        let english = crate::rich_text::language_is_english(&self.language);
+        let card_fill = if v2 {
+            theme.colors.window_bg
+        } else {
+            theme.colors.filter_input_inactive_bg
+        };
+        let card_radius: u8 = if v2 { 24 } else { 10 };
+        let heading_color = if v2 {
+            theme.colors.window_active_text_fg
+        } else {
+            theme.colors.window_fg
+        };
+        let muted = theme.colors.dialogs_text_fg;
+        let mut changed = false;
         egui::Frame::new()
             .fill(card_fill)
             .stroke(egui::Stroke::new(1.0, theme.colors.border))
@@ -33266,22 +33410,6 @@ impl CacheChat {
     /// Advanced section, tdesktop-style: the General group (autostart),
     /// connection details, and the shortcuts entry point.
     fn advanced_settings_contents(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
-        if mcp::settings(
-            ui,
-            mcp::SettingsContext {
-                server: &mut self.mcp,
-                policy: &mut self.mcp_policy,
-                chat_filter: &mut self.mcp_chat_filter,
-                revocation_notice: &mut self.mcp_revocation_notice,
-                folders: &self.folders,
-                dialogs: &self.dialogs,
-                language: &self.language,
-                connected: self.live && self.connected && !self.signing_out,
-            },
-        ) {
-            self.mcp_autostart_armed = false;
-        }
-        ui.add_space(12.0);
         ui.label(egui::RichText::new("General").size(15.0).strong());
         ui.add_space(10.0);
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
@@ -33783,10 +33911,7 @@ impl CacheChat {
                                 )
                                 .clicked()
                                 {
-                                    self.drawer_open = false;
-                                    self.settings_search.clear();
-                                    self.settings_open = true;
-                                    self.settings_home = true;
+                                    self.open_settings_menu(false);
                                 }
                                 if main_menu_row(
                                     ui,
@@ -33801,8 +33926,7 @@ impl CacheChat {
                                 )
                                 .clicked()
                                 {
-                                    self.drawer_open = false;
-                                    self.rustgram_open = true;
+                                    self.open_settings_menu(true);
                                 }
                                 // tdesktop's Night mode row: the switch flips
                                 // between the night and day palettes at runtime.
@@ -34250,16 +34374,12 @@ impl CacheChat {
                         if v2_row(ui, "v2-settings", Icon::Settings, "Configurações", true, false, None)
                             .clicked()
                         {
-                            self.drawer_open = false;
-                            self.settings_search.clear();
-                            self.settings_open = true;
-                            self.settings_home = true;
+                            self.open_settings_menu(false);
                         }
                         if v2_row(ui, "v2-rustgram", Icon::Bot, "Rustgram", true, false, None)
                             .clicked()
                         {
-                            self.drawer_open = false;
-                            self.rustgram_open = true;
+                            self.open_settings_menu(true);
                         }
 
                         // Night mode row with Web K toggle switch.
@@ -34470,165 +34590,13 @@ impl CacheChat {
         self.emoji_status_picker(ctx, was_status_open);
     }
 
-    /// Rustgram's own options, reached from the drawer's "Rustgram" row: the MCP
-    /// server (same widget as Settings > Advanced) and the Visual v2 switch.
-    fn rustgram_settings_box(&mut self, ctx: &egui::Context) {
-        if !self.rustgram_open {
-            return;
-        }
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.rustgram_open = false;
-            return;
-        }
-        let theme = crate::theme::current(ctx);
-        let colors = theme.colors;
-        let frame = egui::Frame::popup(&ctx.global_style())
-            .fill(colors.window_bg)
-            .inner_margin(egui::Margin::same(18))
-            .corner_radius(8)
-            .stroke(egui::Stroke::new(1.0, colors.border));
-        let mut visual_v2 = self.visual_v2;
-        let modal = egui::Modal::new(egui::Id::new("rustgram-settings-box"))
-            .frame(frame)
-            .backdrop_color(Color32::from_black_alpha(160))
-            .show(ctx, |ui| {
-                ui.set_width(380.0);
-                ui.heading("Rustgram");
-                ui.add_space(10.0);
-                let mcp_max_height = (ctx.content_rect().height() - 200.0).clamp(160.0, 320.0);
-                let mut revoked = false;
-                egui::ScrollArea::vertical()
-                    .id_salt("rustgram-box-mcp-scroll")
-                    .max_height(mcp_max_height)
-                    .show(ui, |ui| {
-                        revoked = mcp::settings(
-                            ui,
-                            mcp::SettingsContext {
-                                server: &mut self.mcp,
-                                policy: &mut self.mcp_policy,
-                                chat_filter: &mut self.mcp_chat_filter,
-                                revocation_notice: &mut self.mcp_revocation_notice,
-                                folders: &self.folders,
-                                dialogs: &self.dialogs,
-                                language: &self.language,
-                                connected: self.live && self.connected && !self.signing_out,
-                            },
-                        );
-                    });
-                if revoked {
-                    self.mcp_autostart_armed = false;
-                }
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-                let mut following = self.follow_omarchy;
-                let follow = ui.checkbox(&mut following, "Seguir Omarchy");
-                let follow_changed = follow.changed();
-                follow.on_hover_text("Sincroniza as cores do tema Omarchy enquanto Rustgram está aberto.");
-                if follow_changed {
-                    self.set_follow_omarchy(ctx, following);
-                }
-                let mut contrast_enabled = self.high_contrast;
-                let contrast = ui.checkbox(&mut contrast_enabled, "Alto contraste");
-                let contrast_changed = contrast.changed();
-                contrast.on_hover_text("Melhora a separação de contraste do texto da interface.");
-                if contrast_changed {
-                    self.set_high_contrast(ctx, contrast_enabled);
-                }
-                ui.collapsing("Temas por conversa e sistema", |ui| {
-                    let mut follow_system = self.follow_system_theme;
-                    let system = ui.checkbox(&mut follow_system, "Seguir tema do sistema");
-                    let system_changed = system.changed();
-                    system.on_hover_text("Usa a preferência nativa que o eframe recebe da plataforma; se indisponível, mantém o modo manual.");
-                    if system_changed { self.set_follow_system_theme(ctx, follow_system); }
-                    ui.add_space(6.0);
-                    ui.label("Tema local desta conversa");
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Claro").clicked() { self.set_chat_theme_mode(ctx, Some(false)); }
-                        if ui.button("Escuro").clicked() { self.set_chat_theme_mode(ctx, Some(true)); }
-                        if ui.button("Padrão global").clicked() { self.set_chat_theme_mode(ctx, None); }
-                    });
-                    ui.label("A preferência acompanha esta conversa e não altera o Telegram.");
-                    ui.add_space(6.0);
-                    ui.label("Tema compartilhado do Telegram");
-                    if !self.telegram_themes_requested && self.live && self.connected {
-                        self.request_telegram_themes();
-                    }
-                    if let Some(error) = &self.telegram_themes_error {
-                        ui.colored_label(theme.photo_menu.danger, error);
-                        if ui.button("Tentar carregar temas novamente").clicked() {
-                            self.request_telegram_themes();
-                        }
-                    } else if !self.telegram_themes_requested {
-                        ui.label("Conecte ao Telegram para carregar os temas disponíveis.");
-                    }
-                    if self.live && self.connected && ui.button("Atualizar catálogo do Telegram").clicked() {
-                        self.request_telegram_themes();
-                    }
-                    if self.telegram_themes.is_empty() && self.telegram_themes_error.is_none() {
-                        ui.label("Nenhum tema compartilhado disponível.");
-                    } else {
-                        let peer = self.peer;
-                        let catalog = self.telegram_themes.clone();
-                        egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
-                            for shared in &catalog {
-                                ui.horizontal_wrapped(|ui| {
-                                    let title = if shared.title.is_empty() { shared.emoticon.as_str() } else { &shared.title };
-                                    ui.label(format!("{title} · {}", if shared.for_chat { "conversa" } else { "perfil" }));
-                                    if shared.for_chat {
-                                        if peer.is_some() && ui.button("Usar localmente").clicked() {
-                                            self.set_local_telegram_theme(ctx, Some(&shared.id), true);
-                                        }
-                                        if peer.is_some() && ui.button("Aplicar no Telegram").clicked() {
-                                            let _ = self.request.send(Request::SetTelegramChatTheme {
-                                                peer: peer.unwrap(),
-                                                emoticon: Some(shared.emoticon.clone()),
-                                            });
-                                        }
-                                    } else if ui.button("Usar neste perfil").clicked() {
-                                        self.set_local_telegram_theme(ctx, Some(&shared.id), false);
-                                    }
-                                    if let Some(settings) = shared.settings.first() {
-                                        ui.label(if settings.dark { "Escuro" } else { "Claro" });
-                                    }
-                                });
-                            }
-                            if peer.is_some() && ui.button("Restaurar tema local da conversa").clicked() {
-                                self.set_local_telegram_theme(ctx, None, true);
-                            }
-                            if ui.button("Restaurar tema local do perfil").clicked() {
-                                self.set_local_telegram_theme(ctx, None, false);
-                            }
-                            if let Some(peer) = peer {
-                                if ui.button("Remover tema compartilhado no Telegram").clicked() {
-                                    let _ = self.request.send(Request::SetTelegramChatTheme { peer, emoticon: None });
-                                }
-                            }
-                        });
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Visual v2");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        crate::visual_v2::v2_toggle_switch(
-                            ui,
-                            &mut visual_v2,
-                            colors.window_active_text_fg,
-                            colors.slider_bg_inactive,
-                        );
-                    });
-                });
-                ui.add_space(14.0);
-                if ui.button("Fechar").clicked() {
-                    self.rustgram_open = false;
-                }
-            });
-        if visual_v2 != self.visual_v2 {
-            self.set_visual_v2(ctx, visual_v2);
-        }
-        if modal.should_close() {
-            self.rustgram_open = false;
-        }
+    fn open_settings_menu(&mut self, rustgram: bool) {
+        self.drawer_open = false;
+        self.clear_settings_sections();
+        self.settings_search.clear();
+        self.rustgram_open = rustgram;
+        self.settings_open = true;
+        self.settings_home = true;
     }
 
     /// `--fixture-main-menu`: the classic sidebar with the drawer open and a
@@ -34703,7 +34671,7 @@ impl CacheChat {
         let modal = egui::Modal::new(egui::Id::unique("confirm-cache-window-close"))
             .frame(frame)
             .show(ctx, |ui| {
-                ui.set_width(356.0);
+                ui.set_width((ctx.content_rect().width() - 72.0).clamp(1.0, 356.0));
                 ui.heading(if self.live {
                     "Sair do Telegram?"
                 } else {
@@ -35785,19 +35753,66 @@ impl CacheChat {
         }
     }
 
+    fn v2_search_geometry(
+        ui: &mut Ui,
+        v2_metrics: &crate::visual_v2::WebV2Metrics,
+    ) -> (Rect, Rect, Rect) {
+        let (header, _) = ui.allocate_exact_size(
+            vec2(ui.available_width(), v2_metrics.sidebar_header_height),
+            egui::Sense::hover(),
+        );
+        let btn_size = crate::visual_v2::WebV2Metrics::HEADER_BTN_SIZE;
+        let menu_rect = Rect::from_center_size(
+            pos2(header.left() + 12.0 + btn_size * 0.5, header.top() + 10.0 + v2_metrics.search_height * 0.5),
+            vec2(btn_size, btn_size),
+        );
+        // Web A: search pill x=63..433 inside the card, 10px from the header top.
+        let search_left = menu_rect.right() + 11.0;
+        let search_right = (header.right() - 13.0).max(search_left + v2_metrics.search_height);
+        let search_rect = Rect::from_min_max(
+            pos2(search_left, header.top() + 10.0),
+            pos2(search_right, header.top() + 10.0 + v2_metrics.search_height),
+        );
+        (header, menu_rect, search_rect)
+    }
+
     fn global_search_surface(&mut self, ui: &mut Ui) {
         let theme = crate::theme::current(ui.ctx());
         let colors = theme.colors;
         let v2 = crate::theme::is_visual_v2(ui.ctx());
         ui.spacing_mut().item_spacing.y = 0.0;
-        let (header, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), theme.metrics.top_bar_height),
-            egui::Sense::hover(),
-        );
+        let (header, menu_rect, search, radius) = if v2 {
+            let metrics = crate::visual_v2::WebV2Metrics::from_theme(&theme);
+            let (header, menu, search) = Self::v2_search_geometry(ui, &metrics);
+            (header, menu, search, metrics.search_radius)
+        } else {
+            let (header, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), theme.metrics.top_bar_height),
+                egui::Sense::hover(),
+            );
+            // Grows out of the search icon's slot; `ui` steps this animation every frame.
+            let expand = ui.ctx().animate_bool(egui::Id::unique("global-search-expand"), true);
+            if expand < 1.0 {
+                ui.ctx().request_repaint();
+            }
+            let search = Rect::from_min_max(
+                pos2(
+                    header.left() + 60.0,
+                    header.center().y - theme.metrics.search_height * 0.5,
+                ),
+                pos2(
+                    header.left() + egui::emath::lerp(36.0..=header.width() - 70.0, expand),
+                    header.center().y + theme.metrics.search_height * 0.5,
+                ),
+            );
+            let menu = Rect::from_center_size(header.left_center() + vec2(27.0, 0.0), vec2(36.0, 36.0));
+            (header, menu, search, theme.metrics.search_radius)
+        };
+        let mut changed = false;
         // tdesktop keeps the hamburger in the corner; it leaves the search.
         let back = icon_button(
             ui,
-            Rect::from_center_size(header.left_center() + vec2(27.0, 0.0), vec2(36.0, 36.0)),
+            menu_rect,
             "global-search-back",
             Icon::Menu,
             colors.menu_icon_fg,
@@ -35807,27 +35822,11 @@ impl CacheChat {
             self.close_global_search();
             return;
         }
-        // Grows out of the search icon's slot; `ui` steps this animation every frame.
-        let mut changed = false;
-        let expand = ui.ctx().animate_bool(egui::Id::unique("global-search-expand"), true);
-        if expand < 1.0 {
-            ui.ctx().request_repaint();
-        }
-        let search = Rect::from_min_max(
-            pos2(
-                header.left() + 60.0,
-                header.center().y - theme.metrics.search_height * 0.5,
-            ),
-            pos2(
-                header.left() + egui::emath::lerp(36.0..=header.width() - 70.0, expand),
-                header.center().y + theme.metrics.search_height * 0.5,
-            ),
-        );
         ui.painter()
-            .rect_filled(search, theme.metrics.search_radius, colors.filter_input_inactive_bg);
+            .rect_filled(search, radius, colors.filter_input_inactive_bg);
         crate::icons::draw(
             ui.painter(),
-            pos2(search.left() + if v2 { 24.0 } else { 18.0 }, search.center().y),
+            pos2(search.left() + if v2 { 26.0 } else { 18.0 }, search.center().y),
             Icon::Search,
             if v2 { 24.0 } else { 16.0 },
             colors.dialogs_text_fg,
@@ -36510,7 +36509,7 @@ impl CacheChat {
     /// Visual v2 (Telegram Web K `rounded-sections`) sidebar:
     /// `56px` header (`40×40` circular hamburger + `44px` search pill),
     /// folder tabs, `8px`-inset `72px` rounded-`16px` chat rows (`54×54` avatar,
-    /// active `#8774E1`/`#3390EC` pill, unread `20px` pill badge), and a floating
+    /// active `dialogs_bg_active` pill, unread `20px` pill badge), and a floating
     /// `54×54` circular Compose FAB anchored at the bottom-right.
     fn chats_v2(&mut self, ui: &mut Ui) {
         let theme = crate::theme::current(ui.ctx());
@@ -36691,7 +36690,7 @@ impl CacheChat {
                             p.circle_filled(status, 4.4, online_green);
                         }
 
-                        // Top line right: timestamp (`12px`) and outgoing checkmarks (`#8774E1` / white on active).
+                        // Top line right: timestamp (`12px`) and outgoing checkmarks (accent / white on active).
                         // Web A: online is only the avatar dot; the time stays.
                         let date = dialog_date(row.last_date);
                         let date_font =
@@ -37169,15 +37168,8 @@ impl CacheChat {
         v2_metrics: &crate::visual_v2::WebV2Metrics,
     ) {
         let colors = theme.colors;
-        let (header, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), v2_metrics.sidebar_header_height),
-            egui::Sense::hover(),
-        );
-        let btn_size = crate::visual_v2::WebV2Metrics::HEADER_BTN_SIZE;
-        let menu_rect = Rect::from_center_size(
-            pos2(header.left() + 12.0 + btn_size * 0.5, header.top() + 10.0 + v2_metrics.search_height * 0.5),
-            vec2(btn_size, btn_size),
-        );
+        let (_, menu_rect, search_rect) = Self::v2_search_geometry(ui, v2_metrics);
+        let btn_size = menu_rect.width();
         let menu = appearance::on_hover_text(
             ui.interact(
                 menu_rect,
@@ -37236,13 +37228,6 @@ impl CacheChat {
             self.drawer_open = !self.drawer_open;
         }
 
-        // Web A: search pill x=63..433 inside the card, 10px from the header top.
-        let search_left = menu_rect.right() + 11.0;
-        let search_right = (header.right() - 13.0).max(search_left + v2_metrics.search_height);
-        let search_rect = Rect::from_min_max(
-            pos2(search_left, header.top() + 10.0),
-            pos2(search_right, header.top() + 10.0 + v2_metrics.search_height),
-        );
         let search_id = ui.make_persistent_id("v2-sidebar-search-query");
         let focused = ui.ctx().memory(|mem| mem.has_focus(search_id));
         let web_a = crate::theme::night(ui.ctx());
@@ -37579,7 +37564,7 @@ impl CacheChat {
         }
     }
 
-    /// Visual v2 circular `54×54` Compose FAB (`#8774E1` Night / `#3390EC` Day, white pencil)
+    /// Visual v2 circular `54×54` Compose FAB (`fab_bg`, white pencil)
     /// anchored at the bottom-right corner of the floating sidebar card.
     fn chats_v2_fab(
         &mut self,
@@ -38046,7 +38031,7 @@ impl CacheChat {
                         Align2::RIGHT_TOP,
                         date,
                         appearance::themed_font(ui.ctx(), appearance::STYLE_DIALOG_DATE),
-                        if active { colors.window_fg } else { colors.dialogs_text_fg },
+                        if active { colors.window_fg_active } else { colors.dialogs_text_fg },
                     );
                         let mut status_right =
                             rect.right() - metrics.dialog_right_padding - date_width - 4.0;
@@ -38063,7 +38048,7 @@ impl CacheChat {
                             ),
                             read,
                             if active {
-                                colors.window_fg
+                                colors.window_fg_active
                             } else if read {
                                 colors.window_active_text_fg
                             } else {
@@ -38102,7 +38087,7 @@ impl CacheChat {
                             pos2(left.x + 6.0, left.y + 8.0),
                             icon,
                             13.0,
-                            colors.window_fg,
+                            if active { colors.window_fg_active } else { colors.window_fg },
                         );
                     }
                     let title = dialog_title(row);
@@ -38127,7 +38112,7 @@ impl CacheChat {
                             title_width,
                             title,
                             name_font.clone(),
-                            colors.window_fg,
+                            if active { colors.window_fg_active } else { colors.window_fg },
                         );
                     } else {
                         list_line_highlighted(
@@ -38340,7 +38325,7 @@ impl CacheChat {
                                 + vec2(prefix_size.x + PREVIEW_THUMB * 0.5, prefix_size.y * 0.5),
                             Icon::File,
                             16.0,
-                            if active { colors.window_fg } else { colors.window_active_text_fg },
+                            if active { colors.window_fg_active } else { colors.window_active_text_fg },
                         );
                     }
                     if pin_slot {
@@ -38352,7 +38337,7 @@ impl CacheChat {
                             ),
                             Icon::Pin,
                             14.0,
-                            if active { colors.window_fg } else { colors.dialogs_text_fg },
+                            if active { colors.window_fg_active } else { colors.dialogs_text_fg },
                         );
                     }
                     if mentions {
@@ -38379,7 +38364,7 @@ impl CacheChat {
                                 - if row.unread > 0 { 5.0 } else { 0.0 },
                             rect.top() + metrics.dialog_badge_top,
                             if active {
-                                colors.window_fg
+                                colors.window_fg_active
                             } else if row.muted {
                                 colors.dialogs_unread_bg_muted
                             } else {
@@ -38655,7 +38640,7 @@ impl CacheChat {
         // tdesktop keeps the wallpaper picker in the chat menu, not the header.
         let mut wallpaper = None;
         drawer_submenu(ui, "cm-wallpaper", Icon::Wallpaper, "Papel de parede", |choices| {
-            let solid = if self.wallpaper_pattern { "Sólido".to_owned() } else { "✓ Sólido".to_owned() };
+            let solid = if self.wallpaper_pattern || self.wallpaper_index != 0 { "Sólido".to_owned() } else { "✓ Sólido".to_owned() };
             if choices.choice_enabled(&solid, true, "") {
                 wallpaper = Some(None);
             }
@@ -38669,7 +38654,10 @@ impl CacheChat {
             }
         });
         match wallpaper {
-            Some(None) => self.set_wallpaper_pattern(ui.ctx(), false),
+            Some(None) => {
+                self.set_wallpaper_index(ui.ctx(), 0);
+                self.set_wallpaper_pattern(ui.ctx(), false);
+            }
             Some(Some(index)) => self.set_wallpaper_index(ui.ctx(), index),
             None => {}
         }
@@ -39909,7 +39897,7 @@ impl CacheChat {
                 title_width,
                 &status,
                 subtitle_font,
-                Color32::from_gray(0xC4),
+                if crate::theme::night(ui.ctx()) { Color32::from_gray(0xC4) } else { colors.dialogs_text_fg },
             );
         }
 
@@ -45912,9 +45900,7 @@ impl eframe::App for CacheChat {
         let show_settings = can_use_global_shortcut
             && self.consume_shortcut(ui.ctx(), crate::shortcuts::ShortcutAction::ShowSettings);
         if show_settings {
-            self.clear_settings_sections();
-            self.settings_open = true;
-            self.settings_home = true;
+            self.open_settings_menu(false);
         }
         let show_shortcuts = can_use_global_shortcut
             && self.consume_shortcut(ui.ctx(), crate::shortcuts::ShortcutAction::ShowShortcuts);
@@ -46541,7 +46527,6 @@ impl eframe::App for CacheChat {
         }
         self.action_windows(ui.ctx());
         self.navigation_drawer(ui.ctx());
-        self.rustgram_settings_box(ui.ctx());
         self.settings_window(ui.ctx());
         self.logout_confirmation(ui.ctx());
         self.unblock_confirmation_window(ui.ctx());
@@ -49095,6 +49080,43 @@ mod tests {
     }
 
     #[test]
+    fn advanced_dialog_preview_recovers_missing_live_row_without_reopening() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, true, true);
+        let peer = 7;
+        app.live = true;
+        app.connected = true;
+        app.peer = Some(peer);
+        app.pending = false;
+        app.at_bottom = true;
+        app.history_established = true;
+        app.history = vec![super::fixture_message(peer, 1, "anterior", 1)];
+        let mut dialog = folder_fixture_dialog(peer, "group", "Grupo", 0, false, false, false, 0);
+        app.dialogs = vec![dialog.clone()];
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.updates = rx;
+        let (requests, pages) = super::page_request_channel();
+        app.page_requests = Some(requests);
+        dialog.last_id = 2;
+        tx.send(super::Update::Dialogs(Ok(vec![dialog]))).unwrap();
+        app.receive(&ctx);
+        assert!(app.pending);
+        let super::PageRequestEvent::Request(request) = pages.recv() else { panic!() };
+        assert_eq!((request.peer, request.before), (peer, None));
+        let row = super::fixture_message(peer, 2, "resposta", 2);
+        tx.send(super::Update::CachedPage {
+            peer, revision: request.revision, before: None, rows: vec![row.clone()],
+        }).unwrap();
+        tx.send(super::Update::Page {
+            window: super::PageWindow::Older, peer, revision: request.revision,
+            before: None, rows: Ok(vec![row]),
+        }).unwrap();
+        app.receive(&ctx);
+        assert_eq!(app.history.iter().map(|row| row.id).collect::<Vec<_>>(), [1, 2]);
+        assert!(app.force_latest);
+    }
+
+    #[test]
     fn reconnect_history_reconciliation_recovers_a_gap_and_deduplicates_live_rows() {
         let ctx = egui::Context::default();
         let mut app = make_visual_v2_test_app(&ctx, true, true);
@@ -49949,13 +49971,12 @@ mod tests {
     }
 
     #[test]
-    fn settings_nav_chat_matches_visual_v2_keywords() {
+    fn settings_nav_keeps_visual_mode_in_rustgram_and_alignment_in_chat() {
         let chat_item = settings_nav_items()
             .iter()
             .find(|(id, _, _, _)| *id == "settings-nav-chat")
             .expect("settings-nav-chat item");
-        assert!(chat_item.3.contains("visual v2"));
-        assert!(chat_item.3.contains("telegram web"));
+        assert!(super::rustgram_nav_items().iter().any(|item| item.3.contains("visual v2")));
         assert!(chat_item.3.contains("message alignment"));
         assert!(chat_item.3.contains("incoming outgoing left right"));
     }
@@ -50057,47 +50078,56 @@ mod tests {
     }
 
     #[test]
-    fn settings_rustgram_page_has_pt_br_fixture_and_responsive_v2_bounds() {
-        let ctx = egui::Context::default();
-        let mut app = make_visual_v2_test_app(&ctx, true, true);
-        app.settings_open = true;
-        app.settings_home = true;
-        app.settings_search = "tema".into();
-        app.clear_settings_sections();
-        app.settings_rustgram = true;
-        app.settings_home = false;
-        app.settings_search.clear();
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(390.0, 520.0));
-        let size = vec2((screen.width() - 32.0).max(280.0).min(760.0), (screen.height() - 32.0).max(260.0).min(660.0));
-        assert_eq!(size, vec2(358.0, 488.0));
-        assert_eq!(vec2((screen.width() - 48.0).clamp(520.0, 780.0), (screen.height() - 48.0).clamp(360.0, 560.0)), vec2(520.0, 472.0), "V1 sizing remains unchanged");
-        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-        for _ in 0..2 {
-            let mut warmup = ctx.run_ui(input.clone(), |ui| app.settings_window(ui.ctx()));
-            warmup.textures_delta.clear();
-        }
-        let mut output = ctx.run_ui(input, |ui| app.settings_window(ui.ctx()));
-        output.textures_delta.clear();
-        fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
-            match shape {
-                egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
-                egui::Shape::Vec(nested) => for shape in nested { collect(shape, texts); },
-                _ => {}
+    fn settings_search_filters_custom_options_in_both_layouts() {
+        for v2 in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = make_visual_v2_test_app(&ctx, v2, false);
+            app.language = "pt-BR".into();
+            app.open_settings_menu(true);
+            app.settings_search = "escopo".into();
+            let mut labels = Vec::new();
+            for _ in 0..4 {
+                let out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 560.0))),
+                    ..Default::default()
+                }, |ui| app.settings_window(ui.ctx()));
+                labels = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                }).collect();
             }
+            assert!(labels.iter().any(|s| s == "MCP · Telegram"));
+            assert!(!labels.iter().any(|s| s == "Aparência"));
+            app.open_settings_menu(false);
+            assert!(app.settings_search.is_empty() && app.settings_extra_page.is_none());
         }
-        let mut texts = Vec::new();
-        for shape in &output.shapes { collect(&shape.shape, &mut texts); }
-        for expected in ["Rustgram", "MCP", "Personalize a aparência, os temas e as integrações do Rustgram."] {
-            assert!(texts.iter().any(|text| text == expected), "missing `{expected}` in synthetic V2 Settings: {texts:?}");
-        }
-        let tall = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 1500.0))), ..Default::default() };
-        let theme = crate::theme::current(&ctx);
-        let mut output = ctx.run_ui(tall, |ui| app.rustgram_settings_contents(ui, &ctx, &theme));
-        output.textures_delta.clear();
-        let mut content = Vec::new();
-        for shape in &output.shapes { collect(&shape.shape, &mut content); }
-        for expected in ["MCP", "Aparência", "Seguir Omarchy", "Alto contraste", "Visual v2", "Temas do Telegram"] {
-            assert!(content.iter().any(|text| text == expected), "missing `{expected}` in full-height synthetic Rustgram page: {content:?}");
+    }
+
+    #[test]
+    fn settings_menus_are_distinct_and_fit_both_layouts() {
+        for v2 in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = make_visual_v2_test_app(&ctx, v2, true);
+            app.language = "pt-BR".into();
+            for custom in [false, true] {
+                app.open_settings_menu(custom);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(390.0, 520.0));
+                let mut texts = Vec::new();
+                for _ in 0..4 {
+                    let out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| app.settings_window(ui.ctx()));
+                    texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) => Some((t.pos, t.galley.text().to_owned())),
+                        _ => None,
+                    }).collect();
+                }
+                let target = if custom { "Aparência" } else { "Minha conta" };
+                let pos = texts.iter().find(|(_, label)| label == target).expect("first category").0;
+                assert!(pos.x > 16.0 && pos.x < screen.center().x);
+                assert_eq!(texts.iter().any(|(_, label)| label == "MCP · Telegram"), custom);
+                assert_eq!(texts.iter().any(|(_, label)| label == "Minha conta"), !custom);
+            }
         }
     }
 
@@ -50685,11 +50715,11 @@ mod tests {
                     && r.corner_radius == egui::CornerRadius::same(22)
                     && (r.rect.height() - 43.0).abs() < 1.0
         )));
-        // Active chat row pill (72px height, 27px radius, 8px inset -> width 430px, fill #8774E1).
+        // Active chat row pill (72px height, 27px radius, 8px inset -> width 430px, fill dialogs_bg_active).
         assert!(flat.iter().any(|s| matches!(
             s,
             egui::Shape::Rect(r)
-                if r.fill == Color32::from_rgb(0x87, 0x74, 0xE1)
+                if r.fill == crate::visual_v2::WEB_V2_NIGHT_THEME.colors.dialogs_bg_active
                     && r.corner_radius == egui::CornerRadius::same(27)
                     && (r.rect.height() - 72.0).abs() < 1.0
                     && (r.rect.width() - 430.0).abs() < 1.0
@@ -50709,11 +50739,11 @@ mod tests {
                 if r.fill == Color32::from_rgb(0x70, 0x75, 0x79)
                     && r.corner_radius == egui::CornerRadius::same(10)
         )));
-        // Outgoing checkmarks: #8774E1 on inactive outgoing row and #FFFFFF on active outgoing row.
+        // Outgoing checkmarks: accent text color on inactive outgoing row and #FFFFFF on active outgoing row.
         assert!(flat.iter().any(|s| matches!(
             s,
             egui::Shape::Path(path)
-                if matches!(path.stroke.color, egui::epaint::ColorMode::Solid(c) if c == Color32::from_rgb(0x87, 0x74, 0xE1))
+                if matches!(path.stroke.color, egui::epaint::ColorMode::Solid(c) if c == crate::visual_v2::WEB_V2_NIGHT_THEME.colors.window_active_text_fg)
                     && (path.stroke.width - 1.35).abs() < 0.05
         )));
         assert!(flat.iter().any(|s| matches!(
@@ -50722,11 +50752,11 @@ mod tests {
                 if matches!(path.stroke.color, egui::epaint::ColorMode::Solid(c) if c == Color32::WHITE)
                     && (path.stroke.width - 1.35).abs() < 0.05
         )));
-        // 48×48 circular Compose FAB (#8774E1 at 80% alpha, radius 24px).
+        // 48×48 circular Compose FAB (fab_bg at 80% alpha, radius 24px).
         assert!(flat.iter().any(|s| matches!(
             s,
             egui::Shape::Circle(c)
-                if c.fill == Color32::from_rgb(0x87, 0x74, 0xE1).gamma_multiply(0.8)
+                if c.fill == crate::visual_v2::WEB_V2_NIGHT_THEME.colors.fab_bg.gamma_multiply(0.8)
                     && (c.radius - 24.0).abs() < 0.5
         )));
         // No full-height vertical divider / resize-hover line around x = 352.
@@ -50739,7 +50769,7 @@ mod tests {
                     && (b.y - a.y).abs() > 400.0
         )));
 
-        // 2. Visual v2 Day (#DCE6D5 canvas, #FFFFFF card, #F4F4F5 search pill, #3390EC active row & FAB).
+        // 2. Visual v2 Day (theme canvas, glass card, #F4F4F5 search pill, theme active row & FAB).
         app.set_night_mode(&ctx, false);
         let day_raw = run_frame(&mut app, raw.clone());
         let mut day_flat = Vec::new();
@@ -50747,7 +50777,7 @@ mod tests {
         assert!(day_flat.iter().any(|s| matches!(
             s,
             egui::Shape::Rect(r)
-                if r.fill == Color32::from_rgb(0xDC, 0xE6, 0xD5) && r.rect.width() >= 1200.0
+                if r.fill == crate::visual_v2::WEB_V2_DAY_THEME.colors.history_bg && r.rect.width() >= 1200.0
         )));
         assert!(day_flat.iter().any(|s| matches!(
             s,
@@ -50765,14 +50795,14 @@ mod tests {
         assert!(day_flat.iter().any(|s| matches!(
             s,
             egui::Shape::Rect(r)
-                if r.fill == Color32::from_rgb(0x33, 0x90, 0xEC)
+                if r.fill == crate::visual_v2::WEB_V2_DAY_THEME.colors.dialogs_bg_active
                     && r.corner_radius == egui::CornerRadius::same(27)
                     && (r.rect.height() - 72.0).abs() < 1.0
         )));
         assert!(day_flat.iter().any(|s| matches!(
             s,
             egui::Shape::Circle(c)
-                if c.fill == Color32::from_rgb(0x33, 0x90, 0xEC)
+                if c.fill == crate::visual_v2::WEB_V2_DAY_THEME.colors.fab_bg
                     && (c.radius - 24.0).abs() < 0.5
         )));
 
@@ -51718,6 +51748,88 @@ mod tests {
     }
 
     #[test]
+    fn conversations_survive_snapshots_paging_and_chat_switches() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (request, requests) = mpsc::channel();
+        let (updates, receiver) = mpsc::channel();
+        app.request = request;
+        app.updates = receiver;
+        app.live = true;
+        app.connected = true;
+        app.archived = false;
+        app.active_folder = None;
+        app.chat_filter = super::ChatListFilter::All;
+        app.search.clear();
+        app.active_topic = None;
+        app.peer = Some(500);
+        let row = |id, date| {
+            let mut row = folder_fixture_dialog(id, "user", "Pessoa", 0, false, false, true, 0);
+            row.pinned = false;
+            row.last_date = date;
+            row.last_id = 1;
+            row
+        };
+        let listed = |app: &super::CacheChat| app.filtered.iter().map(|i| app.dialogs[*i].id).collect::<Vec<_>>();
+        let dialog_requests = |requests: &mpsc::Receiver<Request>| {
+            requests.try_iter().filter(|request| matches!(request, Request::Dialogs)).count()
+        };
+
+        // The open chat is not in the snapshots: neither may drop it.
+        app.dialogs = vec![row(1, 90), row(500, 10)];
+        updates.send(Update::CachedDialogs(vec![row(1, 90)])).unwrap();
+        updates.send(Update::Dialogs(Ok(vec![row(1, 90)]))).unwrap();
+        app.receive(&ctx);
+        assert_eq!(listed(&app), [1, 500]);
+
+        // The list is walked page by page until the server says it is done.
+        updates.send(Update::MoreDialogs(Ok(online::DialogPage { dialogs: Vec::new(), done: false }))).unwrap();
+        app.receive(&ctx);
+        assert!(requests.try_iter().any(|request| matches!(request, Request::MoreDialogs)));
+        let mut archived = row(3, 70);
+        archived.archived = true;
+        updates.send(Update::MoreDialogs(Ok(online::DialogPage { dialogs: vec![row(2, 80), archived], done: true }))).unwrap();
+        app.receive(&ctx);
+        assert!(app.dialogs_complete && !requests.try_iter().any(|request| matches!(request, Request::MoreDialogs)));
+        assert_eq!(listed(&app), [1, 2, 500]);
+        // A finished walk removes a chat gone from the server, not the others.
+        app.dialogs.push(row(4, 5));
+        updates.send(Update::ListedDialogs([1, 2, 3].into_iter().collect())).unwrap();
+        app.receive(&ctx);
+        assert_eq!(listed(&app), [1, 2, 500]);
+        assert!(app.dialogs.iter().any(|row| row.id == 3 && row.archived));
+        // Rows reread from the cache keep what the cache does not store.
+        app.dialogs[0].can_send_text = false;
+        app.dialogs[0].details.last_kind = "text".into();
+        let mut cached = app.dialogs.clone();
+        cached[0].can_send_text = true;
+        cached[0].details = Default::default();
+        updates.send(Update::CachedDialogs(cached)).unwrap();
+        app.receive(&ctx);
+        assert!(!app.dialogs[0].can_send_text);
+
+        // A sent message moves its chat up, like a received one.
+        let mut sent = super::fixture_message(500, 9, "oi", 100);
+        sent.outgoing = true;
+        updates.send(Update::Sent { peer: 500, result: Ok(Some(sent)) }).unwrap();
+        app.receive(&ctx);
+        assert_eq!(listed(&app), [500, 1, 2]);
+
+        // A chat without a row is asked from the server, once.
+        let _ = requests.try_iter().count();
+        for id in [10, 11] {
+            app.advance_dialog(&super::fixture_message(77, id, "nova", 110));
+        }
+        assert_eq!(dialog_requests(&requests), 1);
+
+        // A chat the user deleted leaves, even while it is open.
+        updates.send(Update::ChatDeleted(500)).unwrap();
+        updates.send(Update::Dialogs(Ok(vec![row(1, 90), row(2, 80)]))).unwrap();
+        app.receive(&ctx);
+        assert_eq!((app.peer, listed(&app)), (None, vec![1, 2]));
+    }
+
+    #[test]
     fn catch_up_replays_do_not_recount_or_reorder_read_chats() {
         let ctx = egui::Context::default();
         let mut app = make_visual_v2_test_app(&ctx, false, true);
@@ -52097,12 +52209,12 @@ mod tests {
             (
                 true,
                 Color32::from_rgb(0x21, 0x21, 0x21),
-                Color32::from_rgb(0x87, 0x74, 0xE1),
+                crate::visual_v2::WEB_V2_NIGHT_THEME.colors.active_button_bg,
             ),
             (
                 false,
                 Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                Color32::from_rgb(0x33, 0x90, 0xEC),
+                crate::visual_v2::WEB_V2_DAY_THEME.colors.active_button_bg,
             ),
         ] {
             let ctx = egui::Context::default();
@@ -52120,7 +52232,7 @@ mod tests {
             let mut output = ctx.run_ui(raw_input.clone(), |_| {});
             output.textures_delta.clear();
 
-            // Empty composer: paints `#212121` / `#FFFFFF` pill surfaces and `#8774E1` / `#3390EC`
+            // Empty composer: paints `#212121` / `#FFFFFF` pill surfaces and `active_button_bg`
             // 40×40 primary circular button in Mic mode (clicking does NOT emit Request::Send).
             let mut output = ctx.run_ui(raw_input.clone(), |ui| {
                 egui::CentralPanel::default()
@@ -53675,6 +53787,39 @@ mod info_media_page_tests {
         }
     }
 
+    #[test]
+    fn v2_search_keeps_sidebar_bounds_on_the_first_focused_frame() {
+        for width in [320.0, 500.0] {
+            let ctx = egui::Context::default();
+            let mut app = crate::cache_chat::tests::make_visual_v2_test_app(&ctx, true, false);
+            let theme = crate::theme::current(&ctx);
+            let metrics = crate::visual_v2::WebV2Metrics::from_theme(&theme);
+            let mut render = |open: bool| {
+                let output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 620.0))),
+                    ..Default::default()
+                }, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                        if open {
+                            app.enter_global_search();
+                            app.global_search_surface(ui);
+                        } else {
+                            app.chats_v2_header(ui, &theme, &metrics);
+                        }
+                    });
+                });
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(r) if r.rect.width() > 150.0
+                        && (r.rect.height() - metrics.search_height).abs() < 0.1 => Some(r.rect),
+                    _ => None,
+                }).expect("search field")
+            };
+            // Allow egui to apply the viewport scale before measuring the sidebar.
+            render(false);
+            assert_eq!(render(false), render(true));
+        }
+    }
+
     /// The search tabs paint idle labels in windowSubTextFg and the active one
     /// in windowActiveTextFg (the galley used to bake in white).
     #[test]
@@ -54219,7 +54364,7 @@ mod main_menu_drawer_tests {
             let mut output = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| app.chats(ui));
                 app.navigation_drawer(ui.ctx());
-                app.rustgram_settings_box(ui.ctx());
+                app.settings_window(ui.ctx());
             });
             output.textures_delta.clear();
             output
@@ -54371,16 +54516,11 @@ mod main_menu_drawer_tests {
         assert!(d.app.rustgram_open, "Rustgram row opens its box");
         let texts = d.settle();
         at(&texts, "MCP · Telegram");
+        let appearance = settings_text("Appearance", &d.app.language);
+        d.click(at(&texts, &appearance));
+        let texts = d.settle();
         at(&texts, "Visual v2");
-        at(&texts, "Fechar");
         assert!(!d.app.visual_v2);
-        let close = at(&texts, "Fechar");
-        d.click(close);
-        assert!(!d.app.rustgram_open);
-
-        // Esc also closes the box.
-        d.app.rustgram_open = true;
-        d.settle();
         d.escape();
         assert!(!d.app.rustgram_open);
     }
@@ -54429,7 +54569,7 @@ mod main_menu_drawer_tests {
         assert!(!d.app.drawer_open);
         assert!(d.app.rustgram_open, "Rustgram opens the settings box in Visual v2");
 
-        d.app.rustgram_open = false;
+        d.escape();
         d.app.drawer_open = true;
         d.app.emoji_statuses = Some(vec![11]);
         let texts = d.settle();
@@ -54860,18 +55000,21 @@ mod smart_power_saving_tests {
             let mut cards_bootstrap = ctx.run_ui(cards_input.clone(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     app.power_saving_settings_contents(ui, &theme);
+                    app.performance_settings_contents(ui, &theme);
                 });
             });
             cards_bootstrap.textures_delta.clear();
             let mut cards_stable = ctx.run_ui(cards_input.clone(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     app.power_saving_settings_contents(ui, &theme);
+                    app.performance_settings_contents(ui, &theme);
                 });
             });
             cards_stable.textures_delta.clear();
             let mut full_cards = ctx.run_ui(cards_input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     app.power_saving_settings_contents(ui, &theme);
+                    app.performance_settings_contents(ui, &theme);
                 });
             });
             full_cards.textures_delta.clear();
@@ -55054,7 +55197,7 @@ mod mcp_granular_revocation_tests {
 
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 1200.0));
             let theme = crate::theme::current(&ctx);
-            let mut run_advanced = |events: Vec<egui::Event>, time: f64| {
+            let mut run_mcp = |events: Vec<egui::Event>, time: f64| {
                 let mut out = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(screen),
@@ -55064,7 +55207,7 @@ mod mcp_granular_revocation_tests {
                     },
                     |ui| {
                         egui::CentralPanel::default().show(ui, |ui| {
-                            app.advanced_settings_contents(ui, &theme);
+                            app.extra_settings_contents(ui, &ctx, &theme, "mcp");
                         });
                     },
                 );
@@ -55072,8 +55215,8 @@ mod mcp_granular_revocation_tests {
                 collect_text_positions(&out.shapes)
             };
 
-            let _ = run_advanced(vec![], 0.0);
-            let texts = run_advanced(vec![], 0.1);
+            let _ = run_mcp(vec![], 0.0);
+            let texts = run_mcp(vec![], 0.1);
             for expected in [
                 "MCP · Telegram",
                 "Escopo de conversas",
@@ -55095,8 +55238,8 @@ mod mcp_granular_revocation_tests {
                 .find(|(text, _)| text == "Permitir escrita")
                 .expect("Permitir escrita checkbox")
                 .1;
-            let _ = run_advanced(vec![egui::Event::PointerMoved(write_toggle)], 0.2);
-            let _ = run_advanced(
+            let _ = run_mcp(vec![egui::Event::PointerMoved(write_toggle)], 0.2);
+            let _ = run_mcp(
                 vec![
                     egui::Event::PointerButton {
                         pos: write_toggle,
@@ -55113,7 +55256,7 @@ mod mcp_granular_revocation_tests {
                 ],
                 0.3,
             );
-            let _ = run_advanced(vec![], 0.4);
+            let _ = run_mcp(vec![], 0.4);
 
             assert!(app.mcp_policy.allow_write, "v2={visual_v2}: write toggled");
             assert!(

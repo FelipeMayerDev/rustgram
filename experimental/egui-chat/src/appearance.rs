@@ -522,12 +522,14 @@ pub fn draw_avatar_gradient(
 ) {
     const SEGMENTS: u32 = 40;
     let feather = 0.5 / p.pixels_per_point();
+    // Mixed in linear light: the brand's blue-to-orange passes through mauve, not gray.
+    let mix = |t| Color32::from(egui::lerp(egui::Rgba::from(top)..=egui::Rgba::from(bottom), t));
     let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(center, top.lerp_to_gamma(bottom, 0.5));
+    mesh.colored_vertex(center, mix(0.5));
     for segment in 0..SEGMENTS {
         let angle = std::f32::consts::TAU * segment as f32 / SEGMENTS as f32;
         let direction = vec2(angle.cos(), angle.sin());
-        let color = top.lerp_to_gamma(bottom, (direction.y + 1.0) / 2.0);
+        let color = mix((direction.y + 1.0) / 2.0);
         mesh.colored_vertex(center + direction * (radius - feather), color);
         mesh.colored_vertex(
             center + direction * (radius + feather),
@@ -719,4 +721,22 @@ pub fn icon_button_active(
         active_bg,
         true,
     )
+}
+
+pub fn app_icon(ui: &mut eframe::egui::Ui, size: f32) {
+    let id = eframe::egui::Id::new("rustgram-app-icon");
+    let ctx = ui.ctx();
+    let texture = ctx.data(|d| d.get_temp::<TextureHandle>(id)).unwrap_or_else(|| {
+        let rgba = image::load_from_memory(crate::APP_ICON)
+            .expect("invalid Rustgram icon")
+            .into_rgba8();
+        let image = ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            rgba.as_raw(),
+        );
+        let texture = ctx.load_texture("Rustgram", image, TextureOptions::LINEAR);
+        ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+        texture
+    });
+    ui.image((texture.id(), eframe::egui::Vec2::splat(size)));
 }

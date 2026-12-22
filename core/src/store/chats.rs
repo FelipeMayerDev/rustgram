@@ -506,20 +506,28 @@ pub const SCHEMA: &str = "
         PRIMARY KEY (peer_id, id)) WITHOUT ROWID;";
 
 /// Stores one page of the dialog list. `start` is the position of the first
-/// row; a page starting at 0 replaces the whole cached list.
+/// row. A page only vouches for the chats it names: every other cached chat
+/// moves below it instead of being dropped. Chats that really left the list
+/// go through [`prune_dialogs`] or [`forget_chat`].
 pub fn save_dialogs(conn: &mut Connection, start: usize, rows: &[DialogRow]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    if start == 0 {
-        tx.execute("DELETE FROM dialogs", [])?;
+    for row in rows {
+        // A dialog that moved between pages must not linger at its old position.
+        tx.execute("DELETE FROM dialogs WHERE peer_id = ?1", [row.id])?;
     }
+    // Two steps through negative positions: SQLite checks the primary key row
+    // by row, so shifting in place would collide with the next one.
+    tx.execute(
+        "UPDATE dialogs SET position = -(position + ?2) - 1 WHERE position >= ?1",
+        params![start as i64, rows.len() as i64],
+    )?;
+    tx.execute("UPDATE dialogs SET position = -position - 1 WHERE position < 0", [])?;
     {
         let mut stmt = tx.prepare(
             "INSERT OR REPLACE INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing, unread, read_inbox, pinned, archived, photo_id, read_outbox, unread_reactions, last_id, muted, contact, bot, silent)
              VALUES (?1, ?2, ?3, enc(?4), enc(?5), ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         )?;
         for (offset, row) in rows.iter().enumerate() {
-            // A dialog that moved between pages must not linger at its old position.
-            tx.execute("DELETE FROM dialogs WHERE peer_id = ?1", [row.id])?;
             stmt.execute(params![
                 (start + offset) as i64,
                 row.id,
@@ -544,6 +552,42 @@ pub fn save_dialogs(conn: &mut Connection, start: usize, rows: &[DialogRow]) -> 
         }
     }
     tx.commit()
+}
+
+/// Drops the list rows of chats a complete walk of the server's list did not
+/// return. `before` is what was cached (peer, last message) when the walk
+/// began: a chat that got a message meanwhile may have jumped over the cursor,
+/// so it stays. Cached messages are never touched here.
+pub fn prune_dialogs(
+    conn: &mut Connection,
+    before: &[(i64, i32)],
+    seen: &std::collections::HashSet<i64>,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for (peer_id, last_id) in before.iter().filter(|(peer_id, _)| !seen.contains(peer_id)) {
+        tx.execute(
+            "DELETE FROM dialogs WHERE peer_id = ?1 AND last_id = ?2",
+            params![peer_id, last_id],
+        )?;
+    }
+    tx.commit()
+}
+
+/// Stores messages this client just sent. Telegram does not echo them as
+/// updates, so the chat's place in the list is advanced here.
+pub fn save_sent_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Result<()> {
+    save_messages(conn, rows)?;
+    rows.iter().try_for_each(|row| set_last_message(conn, row))
+}
+
+pub fn set_archived(conn: &Connection, peer_id: i64, archived: bool) -> rusqlite::Result<()> {
+    conn.execute("UPDATE dialogs SET archived = ?2 WHERE peer_id = ?1", params![peer_id, archived])?;
+    Ok(())
+}
+
+pub fn set_pinned(conn: &Connection, peer_id: i64, pinned: bool) -> rusqlite::Result<()> {
+    conn.execute("UPDATE dialogs SET pinned = ?2 WHERE peer_id = ?1", params![peer_id, pinned])?;
+    Ok(())
 }
 
 /// Drops a chat's cached messages and its row in the list (after it was
@@ -672,11 +716,13 @@ pub fn recent_dialog_peers(conn: &Connection, limit: usize) -> rusqlite::Result<
     Ok(rows.filter_map(Result::ok).collect())
 }
 
+/// Pinned chats in their stored order, then the most recent first: live and
+/// sent messages update `last_date`, not `position`.
 pub fn load_dialogs(conn: &Connection) -> rusqlite::Result<Vec<DialogRow>> {
     let mut stmt = conn.prepare(
         "SELECT peer_id, kind, dec(title), dec(last_text), last_date, last_outgoing, unread, read_inbox, pinned, archived, photo_id,
                 read_outbox, unread_reactions, last_id, muted, contact, bot, silent
-         FROM dialogs ORDER BY position",
+         FROM dialogs ORDER BY pinned DESC, CASE WHEN pinned THEN 0 ELSE -last_date END, position",
     )?;
     stmt.query_map([], |row| {
         Ok(DialogRow {
@@ -1071,10 +1117,55 @@ mod tests {
         clear_unread(&conn, 2).unwrap();
         assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 0);
 
-        // A first page replaces everything.
+        // A new first page goes on top and keeps the chats it does not name.
         save_dialogs(&mut conn, 0, &[dialog(9, "z")]).unwrap();
-        assert_eq!(titles(&conn), ["z"]);
+        assert_eq!(titles(&conn), ["z", "b", "c", "a"]);
     }
+
+    #[test]
+    fn refreshing_the_first_page_keeps_chats_below_it() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let mut all: Vec<_> = (1..=60).map(|id| dialog(id, "chat")).collect();
+        all[54].archived = true;
+        save_dialogs(&mut conn, 0, &all[..50]).unwrap();
+        save_dialogs(&mut conn, 50, &all[50..]).unwrap();
+        // Two refreshes in a row: the second one used to find only 50 chats.
+        for _ in 0..2 {
+            save_dialogs(&mut conn, 0, &all[..50]).unwrap();
+            let rows = load_dialogs(&conn).unwrap();
+            assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), (1..=60).collect::<Vec<_>>());
+            assert!(rows[54].archived);
+        }
+
+        // A message sent to a chat far down brings it to the top of the cache.
+        let mut sent = message(70);
+        sent.peer_id = 58;
+        sent.date = 500;
+        save_sent_messages(&mut conn, &[sent]).unwrap();
+        assert_eq!(load_dialogs(&conn).unwrap()[0].id, 58);
+    }
+
+    #[test]
+    fn a_complete_walk_prunes_only_chats_gone_from_the_server() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "a"), dialog(2, "gone"), dialog(3, "moved")]).unwrap();
+        let mut old = message(5);
+        old.peer_id = 2;
+        save_messages(&mut conn, &[old]).unwrap();
+        let before: Vec<_> = load_dialogs(&conn).unwrap().iter().map(|row| (row.id, row.last_id)).collect();
+        // Chat 3 gets a message during the walk and jumps over the cursor.
+        let mut live = message(9);
+        live.peer_id = 3;
+        set_last_message(&conn, &live).unwrap();
+        prune_dialogs(&mut conn, &before, &[1].into_iter().collect()).unwrap();
+        let mut left: Vec<_> = load_dialogs(&conn).unwrap().iter().map(|row| row.id).collect();
+        left.sort_unstable();
+        assert_eq!(left, [1, 3]);
+        assert_eq!(load_messages(&conn, 2, None, 10).unwrap().len(), 1);
+    }
+
     #[test]
     fn recent_dialog_peers_follows_position_order() {
         let db = store::open(":memory:").unwrap();

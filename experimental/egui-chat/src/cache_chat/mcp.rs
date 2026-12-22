@@ -1193,396 +1193,409 @@ pub(super) struct SettingsContext<'a> {
     pub connected: bool,
 }
 
-pub(super) fn settings(ui: &mut egui::Ui, ctx: SettingsContext<'_>) -> bool {
+pub(super) fn settings(ui: &mut egui::Ui, theme: &crate::theme::Theme, ctx: SettingsContext<'_>) -> bool {
     let english = crate::rich_text::language_is_english(ctx.language);
     let t = |pt: &'static str, en: &'static str| if english { en } else { pt };
     let before = ctx.policy.clone();
     let mut revoked_now = false;
 
-    ui.strong("MCP · Telegram");
-    ui.label(t(
-        "Por padrão, todo acesso MCP é negado até você definir escopo (pastas/conversas) e permissões. Alterar a política, bloquear o perfil, desconectar ou sair revoga conexões ativas.",
-        "By default, all MCP access is denied until you choose scope (folders/chats) and permissions. Changing policy, locking, signing out, or quitting revokes active connections.",
-    ));
-    ui.add_space(6.0);
-
-    // Status & activation controls
-    if let Some(server) = ctx.server.as_ref() {
-        let server_config = server.config.clone();
-        let mode_label = match (server.policy.allow_read, server.policy.allow_write) {
-            (true, true) => t("Ativo · Leitura e escrita", "Active · Read & write"),
-            (true, false) => t("Ativo · Somente leitura", "Active · Read only"),
-            (false, true) => t("Ativo · Somente escrita", "Active · Write only"),
-            (false, false) => t("Ativo · Tudo negado", "Active · Deny all"),
-        };
-        let scope_label = match server.policy.scope {
-            McpScope::AllChats => t("Todas as conversas", "All chats").to_owned(),
-            McpScope::Restricted => {
-                if english {
-                    format!(
-                        "{} folders, {} chats",
-                        server.policy.allowed_folders.len(),
-                        server.policy.allowed_chats.len()
-                    )
-                } else {
-                    format!(
-                        "{} pastas, {} conversas",
-                        server.policy.allowed_folders.len(),
-                        server.policy.allowed_chats.len()
-                    )
-                }
-            }
-        };
-        let tool_count = server.policy.effective_tool_count();
-        ui.label(
-            egui::RichText::new(format!(
-                "{mode_label} · {scope_label} · {tool_count}/{} {}",
-                TOOL_SPECS.len(),
-                t("ferramentas", "tools")
-            ))
-            .strong(),
-        );
-        let mut disable_server = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(t(
-                    "Copiar configuração MCP (secreta)",
-                    "Copy MCP configuration (secret)",
-                ))
-                .clicked()
-            {
-                ui.ctx().copy_text(server_config.clone());
-            }
-            if ui.button(t("Desativar MCP", "Disable MCP")).clicked() {
-                disable_server = true;
-            }
+    let colors = &theme.colors;
+    let card = egui::Frame::new()
+        .fill(colors.window_bg)
+        .stroke(egui::Stroke::new(1.0, colors.window_fg.gamma_multiply(0.12)))
+        .corner_radius(12)
+        .inner_margin(14);
+    let section = |ui: &mut egui::Ui, contents: &mut dyn FnMut(&mut egui::Ui)| {
+        card.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.visuals_mut().override_text_color = Some(colors.window_fg);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+            contents(ui);
         });
-        if disable_server {
-            *ctx.server = None;
-            *ctx.revocation_notice = Some(
-                t(
-                    "MCP desativado: conexões anteriores foram revogadas.",
-                    "MCP disabled: previous connections were revoked.",
-                )
-                .to_owned(),
-            );
-            revoked_now = true;
-        }
-        ui.small(t(
-            "Qualquer mudança abaixo desconecta clientes atuais imediatamente.",
-            "Any change below immediately disconnects current clients.",
+    };
+    section(ui, &mut |ui| {
+        ui.label(egui::RichText::new("MCP · Telegram").strong().color(colors.window_active_text_fg));
+        ui.label(t(
+            "Por padrão, todo acesso MCP é negado até você definir escopo (pastas/conversas) e permissões. Alterar a política, bloquear o perfil, desconectar ou sair revoga conexões ativas.",
+            "By default, all MCP access is denied until you choose scope (folders/chats) and permissions. Changing policy, locking, signing out, or quitting revokes active connections.",
         ));
-    } else {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(t("Perfil somente leitura", "Read-only preset"))
-                .clicked()
-            {
-                ctx.policy.apply_read_only_preset();
-            }
-            if ui
-                .button(t("Perfil leitura e escrita", "Read & write preset"))
-                .clicked()
-            {
-                ctx.policy.apply_read_write_preset();
-            }
-            if ui.button(t("Negar tudo", "Deny all")).clicked() {
-                *ctx.policy = McpPolicy::deny_all();
-            }
-        });
-        ui.add_space(4.0);
-        let can_activate = ctx.connected && ctx.policy.has_any_effective_permission();
-        ui.add_enabled_ui(can_activate, |ui| {
-            if ui
-                .button(t(
-                    "Ativar MCP com esta política",
-                    "Enable MCP with this policy",
-                ))
-                .clicked()
-            {
-                match Server::start(ui.ctx().clone(), ctx.policy.clone()) {
-                    Ok(server) => {
-                        *ctx.server = Some(server);
-                        *ctx.revocation_notice = None;
-                    }
-                    Err(err) => {
-                        *ctx.revocation_notice = Some(err.to_string());
+        ui.add_space(6.0);
+
+        // Status & activation controls
+        if let Some(server) = ctx.server.as_ref() {
+            let server_config = server.config.clone();
+            let mode_label = match (server.policy.allow_read, server.policy.allow_write) {
+                (true, true) => t("Ativo · Leitura e escrita", "Active · Read & write"),
+                (true, false) => t("Ativo · Somente leitura", "Active · Read only"),
+                (false, true) => t("Ativo · Somente escrita", "Active · Write only"),
+                (false, false) => t("Ativo · Tudo negado", "Active · Deny all"),
+            };
+            let scope_label = match server.policy.scope {
+                McpScope::AllChats => t("Todas as conversas", "All chats").to_owned(),
+                McpScope::Restricted => {
+                    if english {
+                        format!(
+                            "{} folders, {} chats",
+                            server.policy.allowed_folders.len(),
+                            server.policy.allowed_chats.len()
+                        )
+                    } else {
+                        format!(
+                            "{} pastas, {} conversas",
+                            server.policy.allowed_folders.len(),
+                            server.policy.allowed_chats.len()
+                        )
                     }
                 }
+            };
+            let tool_count = server.policy.effective_tool_count();
+            ui.label(
+                egui::RichText::new(format!(
+                    "{mode_label} · {scope_label} · {tool_count}/{} {}",
+                    TOOL_SPECS.len(),
+                    t("ferramentas", "tools")
+                ))
+                .strong().color(colors.window_active_text_fg),
+            );
+            let mut disable_server = false;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(t(
+                        "Copiar configuração MCP (secreta)",
+                        "Copy MCP configuration (secret)",
+                    ))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(server_config.clone());
+                }
+                if ui.button(t("Desativar MCP", "Disable MCP")).clicked() {
+                    disable_server = true;
+                }
+            });
+            if disable_server {
+                *ctx.server = None;
+                *ctx.revocation_notice = Some(
+                    t(
+                        "MCP desativado: conexões anteriores foram revogadas.",
+                        "MCP disabled: previous connections were revoked.",
+                    )
+                    .to_owned(),
+                );
+                revoked_now = true;
             }
-        });
-        if !ctx.connected {
             ui.small(t(
-                "Conecte-se ao Telegram para ativar o servidor MCP.",
-                "Connect to Telegram to enable the MCP server.",
+                "Qualquer mudança abaixo desconecta clientes atuais imediatamente.",
+                "Any change below immediately disconnects current clients.",
             ));
-        } else if !ctx.policy.has_any_effective_permission() {
-            ui.small(t(
-                "Ative leitura/escrita e selecione ao menos uma ferramenta antes de ligar o MCP.",
-                "Enable read/write and select at least one tool before starting MCP.",
-            ));
-        }
-    }
-
-    if let Some(notice) = ctx.revocation_notice.as_deref() {
-        ui.add_space(4.0);
-        ui.colored_label(ui.visuals().warn_fg_color, notice);
-    }
-
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(6.0);
-
-    // Scope section
-    ui.label(egui::RichText::new(t("Escopo de conversas", "Chat scope")).strong());
-    ui.radio_value(
-        &mut ctx.policy.scope,
-        McpScope::Restricted,
-        t(
-            "Apenas pastas e conversas autorizadas (padrão seguro)",
-            "Authorized folders and chats only (safe default)",
-        ),
-    );
-    ui.radio_value(
-        &mut ctx.policy.scope,
-        McpScope::AllChats,
-        t(
-            "Todas as conversas e recursos da conta",
-            "All chats and account-wide tools",
-        ),
-    );
-
-    if ctx.policy.scope == McpScope::Restricted {
-        if ctx.policy.has_empty_restricted_scope() {
-            ui.small(t(
-                "Nenhuma pasta ou conversa selecionada: ferramentas de conversa serão negadas por padrão.",
-                "No folder or chat selected: chat tools are denied by default.",
-            ));
-        }
-        egui::CollapsingHeader::new(format!(
-            "{} ({})",
-            t("Pastas autorizadas", "Authorized folders"),
-            ctx.policy.allowed_folders.len()
-        ))
-        .id_salt("mcp-authorized-folders")
-        .default_open(false)
-        .show(ui, |ui| {
-            if ctx.folders.is_empty() && ctx.policy.allowed_folders.is_empty() {
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(t("Perfil somente leitura", "Read-only preset"))
+                    .clicked()
+                {
+                    ctx.policy.apply_read_only_preset();
+                }
+                if ui
+                    .button(t("Perfil leitura e escrita", "Read & write preset"))
+                    .clicked()
+                {
+                    ctx.policy.apply_read_write_preset();
+                }
+                if ui.button(t("Negar tudo", "Deny all")).clicked() {
+                    *ctx.policy = McpPolicy::deny_all();
+                }
+            });
+            ui.add_space(4.0);
+            let can_activate = ctx.connected && ctx.policy.has_any_effective_permission();
+            ui.add_enabled_ui(can_activate, |ui| {
+                if ui
+                    .button(t(
+                        "Ativar MCP com esta política",
+                        "Enable MCP with this policy",
+                    ))
+                    .clicked()
+                {
+                    match Server::start(ui.ctx().clone(), ctx.policy.clone()) {
+                        Ok(server) => {
+                            *ctx.server = Some(server);
+                            *ctx.revocation_notice = None;
+                        }
+                        Err(err) => {
+                            *ctx.revocation_notice = Some(err.to_string());
+                        }
+                    }
+                }
+            });
+            if !ctx.connected {
                 ui.small(t(
-                    "Nenhuma pasta carregada no momento.",
-                    "No folders loaded right now.",
+                    "Conecte-se ao Telegram para ativar o servidor MCP.",
+                    "Connect to Telegram to enable the MCP server.",
+                ));
+            } else if !ctx.policy.has_any_effective_permission() {
+                ui.small(t(
+                    "Ative leitura/escrita e selecione ao menos uma ferramenta antes de ligar o MCP.",
+                    "Enable read/write and select at least one tool before starting MCP.",
                 ));
             }
-            let mut seen_folders = HashSet::new();
-            for folder in ctx.folders {
-                seen_folders.insert(folder.id);
-                let mut enabled = ctx.policy.allowed_folders.contains(&folder.id);
-                if ui.checkbox(&mut enabled, &folder.title).changed() {
-                    if enabled {
-                        ctx.policy.allowed_folders.insert(folder.id);
-                    } else {
-                        ctx.policy.allowed_folders.remove(&folder.id);
-                    }
-                }
-            }
-            let orphan_folders: Vec<i32> = ctx
-                .policy
-                .allowed_folders
-                .iter()
-                .copied()
-                .filter(|id| !seen_folders.contains(id))
-                .collect();
-            for id in orphan_folders {
-                let mut enabled = true;
-                let label = if english {
-                    format!("Saved folder #{id} (not loaded)")
-                } else {
-                    format!("Pasta salva #{id} (não carregada)")
-                };
-                if ui.checkbox(&mut enabled, label).changed() && !enabled {
-                    ctx.policy.allowed_folders.remove(&id);
-                }
-            }
-        });
+        }
 
-        egui::CollapsingHeader::new(format!(
-            "{} ({})",
-            t("Conversas autorizadas", "Authorized chats"),
-            ctx.policy.allowed_chats.len()
-        ))
-        .id_salt("mcp-authorized-chats")
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(ctx.chat_filter)
-                    .hint_text(t("Filtrar conversas...", "Filter chats..."))
-                    .desired_width(f32::INFINITY),
-            );
-            let needle = ctx.chat_filter.trim().to_lowercase();
-            let mut seen_chats = HashSet::new();
-            egui::ScrollArea::vertical()
-                .id_salt("mcp-authorized-chats-scroll")
-                .max_height(160.0)
-                .show(ui, |ui| {
-                    if ctx.dialogs.is_empty() && ctx.policy.allowed_chats.is_empty() {
-                        ui.small(t(
-                            "Nenhuma conversa carregada no momento.",
-                            "No chats loaded right now.",
-                        ));
-                    }
-                    for dialog in ctx.dialogs {
-                        seen_chats.insert(dialog.id);
-                        let title = super::dialog_title(dialog);
-                        if !needle.is_empty()
-                            && !title.to_lowercase().contains(&needle)
-                            && !dialog.id.to_string().contains(&needle)
-                        {
-                            continue;
-                        }
-                        let mut enabled = ctx.policy.allowed_chats.contains(&dialog.id);
-                        let kind = match dialog.kind.as_str() {
-                            "saved" => t("Salvas", "Saved"),
-                            "group" | "supergroup" => t("Grupo", "Group"),
-                            "channel" => t("Canal", "Channel"),
-                            _ if dialog.bot => "Bot",
-                            _ => t("Conversa", "Chat"),
-                        };
-                        let label = format!("{title} ({kind})");
-                        if ui.checkbox(&mut enabled, label).changed() {
-                            if enabled {
-                                ctx.policy.allowed_chats.insert(dialog.id);
-                            } else {
-                                ctx.policy.allowed_chats.remove(&dialog.id);
-                            }
-                        }
-                    }
-                    let orphan_chats: Vec<i64> = ctx
-                        .policy
-                        .allowed_chats
-                        .iter()
-                        .copied()
-                        .filter(|id| !seen_chats.contains(id))
-                        .collect();
-                    for id in orphan_chats {
-                        let mut enabled = true;
-                        let label = if english {
-                            format!("Saved chat {id} (not loaded)")
-                        } else {
-                            format!("Conversa salva {id} (não carregada)")
-                        };
-                        if ui.checkbox(&mut enabled, label).changed() && !enabled {
-                            ctx.policy.allowed_chats.remove(&id);
-                        }
-                    }
-                });
-        });
-    } else {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
+        if let Some(notice) = ctx.revocation_notice.as_deref() {
+            ui.add_space(4.0);
+            ui.colored_label(ui.visuals().warn_fg_color, notice);
+        }
+    });
+    ui.add_space(12.0);
+    section(ui, &mut |ui| {
+        // Scope section
+        ui.label(egui::RichText::new(t("Escopo de conversas", "Chat scope")).strong().color(colors.window_active_text_fg));
+        ui.radio_value(
+            &mut ctx.policy.scope,
+            McpScope::Restricted,
             t(
-                "Atenção: o escopo amplo expõe conversas privadas, códigos de login e ferramentas globais habilitadas.",
-                "Warning: broad scope exposes private chats, login codes, and enabled account-wide tools.",
+                "Apenas pastas e conversas autorizadas (padrão seguro)",
+                "Authorized folders and chats only (safe default)",
             ),
         );
-    }
-
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
-
-    // Read / Write & per-tool permissions
-    ui.label(
-        egui::RichText::new(t(
-            "Permissões de leitura, escrita e ferramentas",
-            "Read, write, and per-tool permissions",
-        ))
-        .strong(),
-    );
-    ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut ctx.policy.allow_read, t("Permitir leitura", "Allow read"));
-        ui.checkbox(
-            &mut ctx.policy.allow_write,
-            t("Permitir escrita", "Allow write"),
+        ui.radio_value(
+            &mut ctx.policy.scope,
+            McpScope::AllChats,
+            t(
+                "Todas as conversas e recursos da conta",
+                "All chats and account-wide tools",
+            ),
         );
-    });
-    if ctx.policy.allow_write {
-        ui.small(t(
-            "A escrita permite enviar, editar, encaminhar ou excluir sem nova confirmação na janela.",
-            "Write allows sending, editing, forwarding, or deleting without another confirmation.",
-        ));
-    }
 
-    let effective_count = ctx.policy.effective_tool_count();
-    egui::CollapsingHeader::new(format!(
-        "{} ({effective_count}/{})",
-        t("Permissões por ferramenta", "Per-tool permissions"),
-        TOOL_SPECS.len()
-    ))
-    .id_salt("mcp-per-tool-permissions")
-    .default_open(false)
-    .show(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("mcp-per-tool-scroll")
-            .max_height(220.0)
+        if ctx.policy.scope == McpScope::Restricted {
+            if ctx.policy.has_empty_restricted_scope() {
+                ui.small(t(
+                    "Nenhuma pasta ou conversa selecionada: ferramentas de conversa serão negadas por padrão.",
+                    "No folder or chat selected: chat tools are denied by default.",
+                ));
+            }
+            egui::CollapsingHeader::new(format!(
+                "{} ({})",
+                t("Pastas autorizadas", "Authorized folders"),
+                ctx.policy.allowed_folders.len()
+            ))
+            .id_salt("mcp-authorized-folders")
+            .default_open(false)
             .show(ui, |ui| {
-                for category in ToolCategory::ALL {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(category.label(english)).strong());
-                        if ui.small_button(t("Leitura", "Read")).clicked() {
-                            for spec in TOOL_SPECS.iter().filter(|s| s.category == category) {
-                                if !spec.is_write()
-                                    && (ctx.policy.scope == McpScope::AllChats
-                                        || spec.scope != ToolScope::RequiresAllChats)
-                                {
-                                    ctx.policy.allowed_tools.insert(spec.name.to_owned());
+                if ctx.folders.is_empty() && ctx.policy.allowed_folders.is_empty() {
+                    ui.small(t(
+                        "Nenhuma pasta carregada no momento.",
+                        "No folders loaded right now.",
+                    ));
+                }
+                let mut seen_folders = HashSet::new();
+                for folder in ctx.folders {
+                    seen_folders.insert(folder.id);
+                    let mut enabled = ctx.policy.allowed_folders.contains(&folder.id);
+                    if ui.checkbox(&mut enabled, &folder.title).changed() {
+                        if enabled {
+                            ctx.policy.allowed_folders.insert(folder.id);
+                        } else {
+                            ctx.policy.allowed_folders.remove(&folder.id);
+                        }
+                    }
+                }
+                let orphan_folders: Vec<i32> = ctx
+                    .policy
+                    .allowed_folders
+                    .iter()
+                    .copied()
+                    .filter(|id| !seen_folders.contains(id))
+                    .collect();
+                for id in orphan_folders {
+                    let mut enabled = true;
+                    let label = if english {
+                        format!("Saved folder #{id} (not loaded)")
+                    } else {
+                        format!("Pasta salva #{id} (não carregada)")
+                    };
+                    if ui.checkbox(&mut enabled, label).changed() && !enabled {
+                        ctx.policy.allowed_folders.remove(&id);
+                    }
+                }
+            });
+
+            egui::CollapsingHeader::new(format!(
+                "{} ({})",
+                t("Conversas autorizadas", "Authorized chats"),
+                ctx.policy.allowed_chats.len()
+            ))
+            .id_salt("mcp-authorized-chats")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(ctx.chat_filter)
+                        .hint_text(t("Filtrar conversas...", "Filter chats..."))
+                        .desired_width(f32::INFINITY),
+                );
+                let needle = ctx.chat_filter.trim().to_lowercase();
+                let mut seen_chats = HashSet::new();
+                egui::ScrollArea::vertical()
+                    .id_salt("mcp-authorized-chats-scroll")
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        if ctx.dialogs.is_empty() && ctx.policy.allowed_chats.is_empty() {
+                            ui.small(t(
+                                "Nenhuma conversa carregada no momento.",
+                                "No chats loaded right now.",
+                            ));
+                        }
+                        for dialog in ctx.dialogs {
+                            seen_chats.insert(dialog.id);
+                            let title = super::dialog_title(dialog);
+                            if !needle.is_empty()
+                                && !title.to_lowercase().contains(&needle)
+                                && !dialog.id.to_string().contains(&needle)
+                            {
+                                continue;
+                            }
+                            let mut enabled = ctx.policy.allowed_chats.contains(&dialog.id);
+                            let kind = match dialog.kind.as_str() {
+                                "saved" => t("Salvas", "Saved"),
+                                "group" | "supergroup" => t("Grupo", "Group"),
+                                "channel" => t("Canal", "Channel"),
+                                _ if dialog.bot => "Bot",
+                                _ => t("Conversa", "Chat"),
+                            };
+                            let label = format!("{title} ({kind})");
+                            if ui.checkbox(&mut enabled, label).changed() {
+                                if enabled {
+                                    ctx.policy.allowed_chats.insert(dialog.id);
+                                } else {
+                                    ctx.policy.allowed_chats.remove(&dialog.id);
                                 }
                             }
                         }
-                        if ui.small_button(t("Todas", "All")).clicked() {
-                            for spec in TOOL_SPECS.iter().filter(|s| s.category == category) {
-                                if ctx.policy.scope == McpScope::AllChats
-                                    || spec.scope != ToolScope::RequiresAllChats
-                                {
-                                    ctx.policy.allowed_tools.insert(spec.name.to_owned());
-                                }
-                            }
-                        }
-                        if ui.small_button(t("Nenhuma", "None")).clicked() {
-                            for spec in TOOL_SPECS.iter().filter(|s| s.category == category) {
-                                ctx.policy.allowed_tools.remove(spec.name);
+                        let orphan_chats: Vec<i64> = ctx
+                            .policy
+                            .allowed_chats
+                            .iter()
+                            .copied()
+                            .filter(|id| !seen_chats.contains(id))
+                            .collect();
+                        for id in orphan_chats {
+                            let mut enabled = true;
+                            let label = if english {
+                                format!("Saved chat {id} (not loaded)")
+                            } else {
+                                format!("Conversa salva {id} (não carregada)")
+                            };
+                            if ui.checkbox(&mut enabled, label).changed() && !enabled {
+                                ctx.policy.allowed_chats.remove(&id);
                             }
                         }
                     });
-                    for spec in TOOL_SPECS.iter().filter(|s| s.category == category) {
-                        let blocked_by_mode = (spec.requires_read() && !ctx.policy.allow_read)
-                            || (spec.is_write() && !ctx.policy.allow_write)
-                            || (spec.scope == ToolScope::RequiresAllChats
-                                && ctx.policy.scope != McpScope::AllChats);
-                        let access_tag = match spec.access {
-                            ToolAccess::Read => t("leitura", "read"),
-                            ToolAccess::Write => t("escrita", "write"),
-                            ToolAccess::ReadWrite => t("leitura+escrita", "read+write"),
-                        };
-                        let scope_tag = if spec.scope == ToolScope::RequiresAllChats {
-                            t(" · todas as conversas", " · all chats")
-                        } else {
-                            ""
-                        };
-                        let mut enabled = ctx.policy.allowed_tools.contains(spec.name);
-                        let label = format!("{} ({access_tag}{scope_tag})", spec.name);
-                        ui.add_enabled_ui(!blocked_by_mode, |ui| {
-                            if ui.checkbox(&mut enabled, label).changed() {
-                                if enabled {
-                                    ctx.policy.allowed_tools.insert(spec.name.to_owned());
-                                } else {
+            });
+        } else {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                t(
+                    "Atenção: o escopo amplo expõe conversas privadas, códigos de login e ferramentas globais habilitadas.",
+                    "Warning: broad scope exposes private chats, login codes, and enabled account-wide tools.",
+                ),
+            );
+        }
+    });
+    ui.add_space(12.0);
+    section(ui, &mut |ui| {
+        // Read / Write & per-tool permissions
+        ui.label(
+            egui::RichText::new(t(
+                "Permissões de leitura, escrita e ferramentas",
+                "Read, write, and per-tool permissions",
+            ))
+            .strong().color(colors.window_active_text_fg),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut ctx.policy.allow_read, t("Permitir leitura", "Allow read"));
+            ui.checkbox(
+                &mut ctx.policy.allow_write,
+                t("Permitir escrita", "Allow write"),
+            );
+        });
+        if ctx.policy.allow_write {
+            ui.small(t(
+                "A escrita permite enviar, editar, encaminhar ou excluir sem nova confirmação na janela.",
+                "Write allows sending, editing, forwarding, or deleting without another confirmation.",
+            ));
+        }
+
+        let effective_count = ctx.policy.effective_tool_count();
+        egui::CollapsingHeader::new(format!(
+            "{} ({effective_count}/{})",
+            t("Permissões por ferramenta", "Per-tool permissions"),
+            TOOL_SPECS.len()
+        ))
+        .id_salt("mcp-per-tool-permissions")
+        .default_open(false)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("mcp-per-tool-scroll")
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for category in ToolCategory::ALL {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(category.label(english)).strong().color(colors.window_active_text_fg));
+                            if ui.small_button(t("Leitura", "Read")).clicked() {
+                                for spec in TOOL_SPECS.iter().filter(|s| s.category == category) {
+                                    if !spec.is_write()
+                                        && (ctx.policy.scope == McpScope::AllChats
+                                            || spec.scope != ToolScope::RequiresAllChats)
+                                    {
+                                        ctx.policy.allowed_tools.insert(spec.name.to_owned());
+                                    }
+                                }
+                            }
+                            if ui.small_button(t("Todas", "All")).clicked() {
+                                for spec in TOOL_SPECS.iter().filter(|s| s.category == category) {
+                                    if ctx.policy.scope == McpScope::AllChats
+                                        || spec.scope != ToolScope::RequiresAllChats
+                                    {
+                                        ctx.policy.allowed_tools.insert(spec.name.to_owned());
+                                    }
+                                }
+                            }
+                            if ui.small_button(t("Nenhuma", "None")).clicked() {
+                                for spec in TOOL_SPECS.iter().filter(|s| s.category == category) {
                                     ctx.policy.allowed_tools.remove(spec.name);
                                 }
                             }
                         });
+                        for spec in TOOL_SPECS.iter().filter(|s| s.category == category) {
+                            let blocked_by_mode = (spec.requires_read() && !ctx.policy.allow_read)
+                                || (spec.is_write() && !ctx.policy.allow_write)
+                                || (spec.scope == ToolScope::RequiresAllChats
+                                    && ctx.policy.scope != McpScope::AllChats);
+                            let access_tag = match spec.access {
+                                ToolAccess::Read => t("leitura", "read"),
+                                ToolAccess::Write => t("escrita", "write"),
+                                ToolAccess::ReadWrite => t("leitura+escrita", "read+write"),
+                            };
+                            let scope_tag = if spec.scope == ToolScope::RequiresAllChats {
+                                t(" · todas as conversas", " · all chats")
+                            } else {
+                                ""
+                            };
+                            let mut enabled = ctx.policy.allowed_tools.contains(spec.name);
+                            let label = format!("{} ({access_tag}{scope_tag})", spec.name);
+                            ui.add_enabled_ui(!blocked_by_mode, |ui| {
+                                if ui.checkbox(&mut enabled, label).changed() {
+                                    if enabled {
+                                        ctx.policy.allowed_tools.insert(spec.name.to_owned());
+                                    } else {
+                                        ctx.policy.allowed_tools.remove(spec.name);
+                                    }
+                                }
+                            });
+                        }
                     }
-                }
-            });
+                });
+        });
     });
 
     if *ctx.policy != before && ctx.server.is_some() {

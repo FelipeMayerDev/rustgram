@@ -131,9 +131,13 @@ async fn load_dialogs_page(tg: &Telegram, reset: bool) -> Result<DialogPage, UiE
     let Handles { client, db, .. } = tg.handles().await?;
     let mut guard = tg.dialog_cursor.lock().await;
     if reset || guard.is_none() {
+        let before = with_db(&db, |conn| cache::load_dialogs(conn))?;
         *guard = Some(DialogCursor {
             iter: client.iter_dialogs(),
             loaded: 0,
+            before: before.iter().map(|row| (row.id, row.last_id)).collect(),
+            seen: Default::default(),
+            skipped: 0,
         });
     }
     let Some(cursor) = guard.as_mut() else {
@@ -145,7 +149,7 @@ async fn load_dialogs_page(tg: &Telegram, reset: bool) -> Result<DialogPage, UiE
     while rows.len() < DIALOG_PAGE {
         match cursor.iter.next().await {
             // Official clients hide groups that no longer exist as such.
-            Ok(Some(dialog)) if is_defunct(&dialog) => {}
+            Ok(Some(dialog)) if is_defunct(&dialog) => cursor.skipped += 1,
             Ok(Some(dialog)) => {
                 let mut row = dialog_row(&dialog);
                 if let Some(last) = dialog.last_message.as_ref().filter(|m| m.grouped_id().is_some()) {
@@ -167,7 +171,19 @@ async fn load_dialogs_page(tg: &Telegram, reset: bool) -> Result<DialogPage, UiE
 
     let start = cursor.loaded;
     cursor.loaded += rows.len();
+    let known = cursor.seen.len();
+    cursor.seen.extend(rows.iter().map(|row| row.id));
     with_db(&db, |conn| cache::save_dialogs(conn, start, &rows))?;
+    if done {
+        // Telegram may end a walk early with a short slice. Only one that
+        // covered the server's own total proves the other chats are gone.
+        if matches!(cursor.iter.total().await, Ok(total) if cursor.seen.len() + cursor.skipped >= total) {
+            with_db(&db, |conn| cache::prune_dialogs(conn, &cursor.before, &cursor.seen))?;
+        }
+    } else if cursor.seen.len() == known {
+        // A page of repeats: the offset is stuck, so more pages add nothing.
+        done = true;
+    }
     Ok(DialogPage {
         dialogs: rows,
         done,
@@ -987,7 +1003,7 @@ pub async fn send_message(
         }
         if schedule_date.is_none() {
             with_db(&handles.db, |conn| {
-                cache::save_messages(conn, std::slice::from_ref(&row))
+                cache::save_sent_messages(conn, std::slice::from_ref(&row))
             })?;
         }
         return Ok(row);
@@ -1548,7 +1564,7 @@ pub(crate) fn save_sent_message(
         row.reply_to_id = reply_to;
     }
     with_db(&handles.db, |conn| {
-        cache::save_messages(conn, std::slice::from_ref(&row))
+        cache::save_sent_messages(conn, std::slice::from_ref(&row))
     })?;
     Ok(row)
 }

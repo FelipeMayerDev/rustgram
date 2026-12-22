@@ -552,6 +552,22 @@ mod notification_tests {
     }
 
     #[test]
+    fn nested_group_reply_stays_in_main_history_even_with_a_thread_root() {
+        let db = crate::store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let mut reply = message(73);
+        reply.reply_to_id = Some(72);
+        let topic = forum_thread(false, Some(71), reply.reply_to_id);
+        assert_eq!(topic, None);
+        cache_live_message(&mut conn, &reply, topic).unwrap();
+        let rows = cache::load_messages(&conn, 7, None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].id, rows[0].reply_to_id), (73, Some(72)));
+        assert_eq!(forum_thread(true, Some(71), Some(72)), Some(71));
+        assert_eq!(forum_thread(true, None, Some(72)), Some(72));
+    }
+
+    #[test]
     fn topic_live_rows_update_preview_without_entering_main_history_cache() {
         let db = crate::store::open(":memory:").unwrap();
         let mut conn = db.lock().unwrap();
@@ -701,7 +717,15 @@ fn notification_text(message: &MessageRow) -> String {
     }
 }
 
-/// Applies one update to the cache and returns the event for the window.
+// Ordinary nested replies also carry a thread root. Only the forum flag
+// authorizes routing a message away from the main history.
+fn forum_thread(forum: bool, top: Option<i32>, parent: Option<i32>) -> Option<i32> {
+    if !forum {
+        return None;
+    }
+    top.or(parent).filter(|id| *id > 0)
+}
+
 fn forum_root_id(message: &tl::enums::Message) -> Option<i32> {
     let reply = match message {
         tl::enums::Message::Message(raw) => raw.reply_to.as_ref(),
@@ -709,7 +733,7 @@ fn forum_root_id(message: &tl::enums::Message) -> Option<i32> {
         tl::enums::Message::Empty(_) => None,
     }?;
     let tl::enums::MessageReplyHeader::Header(header) = reply else { return None };
-    header.reply_to_top_id.or_else(|| header.forum_topic.then_some(header.reply_to_msg_id).flatten())
+    forum_thread(header.forum_topic, header.reply_to_top_id, header.reply_to_msg_id)
 }
 
 async fn apply(client: &Client, ui: &Arc<UiSink>, db: &Db, root: &std::path::Path, recent: &crate::tg::RecentMessages, calls: &Arc<crate::voice_call::VoiceCallManager>, update: Update) -> Option<UiEvent> {

@@ -15,7 +15,6 @@ use resvg::tiny_skia;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-const ICON: &[u8] = include_bytes!("../../../native/icons/128x128@2x.png");
 const BADGE_FONT: &[u8] = include_bytes!("../../../native/fonts/OpenSans-SemiBold.ttf");
 // One pending wake is enough: sync reads the latest values on the GTK thread.
 #[cfg(target_os = "linux")]
@@ -129,7 +128,7 @@ fn badge_text(unread: u32) -> String {
 fn base_icon() -> Option<&'static image::RgbaImage> {
     static BASE: OnceLock<Option<image::RgbaImage>> = OnceLock::new();
     BASE.get_or_init(|| {
-        image::load_from_memory(ICON)
+        image::load_from_memory(crate::APP_ICON)
             .ok()
             .map(|image| image.into_rgba8())
     })
@@ -597,13 +596,7 @@ pub fn preview(ui: &mut egui::Ui) {
                 .show(ui, |ui| {
                     ui.set_min_width(304.0);
                     ui.horizontal(|ui| {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(38, 110, 149))
-                            .corner_radius(7.0)
-                            .inner_margin(6.0)
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new("O").strong().color(Color32::WHITE));
-                            });
+                        crate::appearance::app_icon(ui, 32.0);
                         ui.vertical(|ui| {
                             ui.label(
                                 egui::RichText::new("Rustgram")

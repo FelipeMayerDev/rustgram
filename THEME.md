@@ -28,6 +28,10 @@ Exemplo mínimo funcional:
 
 O parser aceita um objeto JSON `Theme` com as seções `colors`, `metrics`, `typography`, `tooltip`, `photoMenu` e `sidebarIcons`. Todas são opcionais: chaves ausentes recebem os padrões do tema clássico. Chaves desconhecidas são rejeitadas. As cores usam strings hexadecimais `#RRGGBB` ou `#RRGGBBAA`; arrays de cores, como `peerNameFg`, devem conter exatamente a quantidade definida no tipo. Métricas e tamanhos de tipografia são números positivos finitos. Consulte `theme.json` versionado para todas as chaves, os nomes camelCase exatos e os tipos suportados.
 
+## Tema padrão
+
+A paleta padrão (V1 e V2, claro e escuro) segue o ícone do app. **Azul é ação**: links, botões, seleção e mensagens enviadas. **Laranja é sinal**: contadores e menções não lidas, separador de não lidas e linha da aba ou campo ativo. Vermelho continua reservado a erro e exclusão. O gradiente azul → malva → laranja aparece só no papel de parede padrão do V2 e no avatar de Mensagens salvas; superfícies de leitura usam cor sólida. O teste `brand_themes_keep_text_readable_without_high_contrast` fixa os contrastes mínimos nos quatro temas.
+
 ## Local e ativação
 
 Em desenvolvimento, o caminho padrão é `experimental/egui-chat/theme.json`, resolvido a partir de `CARGO_MANIFEST_DIR`. `RUSTGRAM_EGUI_THEME` substitui esse caminho por um arquivo escolhido por você. A versão de pacote não inicia o watcher de `theme.json`; use o caminho de desenvolvimento para experimentar overrides JSON. O arquivo padrão versionado também serve de catálogo completo dos campos.

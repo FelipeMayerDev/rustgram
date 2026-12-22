@@ -22,7 +22,7 @@ For theme setup, see [Create a custom theme (Português)](THEME.md).
 
 | Light | Dark |
 | --- | --- |
-| ![Light chat with floating header and composer](experimental/egui-chat/screenshots/v2-topbar-composer-day.png) | ![Dark chat with floating header and composer](experimental/egui-chat/screenshots/v2-topbar-composer-night.png) |
+| ![Light chat with floating header and composer](design/rustgram-theme/v2-claro.png) | ![Dark chat with floating header and composer](design/rustgram-theme/v2-escuro.png) |
 
 - **Conversations** — organize chats in folders, pin favorites, archive chats and search message history.
 - **Messages** — keep drafts per chat, reply, edit, forward, react and schedule sends.
@@ -38,6 +38,12 @@ For theme setup, see [Create a custom theme (Português)](THEME.md).
 
 Packaged egui builds open Visual V2 by default. See the [packaging guide](packaging/egui-release.md) for platform differences and Telegram link registration.
 
+**Updates are manual.** Download the new AppImage or Windows executable from
+[the latest release](https://github.com/FelipeMayerDev/rustgram/releases/latest)
+and verify it against `SHA256SUMS`. Quit Rustgram, including the tray icon,
+and replace the old file. On Linux, make the new AppImage executable.
+Keep your existing profile and settings.
+
 ## Connect an MCP client
 
 Rustgram exposes the active Telegram session through the Model Context Protocol
@@ -51,7 +57,7 @@ results (including history, global search, media, contacts, groups, forwarding
 source and target, and indirect peer IDs). Whenever scope cannot be proven,
 access is denied by default, and saved policies are never widened automatically.
 
-1. Open **Configurações → Avançado → MCP** (or **Rustgram** in the drawer).
+1. Open **Rustgram → MCP · Telegram** in the drawer.
 2. Choose the chat scope (**Apenas pastas e conversas autorizadas** by default, or **Todas as conversas e recursos da conta** if needed), enable read/write flags and select the allowed tools (or pick a preset), then click **Ativar MCP com esta política**.
 3. Select **Copiar configuração MCP (secreta)**. Add the copied `rustgram` entry under `mcpServers` in a trusted MCP client and reload it. Keep the configuration secret.
 4. Call `tools/list` to inspect the tools permitted by the active policy, `list_chats` to see authorized chats, and pass an authorized chat's `id` as `peer` to `history`.
