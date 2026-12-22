@@ -319,6 +319,11 @@ pub fn wallpaper_names() -> impl Iterator<Item = &'static str> {
     WALLPAPERS.iter().map(|wallpaper| wallpaper.name)
 }
 
+/// The flat tone of the background at `index`; `None` for patterns.
+pub fn wallpaper_tone(index: u8) -> Option<Color32> {
+    WALLPAPERS.get(index as usize).and_then(|wallpaper| wallpaper.solid)
+}
+
 /// Loads the background at `index` as a 1×1 (solid) or 360×360 (pattern) texture.
 pub fn wallpaper_texture(ctx: &Context, index: u8) -> TextureHandle {
     let wallpaper = &WALLPAPERS[(index as usize).min(WALLPAPERS.len() - 1)];
@@ -339,16 +344,16 @@ pub fn wallpaper_texture(ctx: &Context, index: u8) -> TextureHandle {
     )
 }
 
-/// The default doodle as a full-strength alpha mask (the bundled PNG peaks at
-/// alpha 17), so Web A's gradient tint shows at its sampled colors. Cached in ctx.
-pub fn wallpaper_mask_texture(ctx: &Context) -> TextureHandle {
-    let id = eframe::egui::Id::new("rustgram-wallpaper-mask");
+/// The pattern at `index` as a full-strength alpha mask (the default doodle peaks
+/// at alpha 17), so Web A's gradient tint shows at its sampled colors. Cached in ctx.
+pub fn wallpaper_mask_texture(ctx: &Context, index: u8) -> TextureHandle {
+    let id = eframe::egui::Id::new(("rustgram-wallpaper-mask", index));
     if let Some(texture) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
         return texture;
     }
-    let image = wallpaper_mask_image();
+    let image = wallpaper_mask_image(index);
     let texture = ctx.load_texture(
-        "Rustgram wallpaper mask",
+        format!("Rustgram wallpaper mask {index}"),
         ColorImage::from_rgba_unmultiplied([360, 360], image.as_raw()),
         TextureOptions::LINEAR_REPEAT,
     );
@@ -356,8 +361,9 @@ pub fn wallpaper_mask_texture(ctx: &Context) -> TextureHandle {
     texture
 }
 
-fn wallpaper_mask_image() -> image::RgbaImage {
-    let mut image = image::load_from_memory(include_bytes!("../assets/pattern.png"))
+fn wallpaper_mask_image(index: u8) -> image::RgbaImage {
+    let png = WALLPAPERS[index as usize].png.expect("only patterns have a mask");
+    let mut image = image::load_from_memory(png)
         .expect("bundled Rustgram wallpaper")
         .into_rgba8();
     let max_alpha = image.pixels().map(|p| p.0[3]).max().unwrap_or(0).max(1) as u32;
@@ -374,7 +380,7 @@ pub fn wallpaper_glass_texture(ctx: &Context) -> TextureHandle {
     if let Some(texture) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
         return texture;
     }
-    let alpha: Vec<u8> = wallpaper_mask_image().pixels().map(|p| p.0[3]).collect();
+    let alpha: Vec<u8> = wallpaper_mask_image(0).pixels().map(|p| p.0[3]).collect();
     // 360px tile drawn at WALLPAPER_TILE (180) points: radius 12 texels = 6pt.
     let blurred = crate::visual_v2::blur_alpha_wrapping(&alpha, 360, 360, 12);
     let rgba: Vec<u8> = blurred.iter().flat_map(|a| [255, 255, 255, *a]).collect();

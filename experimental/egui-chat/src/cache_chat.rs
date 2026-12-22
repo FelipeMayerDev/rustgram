@@ -32842,20 +32842,7 @@ impl CacheChat {
                                             ui.add_space(14.0);
                                             ui.separator();
                                             ui.add_space(14.0);
-                                            ui.strong(settings_text("Chat wallpaper", &self.language));
-                                            ui.horizontal_wrapped(|ui| {
-                                                let solid = !self.wallpaper_pattern && self.wallpaper_index == 0;
-                                                if ui.selectable_label(solid, settings_text("Solid color", &self.language)).clicked() {
-                                                    self.set_wallpaper_index(ctx, 0);
-                                                    self.set_wallpaper_pattern(ctx, false);
-                                                }
-                                                for (index, name) in appearance::wallpaper_names().enumerate() {
-                                                    let index = index as u8;
-                                                    if ui.selectable_label(!solid && self.wallpaper_index == index, name).clicked() {
-                                                        self.set_wallpaper_index(ctx, index);
-                                                    }
-                                                }
-                                            });
+                                            self.wallpaper_settings(ui, ctx);
                                             ui.add_space(18.0);
                                             ui.separator();
                                             ui.add_space(14.0);
@@ -32877,38 +32864,9 @@ impl CacheChat {
                                                 .color(theme.colors.dialogs_text_fg),
                                             );
                                             ui.add_space(12.0);
-                                            egui::Grid::new("interface-scale-options")
-                                                .num_columns(6)
-                                                .spacing(vec2(6.0, 6.0))
-                                                .show(ui, |ui| {
-                                                    for (index, scale) in
-                                                        crate::theme::INTERFACE_SCALES
-                                                            .into_iter()
-                                                            .enumerate()
-                                                    {
-                                                        let button =
-                                                            egui::Button::new(format!("{scale}%"))
-                                                                .selected(
-                                                                    self.interface_scale == scale,
-                                                                )
-                                                                .corner_radius(7);
-                                                        if ui
-                                                            .add_sized(vec2(55.0, 34.0), button)
-                                                            .clicked()
-                                                        {
-                                                            self.interface_scale = scale;
-                                                            self.interface_scale_preference =
-                                                                Some(scale);
-                                                            crate::theme::set_user_interface_scale(
-                                                                ui.ctx(),
-                                                                scale,
-                                                            );
-                                                        }
-                                                        if index % 6 == 5 {
-                                                            ui.end_row();
-                                                        }
-                                                    }
-                                                });
+                                            if let Some(scale) = theme_settings_ui::interface_scale_slider(ui, self.interface_scale) {
+                                                self.choose_interface_scale(ui.ctx(), scale);
+                                            }
                                             ui.add_space(16.0);
                                             ui.separator();
                                             ui.add_space(14.0);
@@ -39032,7 +38990,7 @@ impl CacheChat {
             // Web A: the doodle is tinted by a vertical multi-stop gradient.
             ui.ctx().data_mut(|d| d.insert_temp(crate::visual_v2::wallpaper_area_id(), area));
             let stops = crate::visual_v2::wallpaper_gradient(night);
-            let mask = appearance::wallpaper_mask_texture(ui.ctx());
+            let mask = appearance::wallpaper_mask_texture(ui.ctx(), 0);
             // Day (Web A light): the gradient is the wallpaper itself and the
             // doodle is a dark translucent overlay. Night: the gradient tints the doodle.
             let strips = |tex: egui::TextureId, uv_of: &dyn Fn(f32, bool) -> Pos2, tint: &dyn Fn(Color32) -> Color32| {
@@ -39304,6 +39262,12 @@ impl CacheChat {
         self.new_message_count = 0;
         self.new_message_ids.clear();
         ctx.request_repaint();
+    }
+
+    fn choose_interface_scale(&mut self, ctx: &egui::Context, scale: u32) {
+        self.interface_scale = scale;
+        self.interface_scale_preference = Some(scale);
+        crate::theme::set_user_interface_scale(ctx, scale);
     }
 
     fn set_wallpaper_pattern(&mut self, ctx: &egui::Context, enabled: bool) {
@@ -46178,9 +46142,7 @@ impl eframe::App for CacheChat {
                     scales[pos.saturating_sub(1)]
                 }
             };
-            self.interface_scale = next_scale;
-            self.interface_scale_preference = Some(next_scale);
-            crate::theme::set_user_interface_scale(ui.ctx(), next_scale);
+            self.choose_interface_scale(ui.ctx(), next_scale);
         }
         let show_chat_menu = can_use_global_shortcut
             && !self.contacts_open

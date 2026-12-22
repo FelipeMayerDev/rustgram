@@ -1,5 +1,5 @@
 //! Theme pickers: Telegram's own themes live in Settings, Rustgram's in the
-//! Rustgram menu. Both paint the same preview cards.
+//! Rustgram menu. Both paint the same preview cards, as does the wallpaper.
 
 use super::*;
 use crate::theme::Theme;
@@ -7,9 +7,50 @@ use crate::theme::Theme;
 /// Stored theme id of Telegram's built-in light/dark pair; `night_mode` picks the side.
 pub(super) const TELEGRAM_BUILTIN: &str = "telegram";
 
-/// A miniature chat painted with `themes` side by side, its name below.
-/// `System` passes both palettes; every other card passes one.
-fn theme_card(ui: &mut Ui, width: f32, label: &str, selected: bool, themes: &[Theme]) -> egui::Response {
+/// One option: its name and a miniature chat painted with `themes` side by side
+/// over `wallpaper`. `System` passes both palettes; every other card passes one.
+struct Card {
+    label: String,
+    selected: bool,
+    themes: Vec<Theme>,
+    wallpaper: Option<u8>,
+}
+
+impl From<(String, bool, Vec<Theme>)> for Card {
+    fn from((label, selected, themes): (String, bool, Vec<Theme>)) -> Self {
+        Self { label, selected, themes, wallpaper: None }
+    }
+}
+
+/// The chat background: `None` is the theme's plain color. Patterns are drawn
+/// stronger than in the chat, or they would not show at this size.
+fn paint_wallpaper(p: &egui::Painter, rect: Rect, radius: u8, theme: &Theme, wallpaper: Option<u8>) {
+    let Some(index) = wallpaper else {
+        p.rect_filled(rect, radius, theme.colors.history_bg);
+        return;
+    };
+    if let Some(tone) = appearance::wallpaper_tone(index) {
+        p.rect_filled(rect, radius, tone);
+        return;
+    }
+    let night = crate::theme::night(p.ctx());
+    let web = index == 0 && crate::theme::is_visual_v2(p.ctx());
+    let gradient = crate::visual_v2::wallpaper_gradient(night)[1].1;
+    let (bg, ink) = match (web, night) {
+        (true, true) => (theme.colors.history_bg, gradient),
+        (true, false) => (gradient, Color32::from_rgba_unmultiplied(0x14, 0x3C, 0x1E, 0x50)),
+        _ => (theme.colors.history_bg, theme.colors.dialogs_text_fg.gamma_multiply(0.45)),
+    };
+    p.rect_filled(rect, radius, bg);
+    let mask = appearance::wallpaper_mask_texture(p.ctx(), index);
+    // Half-size tiles, so a card shows more than one doodle.
+    let uv = Rect::from_min_size(Pos2::ZERO, rect.size() * 2.0 / crate::theme::WALLPAPER_TILE);
+    p.add(egui::epaint::RectShape::filled(rect, radius, ink).with_texture(mask.id(), uv));
+}
+
+fn theme_card(ui: &mut Ui, width: f32, card: &Card) -> egui::Response {
+    let Card { label, selected, themes, wallpaper } = card;
+    let selected = *selected;
     let colors = crate::theme::current(ui.ctx()).colors;
     let (rect, response) = ui.allocate_exact_size(vec2(width, 84.0), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, label));
@@ -23,7 +64,7 @@ fn theme_card(ui: &mut Ui, width: f32, label: &str, selected: bool, themes: &[Th
         let clip = Rect::from_min_size(pos2(rect.left() + part * index as f32, rect.top()), vec2(part, 58.0));
         let p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
         let c = theme.colors;
-        p.rect_filled(preview, 9, c.history_bg);
+        paint_wallpaper(&p, preview, 9, theme, *wallpaper);
         let bubble = vec2(preview.width() * 0.52, 14.0);
         let incoming = Rect::from_min_size(preview.min + vec2(8.0, 9.0), bubble);
         p.rect_filled(incoming, 6, c.msg_in_bg);
@@ -57,14 +98,14 @@ fn theme_card(ui: &mut Ui, width: f32, label: &str, selected: bool, themes: &[Th
     ui.painter().galley(pos2(rect.center().x - galley.size().x * 0.5, rect.top() + 63.0), galley, color);
     // Keyboard focus previews too, not just the pointer.
     if response.hovered() || response.has_focus() {
-        hover_preview(ui, preview, themes);
+        hover_preview(ui, preview, themes, *wallpaper);
     }
     response
 }
 
 /// A larger sample chat floating beside the hovered card. It never takes
 /// input and changes nothing until the card is clicked.
-fn hover_preview(ui: &Ui, card: Rect, themes: &[Theme]) {
+fn hover_preview(ui: &Ui, card: Rect, themes: &[Theme], wallpaper: Option<u8>) {
     let ctx = ui.ctx();
     let size = vec2(320.0, 208.0);
     let screen = ctx.content_rect();
@@ -81,18 +122,18 @@ fn hover_preview(ui: &Ui, card: Rect, themes: &[Theme]) {
             for (index, theme) in themes.iter().enumerate() {
                 let part = size.x / themes.len() as f32;
                 let clip = Rect::from_min_size(rect.min + vec2(part * index as f32, 0.0), vec2(part, size.y));
-                sample_chat(&ui.painter().with_clip_rect(clip), rect, theme);
+                sample_chat(&ui.painter().with_clip_rect(clip), rect, theme, wallpaper);
             }
             ui.painter().rect_stroke(rect, 10, egui::Stroke::new(1.5, border), egui::StrokeKind::Outside);
         });
 }
 
-fn sample_chat(p: &egui::Painter, rect: Rect, theme: &Theme) {
+fn sample_chat(p: &egui::Painter, rect: Rect, theme: &Theme, wallpaper: Option<u8>) {
     let c = theme.colors;
     let font = egui::FontId::proportional(12.0);
     let small = egui::FontId::proportional(10.0);
     let text = |source: &str| settings_text(source, "");
-    p.rect_filled(rect, 10, c.history_bg);
+    paint_wallpaper(p, rect, 10, theme, wallpaper);
     // Chat list.
     let list = Rect::from_min_size(rect.min, vec2(104.0, rect.height()));
     p.rect_filled(list, egui::CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 }, c.window_bg);
@@ -136,15 +177,16 @@ fn sample_chat(p: &egui::Painter, rect: Rect, theme: &Theme) {
 }
 
 /// Lays cards out three per row and returns the clicked index.
-fn theme_cards(ui: &mut Ui, cards: &[(String, bool, Vec<Theme>)]) -> Option<usize> {
+fn theme_cards(ui: &mut Ui, cards: impl IntoIterator<Item = impl Into<Card>>) -> Option<usize> {
+    let cards: Vec<Card> = cards.into_iter().map(Into::into).collect();
     let mut picked = None;
     let gap = 10.0;
     let width = ((ui.available_width() - gap * 2.0) / 3.0).max(1.0);
     for (row, chunk) in cards.chunks(3).enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for (column, (label, selected, themes)) in chunk.iter().enumerate() {
-                if theme_card(ui, width, label, *selected, themes).clicked() {
+            for (column, card) in chunk.iter().enumerate() {
+                if theme_card(ui, width, card).clicked() {
                     picked = Some(row * 3 + column);
                 }
             }
@@ -162,7 +204,100 @@ fn section_title(ui: &mut Ui, title: String, note: String) {
     ui.add_space(8.0);
 }
 
+/// A sample bubble above the hovered stop, as large as `scale` would make it.
+fn scale_preview(ui: &Ui, bottom: Pos2, scale: u32, current: u32) {
+    let zoom = scale as f32 / current as f32;
+    let theme = crate::theme::current(ui.ctx());
+    let c = theme.colors;
+    egui::Area::new(egui::Id::unique("scale-hover-preview"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(bottom)
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            let layout = |text: String, size: f32, color| ui.painter().layout_no_wrap(text, egui::FontId::proportional(size), color);
+            let title = layout(format!("{scale}%"), 12.0, c.window_active_text_fg);
+            let text = layout(settings_text("How are you?", ""), theme.typography.message * zoom, c.history_text_in_fg);
+            let bubble = text.size() + vec2(20.0, 12.0) * zoom;
+            let size = vec2(bubble.x.max(title.size().x) + 20.0, bubble.y + title.size().y + 24.0);
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let p = ui.painter();
+            p.rect(rect, 10, c.history_bg, egui::Stroke::new(1.5, c.window_active_text_fg), egui::StrokeKind::Inside);
+            p.galley(pos2(rect.center().x - title.size().x * 0.5, rect.top() + 7.0), title, c.window_active_text_fg);
+            let area = Rect::from_min_size(pos2(rect.center().x - bubble.x * 0.5, rect.bottom() - 10.0 - bubble.y), bubble);
+            p.rect(area, 9.0 * zoom, c.msg_in_bg, egui::Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
+            p.galley(area.min + vec2(10.0, 6.0) * zoom, text, c.history_text_in_fg);
+        });
+}
+
+/// A slider that only stops at `INTERFACE_SCALES`, each stop marked and named.
+/// Returns the new scale once the pointer lets go: applying it mid-drag would
+/// resize the slider under the pointer.
+pub(super) fn interface_scale_slider(ui: &mut Ui, current: u32) -> Option<u32> {
+    let scales = crate::theme::INTERFACE_SCALES;
+    let last = scales.len() - 1;
+    let colors = crate::theme::current(ui.ctx()).colors;
+    let mut index = scales.iter().position(|scale| *scale == current).unwrap_or(3);
+    let response = ui.scope(|ui| {
+        ui.spacing_mut().slider_width = ui.available_width();
+        ui.visuals_mut().selection.bg_fill = colors.active_button_bg;
+        ui.add(
+            egui::Slider::new(&mut index, 0..=last)
+                .show_value(false)
+                .trailing_fill(true)
+                .handle_shape(egui::style::HandleShape::Circle)
+                .custom_formatter(move |value, _| format!("{}%", scales[(value as usize).min(last)])),
+        )
+    }).inner;
+    // Same inset egui gives a round handle, so marks sit under its stops.
+    let rail = response.rect.x_range().shrink(response.rect.height() / 2.5);
+    let (labels, names) = ui.allocate_exact_size(vec2(response.rect.width(), 16.0), egui::Sense::hover());
+    let font = appearance::themed_font(ui.ctx(), appearance::STYLE_TINY);
+    for (stop, scale) in scales.into_iter().enumerate() {
+        let x = egui::lerp(rail, stop as f32 / last as f32);
+        let active = stop == index;
+        if !active {
+            let mark = if stop < index { colors.active_button_fg } else { colors.dialogs_text_fg };
+            ui.painter().circle_filled(pos2(x, response.rect.center().y), 2.0, mark);
+        }
+        let (text, color) = if active { (format!("{scale}%"), colors.window_active_text_fg) } else { (scale.to_string(), colors.dialogs_text_fg) };
+        let galley = ui.painter().layout_no_wrap(text, font.clone(), color);
+        let left = (x - galley.size().x * 0.5).clamp(labels.left(), labels.right() - galley.size().x);
+        ui.painter().galley(pos2(left, labels.top()), galley, color);
+    }
+    let pointer = if response.dragged() { response.interact_pointer_pos() } else { response.union(names).hover_pos() };
+    if let Some(pointer) = pointer {
+        let stop = (egui::remap_clamp(pointer.x, rail, 0.0..=last as f32)).round() as usize;
+        let x = egui::lerp(rail, stop as f32 / last as f32);
+        scale_preview(ui, pos2(x, response.rect.top() - 6.0), scales[stop], current);
+    }
+    (!response.dragged() && scales[index] != current).then_some(scales[index])
+}
+
 impl CacheChat {
+    /// Settings → Chat Settings: the chat background, drawn over the active theme.
+    pub(super) fn wallpaper_settings(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        section_title(ui, self.theme_text("Chat wallpaper"), String::new());
+        let theme = crate::theme::current(ctx);
+        let solid = !self.wallpaper_pattern && self.wallpaper_index == 0;
+        let mut cards = vec![Card { label: self.theme_text("Solid color"), selected: solid, themes: vec![theme], wallpaper: None }];
+        cards.extend(appearance::wallpaper_names().enumerate().map(|(index, name)| Card {
+            label: name.to_owned(),
+            selected: !solid && self.wallpaper_index == index as u8,
+            themes: vec![theme],
+            wallpaper: Some(index as u8),
+        }));
+        match theme_cards(ui, cards) {
+            Some(0) => {
+                self.set_wallpaper_index(ctx, 0);
+                self.set_wallpaper_pattern(ctx, false);
+            }
+            Some(card) => self.set_wallpaper_index(ctx, card as u8 - 1),
+            None => {}
+        }
+    }
+
     fn theme_text(&self, source: &str) -> String {
         settings_text(source, &self.language)
     }
@@ -222,7 +357,7 @@ impl CacheChat {
             let label = if shared.title.is_empty() { shared.emoticon.clone() } else { shared.title.clone() };
             (label, current.as_ref() == Some(&shared.id), vec![self.catalog_preview(shared)])
         }));
-        match theme_cards(ui, &cards) {
+        match theme_cards(ui, cards) {
             Some(index @ (0 | 1)) => self.choose_theme(ctx, Some(TELEGRAM_BUILTIN), Some(index == 1)),
             Some(index) => self.choose_theme(ctx, Some(&account[index - 2].id), Some(self.night_mode)),
             None => {}
@@ -236,7 +371,7 @@ impl CacheChat {
             if entries.len() > 1 {
                 ui.add_space(14.0);
                 section_title(ui, self.theme_text("Theme for this conversation"), self.theme_text("Both of you see this theme in Telegram."));
-                if let Some(index) = theme_cards(ui, &cards) {
+                if let Some(index) = theme_cards(ui, cards) {
                     let emoticon = entries[index].as_ref().map(|theme| theme.emoticon.clone());
                     let _ = self.request.send(Request::SetTelegramChatTheme { peer, emoticon });
                 }
@@ -262,7 +397,7 @@ impl CacheChat {
             });
             cards.push(("Omarchy".to_owned(), self.follow_omarchy, vec![preview]));
         }
-        match theme_cards(ui, &cards) {
+        match theme_cards(ui, cards) {
             Some(index @ (0..=2)) => self.choose_theme(ctx, None, [Some(true), Some(false), None][index]),
             Some(_) => {
                 self.set_follow_omarchy(ctx, true);
@@ -301,7 +436,7 @@ impl CacheChat {
             (self.theme_text("Light"), mode == Some(false), vec![self.base_theme(false)]),
             (self.theme_text("Dark"), mode == Some(true), vec![self.base_theme(true)]),
         ];
-        if let Some(index) = theme_cards(ui, &cards) {
+        if let Some(index) = theme_cards(ui, cards) {
             self.set_chat_theme_mode(ctx, [None, Some(false), Some(true)][index]);
             self.save_now = true;
         }
@@ -398,6 +533,43 @@ mod tests {
         frame(vec![]);
         assert!(!frame(vec![]).iter().any(|(_, text)| text == "telegram.org"), "preview goes away");
         assert!(app.night_mode && crate::theme::night(&ctx), "hover never applies the theme");
+    }
+
+    #[test]
+    fn scale_slider_snaps_to_stops_and_applies_on_release() {
+        let ctx = egui::Context::default();
+        appearance::apply_theme(&ctx, crate::theme::DEFAULT_THEME);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
+        let frame = |events: Vec<egui::Event>| {
+            let mut picked = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| picked = interface_scale_slider(ui, 100));
+            out.textures_delta.clear();
+            picked
+        };
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let (start, end) = (pos2(120.0, 10.0), pos2(396.0, 10.0));
+        for _ in 0..2 { assert_eq!(frame(vec![]), None); }
+        frame(vec![egui::Event::PointerMoved(start)]);
+        assert_eq!(frame(vec![button(start, true)]), None);
+        assert_eq!(frame(vec![egui::Event::PointerMoved(end)]), None, "nothing applies mid-drag");
+        assert_eq!(frame(vec![button(end, false)]), Some(300));
+        // Hovering a stop samples its size without choosing it.
+        let mut hovered = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| assert_eq!(interface_scale_slider(ui, 100), None));
+            out.textures_delta.clear();
+            hovered = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            }).collect();
+        }
+        assert!(hovered.iter().any(|text| text == "300%"), "{hovered:?}");
+        // Between two stops it lands on one of them.
+        let between = pos2(207.0, 10.0);
+        frame(vec![egui::Event::PointerMoved(between)]);
+        frame(vec![button(between, true)]);
+        let picked = frame(vec![button(between, false)]).expect("a click picks a stop");
+        assert!(crate::theme::INTERFACE_SCALES.contains(&picked) && picked != 100);
     }
 
     #[test]
