@@ -1,5 +1,5 @@
-//! Theme pickers: Telegram's own themes live in Settings, Rustgram's in the
-//! Rustgram menu. Both paint the same preview cards, as does the wallpaper.
+//! Theme pickers: Settings has Telegram's own themes and one Rustgram card, the
+//! Rustgram menu has every theme that is not Telegram's. Both paint the same preview cards, as does the wallpaper.
 
 use super::*;
 use crate::theme::Theme;
@@ -337,29 +337,43 @@ impl CacheChat {
         }
     }
 
-    /// Settings → Chat Settings: only the themes that come from Telegram.
+    /// Account catalog themes, either Telegram's own or the custom ones we can
+    /// paint. A custom theme without settings is only a `.tdesktop-theme` file.
+    fn account_catalog_cards(&self, official: bool) -> (Vec<String>, Vec<(String, bool, Vec<Theme>)>) {
+        let current = self.account_telegram_theme_id.as_ref().filter(|_| !self.follow_omarchy);
+        self.telegram_themes.iter()
+            .filter(|theme| !theme.for_chat && theme.is_official() == official && (official || !theme.settings.is_empty()))
+            .map(|shared| {
+                let label = if shared.title.is_empty() { shared.emoticon.clone() } else { shared.title.clone() };
+                (shared.id.clone(), (label, current == Some(&shared.id), vec![self.catalog_preview(shared)]))
+            })
+            .unzip()
+    }
+
+    /// The Rustgram palette `choose_theme` would apply, keeping light/dark.
+    fn native_preview(&self) -> Theme {
+        let night = self.follow_system_theme.then_some(self.system_theme_mode).flatten().unwrap_or(self.night_mode);
+        let theme = crate::theme::resolve_theme(night, self.visual_v2);
+        if self.high_contrast { crate::theme::high_contrast(theme) } else { theme }
+    }
+
+    /// Settings → Chat Settings: Rustgram's native theme and Telegram's own.
     pub(super) fn telegram_theme_settings(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let account: Vec<_> = self.telegram_themes.iter().filter(|theme| !theme.for_chat).cloned().collect();
-        let current = self.account_telegram_theme_id.clone().filter(|_| !self.follow_omarchy);
-        let note = if current.is_none() {
-            self.theme_text("A Rustgram theme is active. Choosing one here replaces it.")
-        } else {
-            self.theme_text("To go back to the Rustgram themes, open Rustgram → Themes.")
-        };
-        section_title(ui, self.theme_text("Telegram themes"), note);
-        let builtin = current.as_deref() == Some(TELEGRAM_BUILTIN);
+        section_title(ui, self.theme_text("Theme"), String::new());
+        let native = !self.follow_omarchy && self.account_telegram_theme_id.is_none();
+        let builtin = !self.follow_omarchy && self.account_telegram_theme_id.as_deref() == Some(TELEGRAM_BUILTIN);
         let night = crate::theme::night(ctx);
         let mut cards = vec![
+            ("Rustgram".to_owned(), native, vec![self.native_preview()]),
             (self.theme_text("Telegram light"), builtin && !night, vec![crate::telegram_palettes::resolve(false, self.visual_v2)]),
             (self.theme_text("Telegram dark"), builtin && night, vec![crate::telegram_palettes::resolve(true, self.visual_v2)]),
         ];
-        cards.extend(account.iter().map(|shared| {
-            let label = if shared.title.is_empty() { shared.emoticon.clone() } else { shared.title.clone() };
-            (label, current.as_ref() == Some(&shared.id), vec![self.catalog_preview(shared)])
-        }));
+        let (official, official_cards) = self.account_catalog_cards(true);
+        cards.extend(official_cards);
         match theme_cards(ui, cards) {
-            Some(index @ (0 | 1)) => self.choose_theme(ctx, Some(TELEGRAM_BUILTIN), Some(index == 1)),
-            Some(index) => self.choose_theme(ctx, Some(&account[index - 2].id), Some(self.night_mode)),
+            Some(0) => self.choose_theme(ctx, None, (!self.follow_system_theme).then_some(self.night_mode)),
+            Some(index @ (1 | 2)) => self.choose_theme(ctx, Some(TELEGRAM_BUILTIN), Some(index == 2)),
+            Some(index) => self.choose_theme(ctx, Some(&official[index - 3]), Some(self.night_mode)),
             None => {}
         }
         self.theme_catalog_status(ui);
@@ -379,7 +393,7 @@ impl CacheChat {
         }
     }
 
-    /// Rustgram → Themes: the client's own themes and local-only overrides.
+    /// Rustgram → Themes: every theme that is not Telegram's, and local-only overrides.
     pub(super) fn rustgram_theme_settings(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         section_title(ui, self.theme_text("Theme"), String::new());
         let v2 = self.visual_v2;
@@ -397,7 +411,14 @@ impl CacheChat {
             });
             cards.push(("Omarchy".to_owned(), self.follow_omarchy, vec![preview]));
         }
+        let first_custom = cards.len();
+        let (custom, custom_cards) = self.account_catalog_cards(false);
+        cards.extend(custom_cards);
+        let telegram = self.account_telegram_theme_id.as_ref().is_some_and(|id| {
+            id == TELEGRAM_BUILTIN || self.telegram_themes.iter().any(|theme| &theme.id == id && theme.is_official())
+        });
         match theme_cards(ui, cards) {
+            Some(index) if index >= first_custom => self.choose_theme(ctx, Some(&custom[index - first_custom]), Some(self.night_mode)),
             Some(index @ (0..=2)) => self.choose_theme(ctx, None, [Some(true), Some(false), None][index]),
             Some(_) => {
                 self.set_follow_omarchy(ctx, true);
@@ -407,9 +428,10 @@ impl CacheChat {
         }
         if self.follow_omarchy {
             ui.weak(self.theme_text("Follows your desktop colors, including light and dark."));
-        } else if !own {
+        } else if telegram {
             ui.weak(self.theme_text("A Telegram theme is active. Choosing one here replaces it."));
         }
+        self.theme_catalog_status(ui);
 
         ui.add_space(6.0);
         ui.separator();
@@ -572,33 +594,158 @@ mod tests {
         assert!(crate::theme::INTERFACE_SCALES.contains(&picked) && picked != 100);
     }
 
+    fn catalog() -> Vec<rustgram_core::themes::SharedTelegramTheme> {
+        let theme = |slug: &str, title: &str, emoticon: &str, painted: bool| rustgram_core::themes::SharedTelegramTheme {
+            id: format!("account:{slug}"), title: title.into(), slug: slug.into(), for_chat: false, emoticon: emoticon.into(),
+            settings: painted.then(|| rustgram_core::themes::TelegramThemeSettings {
+                dark: true, accent: 0x336699, outbox_accent: Some(0x225588), message_colors: vec![0x225588],
+            }).into_iter().collect(),
+        };
+        vec![theme("official", "Official", "🌙", true), theme("custom", "Custom", "", true), theme("file", "File only", "", false)]
+    }
+
+    /// Draws one theme page, optionally clicks a card, and returns the text
+    /// that was on screen before the click.
+    fn page(ctx: &egui::Context, app: &mut CacheChat, rustgram: bool, click: Option<&str>) -> Vec<(Rect, String)> {
+        app.open_settings_menu(rustgram);
+        app.settings_home = false;
+        app.settings_extra_page = rustgram.then_some(("themes", "Themes"));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(390.0, 900.0));
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.settings_window(ui.ctx()));
+            out.textures_delta.clear();
+            out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some((Rect::from_min_size(t.pos, t.galley.size()), t.galley.text().to_owned())),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        for _ in 0..2 { frame(vec![]); }
+        let texts = frame(vec![]);
+        if let Some(label) = click {
+            let pos = card_text(&texts, label).center() - vec2(0.0, 30.0);
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+        }
+        texts
+    }
+
+    /// The last match: a page title above the cards may share the label.
+    fn card_text(texts: &[(Rect, String)], label: &str) -> Rect {
+        texts.iter().rev().find(|(_, text)| text == label).unwrap_or_else(|| panic!("no {label} card in {texts:?}")).0
+    }
+
     #[test]
     fn theme_pages_fit_and_offer_only_their_own_themes() {
         for v2 in [false, true] {
             let ctx = egui::Context::default();
             let mut app = omarchy_app(&ctx);
+            app.telegram_themes = catalog();
             app.set_visual_v2(&ctx, v2);
             app.language = "pt-BR".into();
             for rustgram in [false, true] {
-                app.open_settings_menu(rustgram);
-                app.settings_home = false;
-                app.settings_extra_page = rustgram.then_some(("themes", "Themes"));
-                let screen = Rect::from_min_size(Pos2::ZERO, vec2(390.0, 700.0));
-                let mut texts = Vec::new();
-                for _ in 0..3 {
-                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.settings_window(ui.ctx()));
-                    texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
-                        egui::Shape::Text(t) => Some((t.pos.x + t.galley.size().x, t.galley.text().to_owned())),
-                        _ => None,
-                    }).collect();
-                    out.textures_delta.clear();
+                let texts = page(&ctx, &mut app, rustgram, None);
+                let has = |label: &str| texts.iter().any(|(rect, text)| text == label && rect.right() < 390.0);
+                for label in ["Rustgram escuro", "Rustgram claro", "Rustgram sistema", "Omarchy", "Custom"] {
+                    assert_eq!(has(label), rustgram, "{label} v2={v2} rustgram={rustgram}");
                 }
-                let has = |label: &str| texts.iter().any(|(right, text)| text == label && *right < screen.right());
-                assert_eq!(has("Omarchy"), rustgram, "v2={v2}");
-                assert_eq!(has("Rustgram claro"), rustgram, "v2={v2}");
-                assert_eq!(has("Telegram claro"), !rustgram, "v2={v2}");
-                assert!(!texts.iter().any(|(_, text)| text == "Seguir Omarchy"));
+                for label in ["Telegram claro", "Telegram escuro", "Official"] {
+                    assert_eq!(has(label), !rustgram, "{label} v2={v2} rustgram={rustgram}");
+                }
+                assert!(!has("File only"), "a theme we cannot paint is not offered");
+                if !rustgram {
+                    let order: Vec<_> = ["Rustgram", "Telegram claro", "Telegram escuro", "Official"].map(|label| card_text(&texts, label)).into();
+                    assert!(order.windows(2).all(|pair| (pair[0].top(), pair[0].left()) < (pair[1].top(), pair[1].left())), "{order:?}");
+                }
+                assert!(!has("Seguir Omarchy"));
             }
+        }
+    }
+
+    /// Labels of the selected cards of both pages, read from what is drawn:
+    /// only a selected card paints its label in the accent color.
+    fn selected(ctx: &egui::Context, app: &mut CacheChat) -> [Vec<String>; 2] {
+        [false, true].map(|rustgram| {
+            let mut found = Vec::new();
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(390.0, 900.0))), ..Default::default() }, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        if rustgram { app.rustgram_theme_settings(ui, ctx) } else { app.telegram_theme_settings(ui, ctx) }
+                    });
+                });
+                out.textures_delta.clear();
+                let accent = crate::theme::current(ctx).colors.window_active_text_fg;
+                found = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.job.sections.first().is_some_and(|section| section.format.color == accent) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                }).collect();
+            }
+            found
+        })
+    }
+
+    #[test]
+    fn the_active_theme_is_selected_only_where_it_is_listed() {
+        for v2 in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = omarchy_app(&ctx);
+            app.set_visual_v2(&ctx, v2);
+            app.language = "pt-BR".into();
+            app.peer = None; // Leaves out the cards of the open conversation.
+            assert_eq!(selected(&ctx, &mut app), [vec!["Rustgram"], vec!["Rustgram escuro"]], "default profile");
+
+            // A saved custom theme, before and after the catalog arrives.
+            app.choose_theme(&ctx, Some("account:custom"), Some(true));
+            assert_eq!(selected(&ctx, &mut app), [Vec::<String>::new(), vec![]]);
+            app.telegram_themes = catalog();
+            app.restore_manual_theme(&ctx);
+            assert_eq!(selected(&ctx, &mut app), [vec![], vec!["Custom"]]);
+
+            app.choose_theme(&ctx, Some("account:official"), Some(true));
+            assert_eq!(selected(&ctx, &mut app), [vec!["Official"], vec![]]);
+
+            // A theme we no longer list leaves both pages usable.
+            app.choose_theme(&ctx, Some("account:file"), Some(true));
+            assert_eq!(selected(&ctx, &mut app), [Vec::<String>::new(), vec![]]);
+            page(&ctx, &mut app, true, Some("Custom"));
+            assert_eq!(app.account_telegram_theme_id.as_deref(), Some("account:custom"));
+            page(&ctx, &mut app, false, Some("Official"));
+            assert_eq!(app.account_telegram_theme_id.as_deref(), Some("account:official"));
+
+            app.set_follow_omarchy(&ctx, true);
+            assert_eq!(selected(&ctx, &mut app), [vec![], vec!["Omarchy"]]);
+        }
+    }
+
+    #[test]
+    fn the_rustgram_card_keeps_light_dark_and_system() {
+        for v2 in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = omarchy_app(&ctx);
+            app.set_visual_v2(&ctx, v2);
+            for night in [false, true] {
+                app.choose_theme(&ctx, Some(TELEGRAM_BUILTIN), Some(night));
+                page(&ctx, &mut app, false, Some("Rustgram"));
+                assert_eq!(app.account_telegram_theme_id, None);
+                assert!(app.night_mode == night && !app.follow_system_theme);
+                assert_eq!(crate::theme::current(&ctx).colors, app.native_preview().colors);
+
+                app.set_follow_omarchy(&ctx, true);
+                page(&ctx, &mut app, false, Some("Rustgram"));
+                assert!(!app.follow_omarchy && app.night_mode == night && !app.follow_system_theme);
+                assert_eq!(crate::theme::current(&ctx).colors, app.native_preview().colors);
+            }
+            app.set_follow_system_theme(&ctx, true);
+            app.set_follow_omarchy(&ctx, true);
+            page(&ctx, &mut app, false, Some("Rustgram"));
+            assert!(!app.follow_omarchy && app.follow_system_theme, "system is kept");
+
+            // After a restart the saved night flag may disagree with the system.
+            app.system_theme_mode = Some(!app.night_mode);
+            app.high_contrast = true;
+            app.restore_manual_theme(&ctx);
+            assert_eq!(crate::theme::current(&ctx).colors, app.native_preview().colors);
         }
     }
 }
