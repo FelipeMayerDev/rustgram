@@ -289,7 +289,7 @@ struct AttachmentJob {
     state: AttachmentJobState,
     /// Parallel to `paths`, like `rows` and `previews`.
     items: Vec<AttachmentItemProgress>,
-    /// Optimistic bubbles; `sync_upload_rows` places them in the open chat.
+    /// Optimistic bubbles; `sync_pending_rows` places them in the open chat.
     rows: Vec<MessageRow>,
     previews: Vec<Option<TextureHandle>>,
 }
@@ -2150,7 +2150,7 @@ fn restore_paused_edit_draft(
 fn latest_outgoing_text(history: &[MessageRow], peer: i64) -> Option<(i32, String, Vec<chats::Entity>)> {
     history
         .iter()
-        .filter(|row| row.peer_id == peer && row.outgoing && row.kind == "text")
+        .filter(|row| row.peer_id == peer && row.outgoing && row.kind == "text" && row.send_state.is_sent())
         .max_by_key(|row| row.id)
         .map(|row| (row.id, row.text.clone(), row.entities.clone()))
 }
@@ -3284,6 +3284,8 @@ pub(crate) enum Request {
     },
     SendAs(i64),
     Send {
+        /// Local id of the `TextSend` that `Update::TextSent` settles.
+        id: u64,
         peer: i64,
         topic: Option<i32>,
         text: String,
@@ -4087,12 +4089,110 @@ fn chat_action_request(c: &ChatActionConfirmation) -> Request {
     }
 }
 
-/// What a refused send was trying to deliver, so the "!" click can retry it
-/// through the same request the composer uses.
-struct FailedSend {
-    text: String,
-    reply: Option<i32>,
+/// The optimistic bubble of a text, like tdesktop's: it carries the clock
+/// until the server names the message in `Update::TextSent`.
+fn pending_text_row(peer: i64, text: &str, reply: Option<i32>) -> MessageRow {
+    MessageRow {
+        // Assigned when `sync_pending_rows` places the bubble.
+        id: 0,
+        peer_id: peer,
+        sender_id: None,
+        sender_name: "Você".into(),
+        sender_photo: None,
+        unread_mention: false,
+        media_unread: false,
+        sender_rank: String::new(),
+        date: Local::now().timestamp(),
+        // The markup markers only become entities on the acknowledged
+        // row, so the optimistic bubble shows the plain text as typed.
+        text: rustgram_core::markup::parse(text).0,
+        kind: "text".into(),
+        sticker_emoji: String::new(),
+        special_media: None,
+        outgoing: true,
+        protected: false,
+        edited: false,
+        send_state: chats::SendState::Pending,
+        image_w: 0,
+        image_h: 0,
+        file_name: String::new(),
+        file_size: 0,
+        playable: false,
+        duration: 0,
+        waveform: Vec::new(),
+        track: String::new(),
+        grouped_id: None,
+        reactions: Vec::new(),
+        reply_to_id: reply,
+        comments: 0,
+        views: 0,
+        forward_from: String::new(),
+        forward_id: 0,
+        entities: Vec::new(),
+        web: None,
+        buttons: Vec::new(),
+        poll: None,
+    }
+}
+
+/// A text on its way out: sending (`row` is `Pending`) or refused (`Failed`,
+/// kept until the "!" click retries it). The composer is already empty, so
+/// this holds the only copy of the text.
+struct TextSend {
+    id: u64,
     topic: Option<i32>,
+    /// Composer markers; `row.text` is the plain text of the bubble.
+    text: String,
+    schedule_date: Option<i32>,
+    send_as_id: Option<i64>,
+    silent: bool,
+    /// The live update showed the real message before the acknowledgement.
+    landed: bool,
+    /// Slow mode deadline this send started, undone if it is refused.
+    slowmode_until: Option<i64>,
+    /// The optimistic bubble, also the owner of peer, reply and state.
+    row: MessageRow,
+}
+
+impl TextSend {
+    fn new(peer: i64, topic: Option<i32>, text: String, reply: Option<i32>, send_as_id: Option<i64>) -> Self {
+        Self {
+            id: next_attachment_job_id(),
+            topic,
+            row: pending_text_row(peer, &text, reply),
+            text,
+            schedule_date: None,
+            send_as_id,
+            silent: false,
+            landed: false,
+            slowmode_until: None,
+        }
+    }
+
+    fn request(&self) -> Request {
+        Request::Send {
+            id: self.id,
+            peer: self.row.peer_id,
+            topic: self.topic,
+            text: self.text.clone(),
+            reply: self.row.reply_to_id,
+            schedule_date: self.schedule_date,
+            send_as_id: self.send_as_id,
+            silent: self.silent,
+        }
+    }
+
+    fn failed(&self) -> bool {
+        self.row.send_state == chats::SendState::Failed
+    }
+
+    /// Whether the bubble belongs in this view. A scheduled message is not in
+    /// the chat yet, so only its refusal shows.
+    fn shown_in(&self, peer: i64, topic: Option<i32>) -> bool {
+        self.row.peer_id == peer
+            && self.topic == topic
+            && (self.failed() || !(self.landed || self.schedule_date.is_some()))
+    }
 }
 
 #[derive(Clone)]
@@ -4356,11 +4456,14 @@ pub(crate) enum Update {
     Event(Vec<UiEvent>),
     VoiceCall(rustgram_core::voice_call::VoiceCallEvent),
     VoiceCallError { call_id: i64, message: String },
+    /// A sticker or GIF; `reply` returns to the composer on failure.
     Sent {
         peer: i64,
-        result: Result<Option<MessageRow>, String>,
+        reply: Option<i32>,
+        result: Result<MessageRow, String>,
     },
-    TopicSent { peer: i64, topic: i32, result: Result<MessageRow, String> },
+    TextSent { id: u64, result: Result<MessageRow, String> },
+    EditSent { peer: i64, id: i32, result: Result<(), String> },
     PollSent {
         peer: i64,
         result: Result<MessageRow, String>,
@@ -9083,6 +9186,7 @@ fn online_worker(
                 let _ = runtime.block_on(forums::mark_topic_read(&telegram, peer, topic, max_id));
             }
             Request::Send {
+                id,
                 peer,
                 topic,
                 text,
@@ -9101,17 +9205,13 @@ fn online_worker(
                         online::send_message(&telegram, peer, &text, reply, schedule_date, send_as_id, silent).await
                     }
                 });
-                if let Some(topic) = topic {
-                    sink.publish(Update::TopicSent { peer, topic, result: result.map_err(live_error) });
-                    continue;
-                }
                 if let Err(error) = &result
                     && error.code == "SLOWMODE_WAIT"
                     && let Some(seconds) = error.wait_seconds
                 {
                     sink.publish(Update::SlowmodeWait { peer, seconds });
                 }
-                sink.publish(Update::Sent { peer, result: result.map(Some).map_err(live_error) });
+                sink.publish(Update::TextSent { id, result: result.map_err(live_error) });
             }
             Request::SendPoll {
                 peer,
@@ -9189,11 +9289,12 @@ fn online_worker(
                     sink.publish(Update::Transcribed { peer, id, result });
                 });
             }
-            Request::Edit { peer, id, text } => sink.publish(Update::Sent {
+            Request::Edit { peer, id, text } => sink.publish(Update::EditSent {
                 peer,
+                id,
                 result: runtime
                     .block_on(actions::edit_message(&telegram, peer, id, &text))
-                    .map(|_| None)
+                    .map(|_| ())
                     .map_err(live_error),
             }),
             Request::Attach {
@@ -9348,9 +9449,8 @@ fn online_worker(
                         false,
                     )
                         .await
-                        .map(Some)
                         .map_err(live_error);
-                    sink.publish(Update::Sent { peer, result });
+                    sink.publish(Update::Sent { peer, reply, result });
                 });
             }
             Request::Delete { peer, ids, operation_id, chat_epoch } => {
@@ -13620,7 +13720,7 @@ impl PickerState {
         send_as_id: Option<i64>,
         sending: &mut Option<i64>,
         peer: i64,
-        composing: Option<(i32, bool)>,
+        composing: &mut Option<(i32, bool)>,
         draft: &mut ComposerDraft,
         refocus_editor: &mut bool,
         emoji_recents: &mut Vec<String>,
@@ -14058,7 +14158,7 @@ impl PickerState {
         send_as_id: Option<i64>,
         sending: &mut Option<i64>,
         peer: i64,
-        composing: Option<(i32, bool)>,
+        composing: &mut Option<(i32, bool)>,
         size: f32,
     ) {
         let enabled = connected
@@ -14215,9 +14315,9 @@ impl PickerState {
         send_as_id: Option<i64>,
         sending: &mut Option<i64>,
         peer: i64,
-        composing: Option<(i32, bool)>,
+        composing: &mut Option<(i32, bool)>,
     ) {
-        let reply = composing.map(|(id, editing)| (!editing).then_some(id)).flatten();
+        let reply = composing.and_then(|(id, editing)| (!editing).then_some(id));
         if request
             .send(Request::SendPickerMedia {
                 peer,
@@ -14229,6 +14329,10 @@ impl PickerState {
         {
             self.sent_tab = Some(tab);
             *sending = Some(peer);
+            // The reply leaves with the message; a refusal brings it back.
+            if reply.is_some() {
+                *composing = None;
+            }
             ui.close();
         }
     }
@@ -14823,9 +14927,11 @@ pub struct CacheChat {
     /// Open chat's unsynced snapshot and when it last changed (debounce).
     draft_pending: Option<(i64, (String, Option<i32>), Instant)>,
     sending: Option<i64>,
-    /// Sends the session refused, kept per peer for the failed "!" retry
-    /// click, as tdesktop keeps failed messages until retried or deleted.
-    failed_sends: HashMap<i64, FailedSend>,
+    /// Texts sending or refused, in send order, across every chat.
+    text_sends: Vec<TextSend>,
+    /// Cloud draft each chat or topic held when its text was sent: an answer
+    /// that still carries it is stale.
+    sent_drafts: HashMap<(i64, Option<i32>), String>,
     poll_composer: Option<PollComposer>,
     /// The drawer's "Novo grupo" wizard, when open.
     group_creator: Option<GroupCreator>,
@@ -14835,7 +14941,6 @@ pub struct CacheChat {
     manage_admins: HashMap<i64, Vec<online::GroupMember>>,
     group_creator_fixture: bool,
     channel_creator_fixture: bool,
-    sending_closed_edit_draft: Option<i64>,
     voice: Option<VoiceDraft>,
     voice_sequence: u64,
     attachments: HashMap<i64, Vec<PathBuf>>,
@@ -16169,9 +16274,9 @@ impl CacheChat {
             topic_draft_acked: HashMap::new(),
             draft_pending: None,
             sending: None,
-            failed_sends: HashMap::new(),
+            text_sends: Vec::new(),
+            sent_drafts: HashMap::new(),
             poll_composer: None,
-            sending_closed_edit_draft: None,
             voice: None,
             voice_sequence: 0,
             attachments: HashMap::new(),
@@ -16513,18 +16618,16 @@ impl CacheChat {
             app.history = history;
             app.history_established = true;
             app.history_latest_id = app.history.last().map(|row| row.id);
-            // The failed message offers the same retry as a real refused send.
-            let text = app.history.last().map(|row| row.text.clone());
-            if let Some(text) = text {
-                app.failed_sends.insert(
-                    peer,
-                    FailedSend {
-                        text,
-                        reply: None,
-                        topic: None,
-                    },
-                );
-            }
+            // The bubbles offer the same retry as a real send.
+            app.text_sends = app
+                .history
+                .iter()
+                .filter(|row| row.send_state.is_transient())
+                .map(|row| TextSend {
+                    row: row.clone(),
+                    ..TextSend::new(peer, None, row.text.clone(), None, None)
+                })
+                .collect();
             app.filter();
             app.more = false;
         } else if reaction_picker_fixture {
@@ -18489,6 +18592,8 @@ impl CacheChat {
             self.layout_stashes.insert(peer, (std::mem::take(&mut self.layout), std::mem::take(&mut self.offsets)));
         }
         let key = (peer, topic);
+        // The topic list may still carry the draft of a text already sent.
+        let cloud = cloud.filter(|cloud| !self.stale_cloud_draft(peer, Some(topic), cloud));
         self.active_topic = Some(ForumTopicContext { peer, id: topic, title, closed });
         if !self.topic_drafts.contains_key(&key) {
             let draft = cloud.clone().unwrap_or_default();
@@ -20665,7 +20770,8 @@ impl CacheChat {
         self.closed_edit_drafts.clear();
         self.paused_edit_drafts.clear();
         self.sending = None;
-        self.sending_closed_edit_draft = None;
+        self.text_sends.clear();
+        self.sent_drafts.clear();
         self.attachments.clear();
         self.attachment_captions.clear();
         self.attachment_options.clear();
@@ -22219,92 +22325,46 @@ impl CacheChat {
                         self.notify(message);
                     }
                 }
-                Update::TopicSent { peer, topic, result } => {
+                Update::TextSent { id, result } => self.finish_text_send(id, result),
+                Update::EditSent { peer, id, result } => {
                     self.sending = None;
-                    let key = (peer, topic);
                     match result {
-                        Ok(row) => {
-                            if let Some(rows) = self.topic_page_stashes.get_mut(&key) { rows.retain(|row| row.send_state.is_sent()); }
-                            if self.active_topic.as_ref().is_some_and(|active| active.peer == peer && active.id == topic) {
-                                self.clear_transient_sends(peer);
-                                self.composing = None;
-                                self.draft_sent(peer);
-                                self.upsert(row);
+                        // Only the edit that was saved closes: another one, or
+                        // a reply, may have been picked since.
+                        Ok(()) => {
+                            if self.paused_edit_drafts.get(&peer).is_some_and(|(paused, _)| *paused == id) {
+                                self.paused_edit_drafts.remove(&peer);
+                            }
+                            if self.peer == Some(peer) {
+                                if self.composing == Some((id, true)) {
+                                    self.composing = None;
+                                }
                                 self.force_latest = true;
-                            } else {
-                                self.topic_drafts.remove(&key);
-                                self.topic_synced_drafts.insert(key, Default::default());
-                                let rows = self.topic_page_stashes.entry(key).or_default();
-                                rows.push(row);
-                                rows.sort_by_key(|message| message.id);
                             }
                         }
-                        Err(error) => {
-                            if self.active_topic.as_ref().is_some_and(|active| active.peer == peer && active.id == topic) {
-                                self.fail_pending_send(peer, Some(topic));
-                            } else if let Some(rows) = self.topic_page_stashes.get_mut(&key)
-                                && let Some(row) = rows.iter_mut().find(|row| row.send_state == chats::SendState::Pending)
-                            {
-                                row.send_state = chats::SendState::Failed;
-                                self.failed_sends.insert(peer, FailedSend { text: row.text.clone(), reply: row.reply_to_id, topic: Some(topic) });
-                            }
-                            self.error = Some(error);
-                        }
+                        Err(error) => self.error = Some(error),
                     }
                 }
-                Update::Sent { peer, result } if self.active_topic.as_ref().is_some_and(|active| active.peer == peer) => {
+                Update::Sent { peer, reply, result } => {
                     self.sending = None;
-                    let rows = self.page_stashes.entry(peer).or_default();
-                    rows.retain(|row| row.send_state.is_sent());
-                    if let Ok(Some(row)) = result { rows.push(row); rows.sort_by_key(|message| message.id); }
-                    self.main_draft_stash.remove(&peer);
-                    self.synced_drafts.insert(peer, Default::default());
-                }
-                Update::Sent { peer, result } => {
-                    self.sending = None;
-                    let closed_edit_draft = self.sending_closed_edit_draft.take() == Some(peer);
+                    let tab = self.picker.sent_tab.take();
                     match result {
                         Ok(row) => {
-                            if let Some(tab) = self.picker.sent_tab.take() {
+                            if let Some(tab) = tab {
                                 self.picker.loaded.remove(&tab);
                                 if tab == PickerTab::Stickers {
                                     self.picker.sticker_sets = None;
                                 }
                             }
-                            // The optimistic row leaves once the server named
-                            // the message; the acknowledged row replaces it.
-                            self.clear_transient_sends(peer);
-                            if let Some(row) = &row {
-                                self.advance_sent_dialog(row);
-                            }
-                            if row.is_some() {
-                                if let Some(seconds) = self
-                                    .peer_info
-                                    .get(&peer)
-                                    .and_then(|info| info.slowmode_seconds)
-                                {
-                                    self.slowmode_until.insert(
-                                        peer,
-                                        crate::stories_viewer::now_secs() + i64::from(seconds),
-                                    );
-                                }
-                                if closed_edit_draft {
-                                    self.closed_edit_drafts.remove(&peer);
-                                } else {
-                                    self.drafts.remove(&peer);
-                                }
-                            }
+                            self.advance_sent_dialog(&row);
+                            self.start_slowmode(peer);
                             if self.peer == Some(peer) {
-                                self.composing = None;
-                                if let Some(row) = row {
-                                    self.upsert(row);
-                                }
                                 self.force_latest = true;
                             }
+                            self.place_sent_row(peer, None, row);
                         }
                         Err(error) => {
-                            self.picker.sent_tab = None;
-                            self.fail_pending_send(peer, None);
+                            self.restore_reply(peer, reply);
                             self.error = Some(error);
                         }
                     }
@@ -22377,9 +22437,6 @@ impl CacheChat {
                             if self.peer == Some(peer) {
                                 self.upsert(row);
                                 self.force_latest = true;
-                                if reply.is_some_and(|id| self.composing == Some((id, false))) {
-                                    self.composing = None;
-                                }
                             }
                         }
                         Err(error) => {
@@ -22392,6 +22449,7 @@ impl CacheChat {
                                     };
                                     self.voice = Some(VoiceDraft { peer, sequence, reply, state });
                                 }
+                                self.restore_reply(peer, reply);
                             }
                             self.error = Some(error);
                         }
@@ -22829,73 +22887,156 @@ impl CacheChat {
     #[allow(dead_code)]
     fn dialog_send_state(&self, peer: i64) -> chats::SendState {
         let failed = |job: &AttachmentJob| matches!(job.state, AttachmentJobState::Failed(_));
-        if self.failed_sends.contains_key(&peer)
+        let mut texts = self.text_sends.iter().filter(|send| send.row.peer_id == peer);
+        if texts.clone().any(TextSend::failed)
             || self.attachment_jobs.iter().any(|job| job.peer == peer && failed(job))
         {
             chats::SendState::Failed
-        } else if self.sending == Some(peer) || self.attachment_jobs.iter().any(|job| job.peer == peer) {
+        } else if self.sending == Some(peer)
+            || texts.next().is_some()
+            || self.attachment_jobs.iter().any(|job| job.peer == peer) {
             chats::SendState::Pending
         } else {
             chats::SendState::Sent
         }
     }
 
-    /// Enters an outgoing text message as a pending bubble, like tdesktop's
-    /// optimistic send: the bubble carries the clock until the server names
-    /// the message in `Update::Sent`. Only the composer's immediate send
-    /// does this; voice, stickers and attachments keep their own progress
-    /// UIs.
-    fn begin_pending_send(&mut self, peer: i64, text: String, reply: Option<i32>) {
+    /// Sends a text and shows its pending bubble at once; voice, stickers and
+    /// attachments keep their own progress UIs. False when the request could
+    /// not even be queued, so the caller keeps the text.
+    fn send_text(&mut self, mut send: TextSend) -> bool {
+        if self.request.send(send.request()).is_err() {
+            return false;
+        }
+        if send.schedule_date.is_none() {
+            send.slowmode_until = self.start_slowmode(send.row.peer_id);
+        }
+        self.force_latest |= self.peer == Some(send.row.peer_id);
+        self.text_sends.push(send);
+        self.sync_pending_rows();
+        true
+    }
+
+    /// Enter or the send button: the text and its reply leave the composer
+    /// in this frame, without waiting for the server.
+    fn send_composer_text(&mut self, peer: i64, text: String, reply: Option<i32>, send_as_id: Option<i64>) {
+        let topic = self.active_topic.as_ref().filter(|topic| topic.peer == peer).map(|topic| topic.id);
+        let mut send = TextSend::new(peer, topic, text, reply, send_as_id);
+        send.silent = self.send_silent;
+        if self.send_text(send) {
+            self.send_silent = false;
+            self.clear_sent_composer(peer);
+        } else {
+            self.notify("Não foi possível enviar a mensagem. Tente novamente.");
+        }
+    }
+
+    fn clear_sent_composer(&mut self, peer: i64) {
+        // The field shows a closed edit's text before the chat's own draft.
+        if self.closed_edit_drafts.remove(&peer).is_none() {
+            self.drafts.remove(&peer);
+        }
+        self.composing = None;
+        self.composer_focus_pending = true;
+        self.draft_sent(peer);
+    }
+
+    /// Settles one send by its local id. The composer is not touched: it may
+    /// already hold the next message.
+    fn finish_text_send(&mut self, id: u64, result: Result<MessageRow, String>) {
+        // Unknown sends were cleared by a lock, logout or account switch.
+        let Some(index) = self.text_sends.iter().position(|send| send.id == id) else {
+            return;
+        };
+        match result {
+            Ok(row) => {
+                let send = self.text_sends.remove(index);
+                let peer = send.row.peer_id;
+                if send.topic.is_none() {
+                    self.advance_sent_dialog(&row);
+                }
+                if send.schedule_date.is_none() {
+                    self.start_slowmode(peer);
+                }
+                if send.schedule_date.is_none() || self.peer == Some(peer) {
+                    self.place_sent_row(peer, send.topic, row);
+                }
+            }
+            Err(error) => {
+                let send = &mut self.text_sends[index];
+                send.row.send_state = chats::SendState::Failed;
+                let peer = send.row.peer_id;
+                let started = send.slowmode_until.take();
+                if started.is_some() && self.slowmode_until.get(&peer).copied() == started {
+                    self.slowmode_until.remove(&peer);
+                }
+                self.error = Some(error);
+            }
+        }
+        self.sync_pending_rows();
+    }
+
+    /// Puts a confirmed message in its chat or topic, open or stashed.
+    fn place_sent_row(&mut self, peer: i64, topic: Option<i32>, row: MessageRow) {
+        if self.peer == Some(peer) && self.active_topic.as_ref().map(|active| active.id) == topic {
+            // Do not pull a reader back down when a late answer lands.
+            self.force_latest |= self.at_bottom;
+            self.upsert(row);
+        } else if let Some(topic) = topic {
+            let key = (peer, topic);
+            if let Some(rows) = self.topic_page_stashes.get_mut(&key) {
+                merge_cached_rows(rows, vec![row]);
+                self.topic_layout_stashes.remove(&key);
+            }
+        } else if let Some(rows) = self.page_stashes.get_mut(&peer) {
+            merge_cached_rows(rows, vec![row]);
+            self.layout_stashes.remove(&peer);
+        }
+    }
+
+    /// Starts the chat's slow mode countdown, if it has one.
+    fn start_slowmode(&mut self, peer: i64) -> Option<i64> {
+        let seconds = self.peer_info.get(&peer)?.slowmode_seconds?;
+        let until = crate::stories_viewer::now_secs() + i64::from(seconds);
+        self.slowmode_until.insert(peer, until);
+        Some(until)
+    }
+
+    /// A refused sticker, GIF or voice note gives its reply back, unless the
+    /// composer already holds another reply or an edit.
+    fn restore_reply(&mut self, peer: i64, reply: Option<i32>) {
+        let Some(id) = reply else { return };
         if self.peer != Some(peer) {
+            self.pending_replies.entry(peer).or_insert(id);
+        } else if self.active_topic.is_some() {
+            self.main_composing_stash.entry(peer).or_default().get_or_insert((id, false));
+        } else {
+            self.composing.get_or_insert((id, false));
+        }
+    }
+
+    /// The live update can beat the acknowledgement: hide the bubble of the
+    /// oldest matching send, or the message would show twice until then.
+    // ponytail: matched by text; a wrong match only hides a clock until the
+    // send settles. Match by random_id if core ever exposes it.
+    fn mark_landed(&mut self, message: &MessageRow, topic: Option<i32>) {
+        let known = self.history.iter().any(|row| row.id == message.id && row.send_state.is_sent());
+        if known || !message.outgoing {
             return;
         }
-        let row = MessageRow {
-            id: self.history.last().map_or(1, |row| row.id.max(0) + 1),
-            peer_id: peer,
-            sender_id: None,
-            sender_name: "Você".into(),
-            sender_photo: None,
-            unread_mention: false,
-            media_unread: false,
-            sender_rank: String::new(),
-            date: Local::now().timestamp(),
-            // The markup markers only become entities on the acknowledged
-            // row, so the optimistic bubble shows the plain text as typed.
-            text: rustgram_core::markup::parse(&text).0,
-            kind: "text".into(),
-            sticker_emoji: String::new(),
-            special_media: None,
-            outgoing: true,
-            protected: false,
-            edited: false,
-            send_state: chats::SendState::Pending,
-            image_w: 0,
-            image_h: 0,
-            file_name: String::new(),
-            file_size: 0,
-            playable: false,
-            duration: 0,
-            waveform: Vec::new(),
-            track: String::new(),
-            grouped_id: None,
-            reactions: Vec::new(),
-            reply_to_id: reply,
-            comments: 0,
-            views: 0,
-            forward_from: String::new(),
-            forward_id: 0,
-            entities: Vec::new(),
-            web: None,
-            buttons: Vec::new(),
-            poll: None,
-        };
-        self.upsert(row);
+        if let Some(send) = self.text_sends.iter_mut().find(|send| {
+            send.shown_in(message.peer_id, topic)
+                && !send.failed()
+                && send.row.text.trim() == message.text.trim()
+        }) {
+            send.landed = true;
+        }
     }
 
     /// Optimistic bubbles for queued attachments: each photo or video shows
     /// its local preview (downscaled, so the upscale reads as a blur) and a
     /// progress ring until the session confirms the real rows. The ids are
-    /// assigned when `sync_upload_rows` places them.
+    /// assigned when `sync_pending_rows` places them.
     fn pending_attachment_rows(
         &self,
         peer: i64,
@@ -22981,14 +23122,15 @@ impl CacheChat {
         (rows, previews)
     }
 
-    /// Keeps the open chat's upload bubbles equal to its queued jobs, below
-    /// every confirmed message. Chat switches, page merges and real messages
+    /// Keeps the open chat's optimistic bubbles equal to its queued jobs and
+    /// unsettled texts, below every confirmed message. Chat switches, page merges and real messages
     /// taking a made-up id all heal here instead of at each call site.
-    fn sync_upload_rows(&mut self) {
+    fn sync_pending_rows(&mut self) {
         let Some(peer) = self.peer else { return };
         // Topics and detached older windows do not show the main chat's tail.
-        let shown = self.active_topic.is_none() && self.newer_cursor.is_none();
-        let expected: Vec<(&MessageRow, chats::SendState, Option<&TextureHandle>)> = self
+        let topic = self.active_topic.as_ref().map(|active| active.id);
+        let shown = topic.is_none() && self.newer_cursor.is_none();
+        let mut expected: Vec<(&MessageRow, chats::SendState, Option<&TextureHandle>)> = self
             .attachment_jobs
             .iter()
             .filter(|job| shown && job.peer == peer)
@@ -23000,18 +23142,20 @@ impl CacheChat {
                 };
                 job.rows.iter().zip(&job.previews).map(move |(row, preview)| (row, state, preview.as_ref()))
             })
+            .chain(self.text_sends.iter().filter(|send| send.shown_in(peer, topic)).map(|send| (&send.row, send.row.send_state, None)))
             .collect();
+        // ponytail: whole seconds; a file queued right after a text shows above it until sent.
+        expected.sort_by_key(|(row, ..)| row.date);
         let tail = self.history.iter().rposition(|row| row.send_state.is_sent()).map_or(0, |index| index + 1);
-        if !self.history[..tail].iter().any(is_upload_row)
+        if !self.history[..tail].iter().any(|row| row.send_state.is_transient())
             && self.history[tail..]
                 .iter()
-                .filter(|row| is_upload_row(row))
                 .map(|row| (row.id, row.send_state))
                 .eq(expected.iter().map(|(row, state, _)| (row.id, *state)))
         {
             return;
         }
-        self.history.retain(|row| !is_upload_row(row));
+        self.history.retain(|row| row.send_state.is_sent());
         self.pending_previews.clear();
         let first = self.history.last().map_or(1, |row| row.id.max(0) + 1);
         for (id, (row, state, preview)) in (first..).zip(expected) {
@@ -23023,7 +23167,10 @@ impl CacheChat {
                 self.pending_previews.insert((peer, id), preview.clone());
             }
         }
-        let rows = self.attachment_jobs.iter_mut().filter(|job| shown && job.peer == peer).flat_map(|job| &mut job.rows);
+        let uploads = self.attachment_jobs.iter_mut().filter(|job| shown && job.peer == peer).flat_map(|job| &mut job.rows);
+        let texts = self.text_sends.iter_mut().filter(|send| send.shown_in(peer, topic)).map(|send| &mut send.row);
+        let mut rows: Vec<_> = uploads.chain(texts).collect();
+        rows.sort_by_key(|row| row.date);
         for (id, row) in (first..).zip(rows) {
             row.id = id;
         }
@@ -23111,7 +23258,7 @@ impl CacheChat {
             for row in outcome.rows {
                 self.upsert(row);
             }
-            self.sync_upload_rows();
+            self.sync_pending_rows();
         } else if let Some(stash) = self.page_stashes.get_mut(&peer) {
             stash.retain(|row| !is_upload_row(row));
             merge_cached_rows(stash, outcome.rows);
@@ -23261,45 +23408,10 @@ impl CacheChat {
         }
     }
 
-    /// Drops a peer's transient rows and failure entry once the session
-    /// confirms the send (or the chat state resets).
-    fn clear_transient_sends(&mut self, peer: i64) {
-        self.failed_sends.remove(&peer);
-        if self.peer != Some(peer) {
-            return;
-        }
-        let before = self.history.len();
-        self.history
-            .retain(|row| row.peer_id != peer || !row.send_state.is_transient() || is_upload_row(row));
-        if self.history.len() != before {
-            self.layout.clear();
-        }
-    }
-
-    /// A send was refused: its pending bubble becomes the failed "!" and the
-    /// text is kept for the retry click. Without a pending bubble (the chat
-    /// was switched away mid-send) there is nothing to mark.
-    fn fail_pending_send(&mut self, peer: i64, topic: Option<i32>) {
-        let failed = self
-            .history
-            .iter_mut()
-            .find(|row| row.peer_id == peer && row.send_state == chats::SendState::Pending && !is_upload_row(row))
-            .map(|row| {
-                row.send_state = chats::SendState::Failed;
-                (row.text.clone(), row.reply_to_id)
-            });
-        if let Some((text, reply)) = failed {
-            self.layout.clear();
-            self.failed_sends
-                .entry(peer)
-                .or_insert(FailedSend { text, reply, topic });
-        }
-    }
-
-    /// The failed "!" click: retries the send through the same request the
-    /// composer uses, turning the bubble back into the pending clock. If the
-    /// request cannot be issued the bubble stays failed and a toast explains.
-    fn retry_failed_send(&mut self, peer: i64) {
+    /// The failed "!" click: sends the same text and reply again, turning the
+    /// bubble back into the pending clock. If the request cannot be issued the
+    /// bubble stays failed and a toast explains.
+    fn retry_failed_send(&mut self, (peer, row_id): MediaKey) {
         if !self
             .dialogs
             .iter()
@@ -23308,48 +23420,29 @@ impl CacheChat {
             self.notify("O envio de texto está restrito nesta conversa.");
             return;
         }
-        let Some(send) = self.failed_sends.remove(&peer) else {
+        let topic = self.active_topic.as_ref().map(|active| active.id);
+        let Some(index) = self
+            .text_sends
+            .iter()
+            .position(|send| send.failed() && send.row.id == row_id && send.shown_in(peer, topic))
+        else {
             return;
         };
-        let active_topic = self.active_topic.as_ref().filter(|topic| topic.peer == peer).map(|topic| topic.id);
-        if send.topic != active_topic {
-            self.failed_sends.insert(peer, send);
-            self.notify("Volte ao tópico original para repetir esta mensagem.");
+        let scheduled = self.text_sends[index].schedule_date.is_some();
+        if !scheduled && let Some(left) = self.slowmode_left(peer) {
+            self.notify(format!("Modo lento: aguarde {}.", slowmode_label(left)));
             return;
         }
-        if let Some(row) = self
-            .history
-            .iter_mut()
-            .find(|row| row.peer_id == peer && row.send_state == chats::SendState::Failed && !is_upload_row(row))
-        {
-            row.send_state = chats::SendState::Pending;
-            self.layout.clear();
-        }
-        // The request consumes the text; the retry keeps its copy in case the
-        // request cannot be issued at all.
-        let dispatch = self.request.send(Request::Send {
-            peer,
-            topic: send.topic,
-            text: send.text.clone(),
-            reply: send.reply,
-            schedule_date: None,
-            send_as_id: None,
-            silent: false,
-        });
-        if dispatch.is_ok() {
-            self.sending = Some(peer);
-        } else {
-            if let Some(row) = self
-                .history
-                .iter_mut()
-                .find(|row| row.peer_id == peer && row.send_state == chats::SendState::Pending && !is_upload_row(row))
-            {
-                row.send_state = chats::SendState::Failed;
-                self.layout.clear();
-            }
-            self.failed_sends.insert(peer, send);
+        if self.request.send(self.text_sends[index].request()).is_err() {
             self.notify("Não foi possível enviar a mensagem. Tente novamente.");
+            return;
         }
+        let slowmode_until = if scheduled { None } else { self.start_slowmode(peer) };
+        let send = &mut self.text_sends[index];
+        send.row.send_state = chats::SendState::Pending;
+        send.landed = false;
+        send.slowmode_until = slowmode_until;
+        self.sync_pending_rows();
     }
 
     /// Dialog rows loaded from the cache carry no user status; ask for it once per open chat.
@@ -23467,6 +23560,7 @@ impl CacheChat {
                         let _ = self.request.send(Request::MarkTopicRead { peer: peer_id, topic: topic_id, max_id: message.id });
                     }
                     if self.at_bottom { self.force_latest = true; }
+                    self.mark_landed(&message, Some(topic_id));
                     self.upsert(message);
                 } else {
                     let rows = self.topic_page_stashes.entry((peer_id, topic_id)).or_default();
@@ -23513,6 +23607,7 @@ impl CacheChat {
                         rows.sort_by_key(|row| row.id);
                     }
                 } else if !self.newer_cursor.is_some_and(|cursor| message_id > cursor) {
+                    self.mark_landed(&message, None);
                     self.upsert(message);
                 }
             }
@@ -24934,6 +25029,9 @@ impl CacheChat {
         let state = if result.is_ok() {
             self.sending = Some(peer);
             self.send_silent = false;
+            if reply.is_some_and(|id| self.composing == Some((id, false))) {
+                self.composing = None;
+            }
             VoiceState::Sending(preview)
         } else {
             self.error = Some("Não foi possível enviar a mensagem de voz.".into());
@@ -25432,7 +25530,6 @@ impl CacheChat {
         }
         let editing = editing || shortcut_edit_started;
         let slowmode_left = (!editing).then(|| self.slowmode_left(peer)).flatten();
-        let using_closed_edit_draft = !editing && self.closed_edit_drafts.contains_key(&peer);
         if matches!(autocomplete_key, Some(3)) {
             self.autocomplete_index = (self.autocomplete_index + 1) % suggestions_before.len();
         } else if matches!(autocomplete_key, Some(4)) {
@@ -26262,7 +26359,7 @@ impl CacheChat {
                         send_as_id,
                         &mut self.sending,
                         peer,
-                        self.composing,
+                        &mut self.composing,
                         draft,
                         &mut refocus_editor,
                         &mut self.emoji_recents,
@@ -26340,38 +26437,18 @@ impl CacheChat {
                 // Toolbar entities and input replacements ride the wire as
                 // typing markers; the core parser turns them into entities.
                 let wire_text = draft.markdown_text();
-                let mut immediate_send = None;
-                let request = match self.composing {
-                    Some((id, true)) => Request::Edit {
-                        peer,
-                        id,
-                        text: wire_text,
-                    },
-                    reply => {
-                        let reply = reply.map(|(id, _)| id);
-                        immediate_send = Some((wire_text.clone(), reply));
-                        Request::Send {
-                            peer,
-                            topic: self.active_topic.as_ref().filter(|topic| topic.peer == peer).map(|topic| topic.id),
-                            text: wire_text,
-                            reply,
-                            schedule_date: None,
-                            send_as_id,
-                            silent: self.send_silent,
-                        }
+                if let Some((id, true)) = self.composing {
+                    // An edit keeps its text until the server confirms it.
+                    if self.request.send(Request::Edit { peer, id, text: wire_text }).is_ok() {
+                        self.sending = Some(peer);
+                        self.send_silent = false;
+                        // Keep the composer keyboard-focused after sending, like
+                        // tdesktop: one-shot refocus on the next frame.
+                        self.composer_focus_pending = true;
                     }
-                };
-                if self.request.send(request).is_ok() {
-                    self.sending = Some(peer);
-                    self.send_silent = false;
-                    self.sending_closed_edit_draft = using_closed_edit_draft.then_some(peer);
-                    // Keep the composer keyboard-focused after sending, like
-                    // tdesktop: one-shot refocus on the next frame.
-                    self.composer_focus_pending = true;
-                    // The immediate text send enters as a pending bubble with
-                    // the clock until the session confirms it. Call after the
-                    // composer closure: it still holds the draft borrow.
-                    pending_send = immediate_send;
+                } else {
+                    // Sent after the closure, which holds the draft borrow.
+                    pending_send = Some((wire_text, self.composing.map(|(id, _)| id)));
                 }
             }
             if schedule_clicked {
@@ -26399,17 +26476,8 @@ impl CacheChat {
         if attachment_queue_full {
             self.notify(format!("A fila aceita até {MAX_ATTACHMENT_FILES} arquivos."));
         }
-        if pending_send.is_some() {
-            // The message left the composer; Telegram clears the input so the
-            // next message starts empty.
-            if let Some(draft) = self.drafts.get_mut(&peer) {
-                draft.text.clear();
-                draft.selection = (0, 0);
-            }
-            self.draft_sent(peer);
-        }
         if let Some((text, reply)) = pending_send {
-            self.begin_pending_send(peer, text, reply);
+            self.send_composer_text(peer, text, reply, send_as_id);
         }
         if let Some(gesture) = begin_voice {
             self.start_voice(peer, gesture);
@@ -26803,7 +26871,6 @@ impl CacheChat {
         }
         let editing = editing || shortcut_edit_started;
         let slowmode_left = (!editing).then(|| self.slowmode_left(peer)).flatten();
-        let using_closed_edit_draft = !editing && self.closed_edit_drafts.contains_key(&peer);
         if matches!(autocomplete_key, Some(3)) {
             self.autocomplete_index = (self.autocomplete_index + 1) % suggestions_before.len();
         } else if matches!(autocomplete_key, Some(4)) {
@@ -27184,7 +27251,7 @@ impl CacheChat {
                     send_as_id,
                     &mut self.sending,
                     peer,
-                    self.composing,
+                    &mut self.composing,
                     draft,
                     &mut refocus_editor,
                     &mut self.emoji_recents,
@@ -27662,33 +27729,18 @@ impl CacheChat {
         };
         if clicked {
             let wire_text = draft.markdown_text();
-            let mut immediate_send = None;
-            let request = match self.composing {
-                Some((id, true)) => Request::Edit {
-                    peer,
-                    id,
-                    text: wire_text,
-                },
-                reply => {
-                    let reply = reply.map(|(id, _)| id);
-                    immediate_send = Some((wire_text.clone(), reply));
-                    Request::Send {
-                        peer,
-                        topic: self.active_topic.as_ref().filter(|topic| topic.peer == peer).map(|topic| topic.id),
-                        text: wire_text,
-                        reply,
-                        schedule_date: None,
-                        send_as_id,
-                        silent: self.send_silent,
-                    }
+            if let Some((id, true)) = self.composing {
+                // An edit keeps its text until the server confirms it.
+                if self.request.send(Request::Edit { peer, id, text: wire_text }).is_ok() {
+                    self.sending = Some(peer);
+                    self.send_silent = false;
+                    // Keep the composer keyboard-focused after sending, like
+                    // tdesktop: one-shot refocus on the next frame.
+                    self.composer_focus_pending = true;
                 }
-            };
-            if self.request.send(request).is_ok() {
-                self.sending = Some(peer);
-                self.send_silent = false;
-                self.sending_closed_edit_draft = using_closed_edit_draft.then_some(peer);
-                self.composer_focus_pending = true;
-                pending_send = immediate_send;
+            } else {
+                // Sent after the closure, which holds the draft borrow.
+                pending_send = Some((wire_text, self.composing.map(|(id, _)| id)));
             }
         }
         if schedule_clicked {
@@ -27714,17 +27766,8 @@ impl CacheChat {
                 "A fila aceita até {MAX_ATTACHMENT_FILES} arquivos."
             ));
         }
-        if pending_send.is_some() {
-            // The message left the composer; Telegram clears the input so the
-            // next message starts empty.
-            if let Some(draft) = self.drafts.get_mut(&peer) {
-                draft.text.clear();
-                draft.selection = (0, 0);
-            }
-            self.draft_sent(peer);
-        }
         if let Some((text, reply)) = pending_send {
-            self.begin_pending_send(peer, text, reply);
+            self.send_composer_text(peer, text, reply, send_as_id);
         }
         if let Some(gesture) = begin_voice {
             self.start_voice(peer, gesture);
@@ -28205,7 +28248,7 @@ impl CacheChat {
                                 None,
                                 &mut self.sending,
                                 peer,
-                                None,
+                                &mut None,
                                 &mut picker_draft,
                                 &mut refocus,
                                 &mut self.emoji_recents,
@@ -29307,18 +29350,16 @@ impl CacheChat {
                 }
                 schedule.error = Some("Não foi possível reenviar a mensagem.".into());
             } else {
-                let request = Request::Send {
-                    peer: schedule.peer,
-                    topic: None,
-                    text: schedule.text.clone(),
-                    reply: schedule.reply,
-                    schedule_date,
-                    send_as_id: schedule.send_as_id,
-                    silent: false,
-                };
-                if self.request.send(request).is_ok() {
-                    self.sending = Some(schedule.peer);
-                    self.sending_closed_edit_draft = None;
+                let mut send = TextSend::new(
+                    schedule.peer,
+                    None,
+                    schedule.text.clone(),
+                    schedule.reply,
+                    schedule.send_as_id,
+                );
+                send.schedule_date = schedule_date;
+                if self.send_text(send) {
+                    self.clear_sent_composer(schedule.peer);
                     return;
                 }
                 schedule.error = Some("Não foi possível iniciar o envio.".into());
@@ -35084,7 +35125,7 @@ impl CacheChat {
                             send_as_id,
                             &mut self.sending,
                             peer,
-                            self.composing,
+                            &mut self.composing,
                             CELL,
                         );
                     });
@@ -41742,7 +41783,7 @@ impl CacheChat {
         let is_v2 = crate::theme::is_visual_v2(ui.ctx());
         // Reconnecting resumes a queue that was waiting for the session.
         self.pump_attachment_jobs();
-        self.sync_upload_rows();
+        self.sync_pending_rows();
         if self.peer.is_none() {
             self.attachment_queue_strip(ui);
             // Web K and tdesktop show only the wallpaper plus a hint pill, no topbar.
@@ -44189,7 +44230,7 @@ impl CacheChat {
         if let Some(key) = retry_send {
             match self.upload_job(key).map(|job| job.id) {
                 Some(job) => self.retry_attachment_job(job),
-                None => self.retry_failed_send(key.0),
+                None => self.retry_failed_send(key),
             }
         }
     }
@@ -45572,16 +45613,39 @@ impl CacheChat {
     fn draft_sent(&mut self, peer: i64) {
         if let Some(topic) = self.active_topic.as_ref().filter(|topic| topic.peer == peer) {
             let key = (peer, topic.id);
+            let saved = self.topic_draft_inflight.get(&key).map(|(_, snapshot)| snapshot);
+            if let Some((text, _)) = saved.or(self.topic_synced_drafts.get(&key)).filter(|(text, _)| !text.is_empty()) {
+                self.sent_drafts.insert((peer, Some(topic.id)), text.clone());
+            }
             self.topic_drafts.remove(&key);
             self.topic_synced_drafts.insert(key, Default::default());
             self.topic_draft_pending = None;
             return;
         }
-        self.synced_drafts.insert(peer, Default::default());
+        if let Some((text, _)) = self.synced_drafts.insert(peer, Default::default()).filter(|(text, _)| !text.is_empty()) {
+            self.sent_drafts.insert((peer, None), text);
+        }
         self.draft_pending = None;
     }
 
+    /// A cloud draft read before the server cleared it for a sent message:
+    /// any draft while a text is still leaving, then the one it replaced.
+    fn stale_cloud_draft(&mut self, peer: i64, topic: Option<i32>, cloud: &chats::CloudDraft) -> bool {
+        if cloud.text.is_empty() {
+            self.sent_drafts.remove(&(peer, topic));
+            return false;
+        }
+        if self.text_sends.iter().any(|send| send.row.peer_id == peer && send.topic == topic && !send.failed()) {
+            return true;
+        }
+        let incoming = ComposerDraft { text: cloud.text.clone(), entities: cloud.entities.clone(), ..Default::default() };
+        self.sent_drafts
+            .get(&(peer, topic))
+            .is_some_and(|sent| sent.trim() == incoming.markdown_text().trim())
+    }
+
     fn apply_topic_cloud_draft(&mut self, peer: i64, topic: i32, cloud: chats::CloudDraft) {
+        if self.stale_cloud_draft(peer, Some(topic), &cloud) { return; }
         let key = (peer, topic);
         let incoming = ComposerDraft { text: cloud.text, entities: cloud.entities, ..Default::default() };
         let snapshot = (incoming.markdown_text(), if incoming.text.is_empty() { None } else { cloud.reply_to });
@@ -45613,6 +45677,7 @@ impl CacheChat {
 
     /// A cloud draft (dialogs load or another device). Never clobbers what the user is typing.
     fn apply_cloud_draft(&mut self, peer: i64, cloud: chats::CloudDraft) {
+        if self.stale_cloud_draft(peer, None, &cloud) { return; }
         if self.active_topic.as_ref().is_some_and(|topic| topic.peer == peer) {
             let mut current = self.main_draft_stash.get(&peer).cloned().unwrap_or_default();
             let snapshot = (current.markdown_text(), None);
@@ -51975,7 +52040,7 @@ mod tests {
         // A sent message moves its chat up, like a received one.
         let mut sent = super::fixture_message(500, 9, "oi", 100);
         sent.outgoing = true;
-        updates.send(Update::Sent { peer: 500, result: Ok(Some(sent)) }).unwrap();
+        updates.send(Update::Sent { peer: 500, reply: None, result: Ok(sent) }).unwrap();
         app.receive(&ctx);
         assert_eq!(listed(&app), [500, 1, 2]);
 
@@ -52722,15 +52787,398 @@ mod tests {
             assert_eq!(d.draft(), "", "draft cleared after send, v2={visual_v2}");
             // The session has not confirmed yet: another Enter must not resend.
             d.key(egui::Key::Enter, egui::Modifiers::NONE);
-            assert!(d.sends().is_empty(), "no send while one is in flight, v2={visual_v2}");
-            // The editor is disabled while sending; once the send settles the
-            // kept one-shot request returns the keyboard to it.
-            d.app.sending = None;
-            d.frames(3);
-            assert_eq!(d.focused(), editor, "focus back after send, v2={visual_v2}");
+            assert!(d.sends().is_empty(), "nothing left to send, v2={visual_v2}");
+            assert_eq!(d.focused(), editor, "focus stays after send, v2={visual_v2}");
             d.type_text("dois");
             assert_eq!(d.draft(), "dois", "v2={visual_v2}");
         }
+    }
+
+    /// (id, topic, text, reply) of every text request since the last call.
+    fn text_requests(requests: &mpsc::Receiver<Request>) -> Vec<(u64, Option<i32>, String, Option<i32>)> {
+        requests
+            .try_iter()
+            .filter_map(|request| match request {
+                Request::Send { id, topic, text, reply, .. } => Some((id, topic, text, reply)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn bubbles(app: &CacheChat) -> Vec<(String, chats::SendState, Option<i32>)> {
+        app.history
+            .iter()
+            .filter(|row| row.send_state.is_transient())
+            .map(|row| (row.text.clone(), row.send_state, row.reply_to_id))
+            .collect()
+    }
+
+    fn delivered(peer: i64, id: i32, text: &str) -> MessageRow {
+        let mut row = fixture_message(peer, id, text, 1_700_000_000);
+        row.outgoing = true;
+        row
+    }
+
+    fn count_text(app: &CacheChat, text: &str) -> usize {
+        app.history.iter().filter(|row| row.text == text).count()
+    }
+
+    fn no_summary() -> online::PeerSummary {
+        online::PeerSummary { kind: "user".into(), is_group: false, title: String::new(), photo_id: None, verified: false }
+    }
+
+    impl ComposerDriver {
+        fn press(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+            self.frame(vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+            ]);
+        }
+
+        fn send(&mut self, text: &str) -> u64 {
+            self.type_text(text);
+            self.press(egui::Key::Enter, egui::Modifiers::NONE);
+            self.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+            let sent = text_requests(&self.requests);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0].2, text);
+            sent[0].0
+        }
+
+        fn next_id(&self) -> i32 {
+            last_sent_id(&self.app.history).unwrap() + 1
+        }
+
+        fn ready(visual_v2: bool) -> Self {
+            let mut d = Self::new(visual_v2);
+            d.app.send_on_enter = true;
+            d.focus_editor();
+            d
+        }
+    }
+
+    #[test]
+    fn sending_empties_the_composer_in_the_same_frame() {
+        use chats::SendState::Pending;
+        for v2 in [false, true] {
+            for (on_enter, modifiers) in [(true, egui::Modifiers::NONE), (false, egui::Modifiers::CTRL)] {
+                for topic in [None, Some(71)] {
+                    for reply in [None, Some(12)] {
+                        let case = format!("v2={v2} on_enter={on_enter} topic={topic:?} reply={reply:?}");
+                        let mut d = ComposerDriver::new(v2);
+                        d.app.send_on_enter = on_enter;
+                        if let Some(topic) = topic {
+                            d.app.open_topic(topic, "Ajuda".into(), false, None);
+                        }
+                        d.focus_editor();
+                        let editor = d.focused();
+                        d.type_text("oi **você**");
+                        d.app.composing = reply.map(|id| (id, false));
+                        text_requests(&d.requests);
+                        // A single frame: no answer, no settling frames.
+                        d.press(egui::Key::Enter, modifiers);
+                        assert_eq!(d.draft(), "", "{case}");
+                        assert_eq!(d.app.composing, None, "{case}");
+                        assert_eq!(bubbles(&d.app), [("oi você".to_owned(), Pending, reply)], "{case}");
+                        let sent = text_requests(&d.requests);
+                        assert_eq!((sent.len(), sent[0].1, sent[0].3), (1, topic, reply), "{case}");
+                        assert_eq!(sent[0].2, "oi **você**", "{case}");
+                        d.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+                        assert_eq!(d.focused(), editor, "{case}");
+                        d.type_text("já");
+                        assert_eq!(d.draft(), "já", "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quick_sends_settle_their_own_bubbles() {
+        use chats::SendState::{Failed, Pending};
+        for v2 in [false, true] {
+            let mut d = ComposerDriver::ready(v2);
+            let first = d.send("um");
+            d.app.composing = Some((12, false));
+            let second = d.send("dois");
+            let third = d.send("três");
+            assert!(first < second && second < third);
+            let pending = |text: &str, reply| (text.to_owned(), Pending, reply);
+            assert_eq!(bubbles(&d.app), [pending("um", None), pending("dois", Some(12)), pending("três", None)], "v2={v2}");
+
+            // The next message is being written when the answers arrive.
+            d.type_text("rascunho");
+            d.app.composing = Some((11, false));
+            let id = d.next_id();
+            d.app.finish_text_send(first, Ok(delivered(d.peer, id, "um")));
+            d.frames(2);
+            assert_eq!(bubbles(&d.app), [pending("dois", Some(12)), pending("três", None)], "v2={v2}");
+            d.app.finish_text_send(second, Err("FLOOD_WAIT".into()));
+            d.frames(2);
+            let failed = ("dois".to_owned(), Failed, Some(12));
+            assert_eq!(bubbles(&d.app), [failed.clone(), pending("três", None)], "v2={v2}");
+            d.app.finish_text_send(third, Ok(delivered(d.peer, id + 1, "três")));
+            d.frames(2);
+            assert_eq!(bubbles(&d.app), [failed], "v2={v2}");
+            for text in ["um", "dois", "três"] {
+                assert_eq!(count_text(&d.app, text), 1, "{text} v2={v2}");
+            }
+            assert_eq!(d.draft(), "rascunho", "v2={v2}");
+            assert_eq!(d.app.composing, Some((11, false)), "v2={v2}");
+            assert!(text_requests(&d.requests).is_empty(), "nothing is resent on its own, v2={v2}");
+
+            // The retry click carries the text and the reply again.
+            let row = d.app.history.iter().find(|row| row.text == "dois").unwrap().id;
+            d.app.retry_failed_send((d.peer, row));
+            d.app.retry_failed_send((d.peer, row));
+            assert_eq!(text_requests(&d.requests), [(second, None, "dois".to_owned(), Some(12))], "once, v2={v2}");
+            assert_eq!(bubbles(&d.app), [pending("dois", Some(12))], "v2={v2}");
+            d.app.finish_text_send(second, Ok(delivered(d.peer, id + 2, "dois")));
+            assert!(bubbles(&d.app).is_empty() && d.app.text_sends.is_empty(), "v2={v2}");
+        }
+    }
+
+    #[test]
+    fn live_update_before_the_acknowledgement_shows_one_message() {
+        for v2 in [false, true] {
+            let mut d = ComposerDriver::ready(v2);
+            let first = d.send("ok");
+            let second = d.send("ok");
+            let row = delivered(d.peer, d.next_id(), "ok");
+            for _ in 0..2 {
+                d.app.event(UiEvent::Message { message: row.clone(), peer: no_summary() });
+                d.frames(1);
+                assert_eq!(bubbles(&d.app).len(), 1, "one landed, one still leaving, v2={v2}");
+                assert_eq!(count_text(&d.app, "ok"), 2, "v2={v2}");
+            }
+            d.app.finish_text_send(first, Ok(row));
+            d.frames(1);
+            assert_eq!((count_text(&d.app, "ok"), bubbles(&d.app).len()), (2, 1), "v2={v2}");
+            let row = delivered(d.peer, d.next_id(), "ok");
+            d.app.finish_text_send(second, Ok(row.clone()));
+            d.app.event(UiEvent::Message { message: row, peer: no_summary() });
+            d.frames(1);
+            assert_eq!((count_text(&d.app, "ok"), bubbles(&d.app).len()), (2, 0), "v2={v2}");
+        }
+    }
+
+    #[test]
+    fn switching_chat_mid_send_keeps_the_failure_in_its_chat() {
+        for v2 in [false, true] {
+            let mut d = ComposerDriver::ready(v2);
+            let peer = d.peer;
+            d.app.composing = Some((12, false));
+            let lost = d.send("não perca");
+            let fine = d.send("chega");
+            let id = d.next_id();
+            d.app.open(peer + 1);
+            assert!(bubbles(&d.app).is_empty(), "v2={v2}");
+            d.app.drafts.insert(peer + 1, ComposerDraft { text: "outra conversa".into(), ..Default::default() });
+            d.app.finish_text_send(lost, Err("recusada".into()));
+            d.app.finish_text_send(fine, Ok(delivered(peer, id, "chega")));
+            d.frames(2);
+            assert!(bubbles(&d.app).is_empty(), "v2={v2}");
+            assert_eq!(d.app.drafts[&(peer + 1)].text, "outra conversa", "v2={v2}");
+            assert_eq!(d.app.dialog_send_state(peer), chats::SendState::Failed);
+            assert_eq!(d.app.dialog_send_state(peer + 1), chats::SendState::Sent);
+
+            d.app.open(peer);
+            d.frames(2);
+            assert_eq!(bubbles(&d.app), [("não perca".to_owned(), chats::SendState::Failed, Some(12))], "v2={v2}");
+            assert_eq!(count_text(&d.app, "chega"), 1, "v2={v2}");
+            assert_eq!(d.draft(), "", "v2={v2}");
+        }
+    }
+
+    #[test]
+    fn topic_sends_settle_in_their_topic() {
+        for v2 in [false, true] {
+            let mut d = ComposerDriver::ready(v2);
+            let peer = d.peer;
+            d.app.open_topic(71, "Ajuda".into(), false, None);
+            d.app.history = vec![fixture_message(peer, 71, "raiz", 1)];
+            d.app.pending = false;
+            d.frames(1);
+            d.focus_editor();
+            let first = d.send("no tópico");
+            let second = d.send("recusada");
+            d.app.open_topic(82, "Ideias".into(), false, None);
+            assert!(bubbles(&d.app).is_empty(), "v2={v2}");
+            d.frames(1);
+            d.focus_editor();
+            d.type_text("ideia");
+            d.app.finish_text_send(first, Ok(delivered(peer, 90, "no tópico")));
+            d.app.finish_text_send(second, Err("recusada".into()));
+            d.frames(1);
+            assert_eq!(d.draft(), "ideia", "v2={v2}");
+            assert!(bubbles(&d.app).is_empty(), "v2={v2}");
+            // The topic list still carries the draft that was sent.
+            d.app.sent_drafts.insert((peer, Some(71)), "no tópico".into());
+            let old = chats::CloudDraft { text: "no tópico".into(), ..Default::default() };
+            d.app.open_topic(71, "Ajuda".into(), false, Some(old));
+            d.frames(2);
+            assert_eq!(d.draft(), "", "v2={v2}");
+            assert_eq!(count_text(&d.app, "no tópico"), 1, "v2={v2}");
+            assert_eq!(bubbles(&d.app), [("recusada".to_owned(), chats::SendState::Failed, None)], "v2={v2}");
+            d.app.leave_topic();
+            d.frames(1);
+            assert!(bubbles(&d.app).is_empty(), "the main chat never shows it, v2={v2}");
+        }
+    }
+
+    #[test]
+    fn a_send_that_cannot_be_queued_stays_in_the_composer() {
+        for v2 in [false, true] {
+            let mut d = ComposerDriver::ready(v2);
+            d.type_text("fica");
+            d.app.composing = Some((12, false));
+            let (closed, _) = mpsc::channel();
+            d.app.request = closed;
+            d.press(egui::Key::Enter, egui::Modifiers::NONE);
+            assert_eq!(d.draft(), "fica", "v2={v2}");
+            assert_eq!(d.app.composing, Some((12, false)), "v2={v2}");
+            assert!(bubbles(&d.app).is_empty(), "v2={v2}");
+        }
+    }
+
+    #[test]
+    fn a_scheduled_text_shows_a_bubble_only_when_refused() {
+        let mut d = ComposerDriver::ready(true);
+        let mut send = TextSend::new(d.peer, None, "amanhã".into(), Some(12), None);
+        let id = send.id;
+        send.schedule_date = Some(2_000_000_000);
+        assert!(d.app.send_text(send));
+        assert!(bubbles(&d.app).is_empty());
+        d.app.finish_text_send(id, Err("recusada".into()));
+        assert_eq!(bubbles(&d.app), [("amanhã".to_owned(), chats::SendState::Failed, Some(12))]);
+        text_requests(&d.requests);
+        let row = d.app.history.last().unwrap().id;
+        d.app.retry_failed_send((d.peer, row));
+        assert!(
+            d.requests.try_iter().any(|request| matches!(request, Request::Send { schedule_date: Some(2_000_000_000), .. })),
+            "the retry stays scheduled"
+        );
+    }
+
+    #[test]
+    fn slow_mode_starts_with_the_send_and_a_refusal_undoes_it() {
+        for v2 in [false, true] {
+            let mut d = ComposerDriver::ready(v2);
+            let mut info = peer_info_with_online(d.peer, None);
+            info.slowmode_seconds = Some(60);
+            d.app.peer_info.insert(d.peer, info);
+            let first = d.send("um");
+            d.type_text("dois");
+            d.press(egui::Key::Enter, egui::Modifiers::NONE);
+            assert!(text_requests(&d.requests).is_empty(), "too early, v2={v2}");
+            assert_eq!(d.draft(), "dois", "v2={v2}");
+            d.app.finish_text_send(first, Err("offline".into()));
+            assert!(d.app.slowmode_left(d.peer).is_none(), "v2={v2}");
+
+            // A refusal by slow mode itself keeps the server's countdown.
+            let row = d.app.history.last().unwrap().id;
+            d.app.retry_failed_send((d.peer, row));
+            d.app.slowmode_until.insert(d.peer, crate::stories_viewer::now_secs() + 20);
+            d.app.finish_text_send(first, Err("SLOWMODE_WAIT".into()));
+            assert!(d.app.slowmode_left(d.peer).is_some(), "v2={v2}");
+            text_requests(&d.requests);
+            d.app.retry_failed_send((d.peer, row));
+            assert!(text_requests(&d.requests).is_empty(), "the retry waits too, v2={v2}");
+            assert_eq!(bubbles(&d.app).len(), 1, "v2={v2}");
+        }
+    }
+
+    #[test]
+    fn a_sent_cloud_draft_does_not_return_to_the_field() {
+        let mut d = ComposerDriver::ready(true);
+        let draft = |text: &str| chats::CloudDraft { text: text.into(), ..Default::default() };
+        d.type_text("oi");
+        d.app.flush_draft(d.peer);
+        d.type_text("!");
+        d.press(egui::Key::Enter, egui::Modifiers::NONE);
+        let id = text_requests(&d.requests)[0].0;
+        for _ in 0..2 {
+            d.app.event(UiEvent::Draft { peer_id: d.peer, draft: draft("oi") });
+            assert_eq!(d.draft(), "", "stale before and after the answer");
+            let row = delivered(d.peer, d.next_id(), "oi!");
+            d.app.finish_text_send(id, Ok(row));
+        }
+        d.app.event(UiEvent::Draft { peer_id: d.peer, draft: draft("") });
+        d.app.event(UiEvent::Draft { peer_id: d.peer, draft: draft("do celular") });
+        assert_eq!(d.draft(), "do celular");
+    }
+
+    #[test]
+    fn late_edit_and_sticker_answers_respect_the_composer() {
+        let mut d = ComposerDriver::ready(true);
+        let (updates, receiver) = mpsc::channel();
+        d.app.updates = receiver;
+        let peer = d.peer;
+        d.type_text("rascunho");
+        d.app.composing = Some((12, false));
+        updates.send(Update::EditSent { peer, id: 11, result: Ok(()) }).unwrap();
+        let row = delivered(peer, d.next_id(), "sticker");
+        updates.send(Update::Sent { peer, reply: None, result: Ok(row) }).unwrap();
+        d.app.receive(&d.ctx.clone());
+        assert_eq!((d.draft().as_str(), d.app.composing), ("rascunho", Some((12, false))));
+
+        // The edit that was saved closes; a refused one keeps its text.
+        d.app.composing = Some((11, true));
+        d.app.editing_draft.text = "novo".into();
+        updates.send(Update::EditSent { peer, id: 11, result: Err("recusada".into()) }).unwrap();
+        d.app.receive(&d.ctx.clone());
+        assert_eq!((d.app.composing, d.app.editing_draft.text.as_str()), (Some((11, true)), "novo"));
+        updates.send(Update::EditSent { peer, id: 11, result: Ok(()) }).unwrap();
+        d.app.receive(&d.ctx.clone());
+        assert_eq!(d.app.composing, None);
+
+        // The banner leaves with the sticker, the written text stays.
+        d.app.composing = Some((12, false));
+        let sticker = Arc::new(actions::preview_sticker(1, "x"));
+        let app = &mut d.app;
+        let mut output = d.ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.picker.send_tile(ui, &app.request, &sticker, PickerTab::Stickers, None, &mut app.sending, peer, &mut app.composing);
+        });
+        output.textures_delta.clear();
+        assert!(d.requests.try_iter().any(|request| matches!(request, Request::SendPickerMedia { reply: Some(12), .. })));
+        assert_eq!((d.draft().as_str(), d.app.composing), ("rascunho", None));
+
+        // A refused sticker gives its reply back, but never over a newer one.
+        for (current, expected) in [(None, 12), (Some((11, false)), 11)] {
+            d.app.composing = current;
+            updates.send(Update::Sent { peer, reply: Some(12), result: Err("recusado".into()) }).unwrap();
+            d.app.receive(&d.ctx.clone());
+            assert_eq!(d.app.composing, Some((expected, false)));
+        }
+    }
+
+    #[test]
+    fn a_voice_reply_leaves_the_banner_and_returns_when_refused() {
+        let mut d = ComposerDriver::ready(true);
+        let (updates, receiver) = mpsc::channel();
+        d.app.updates = receiver;
+        d.app.composing = Some((12, false));
+        d.app.voice = Some(VoiceDraft {
+            peer: d.peer,
+            sequence: 5,
+            reply: Some(12),
+            state: VoiceState::Preview(VoicePreview {
+                encoded: Some(crate::voice_recording::Encoded {
+                    bytes: vec![1],
+                    duration: Duration::from_secs(1),
+                    waveform: vec![1],
+                }),
+                duration: Duration::from_secs(1),
+                bars: Vec::new(),
+            }),
+        });
+        d.app.send_recorded_voice(d.peer, None);
+        assert!(d.requests.try_iter().any(|request| matches!(request, Request::SendVoice { reply: Some(12), .. })));
+        assert_eq!(d.app.composing, None);
+        updates.send(Update::VoiceSent { peer: d.peer, sequence: 5, result: Err("recusada".into()) }).unwrap();
+        d.app.receive(&d.ctx.clone());
+        assert_eq!(d.app.composing, Some((12, false)));
+        assert!(d.app.voice.as_ref().is_some_and(|voice| voice.reply == Some(12) && matches!(voice.state, VoiceState::Preview(_))));
     }
 
     #[test]
@@ -52777,14 +53225,15 @@ mod tests {
         updates_tx
             .send(Update::Sent {
                 peer,
-                result: Ok(Some(super::fixture_message(peer, 9, "x", 1))),
+                reply: None,
+                result: Ok(super::fixture_message(peer, 9, "x", 1)),
             })
             .unwrap();
         app.receive(&ctx);
         assert!(matches!(app.slowmode_left(peer), Some(59..=60)));
 
         app.slowmode_until.clear();
-        updates_tx.send(Update::Sent { peer, result: Ok(None) }).unwrap();
+        updates_tx.send(Update::EditSent { peer, id: 9, result: Ok(()) }).unwrap();
         app.receive(&ctx);
         assert!(app.slowmode_left(peer).is_none());
     }
@@ -53492,7 +53941,7 @@ mod attachment_caption_tests {
             d.app.updates = receiver;
             let mut row = fixture_message(d.peer, last_sent_id(&d.app.history).unwrap() + 1, "texto", 1_700_000_000);
             row.outgoing = true;
-            updates.send(Update::Sent { peer: d.peer, result: Ok(Some(row.clone())) }).unwrap();
+            updates.send(Update::TextSent { id: d.app.text_sends[0].id, result: Ok(row.clone()) }).unwrap();
             d.app.receive(&d.ctx.clone());
             d.frames(3);
             assert!(d.app.history.iter().any(|shown| shown.id == row.id && shown.text == "texto"), "v2={v2}");
