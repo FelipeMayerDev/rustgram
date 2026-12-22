@@ -22542,6 +22542,14 @@ impl CacheChat {
                     if self.connected && !self.my_account_requested {
                         self.my_account_requested = self.request.send(Request::MyAccount).is_ok();
                     }
+                    // A saved catalog theme can only be painted once the catalog arrives.
+                    if self.connected && !self.telegram_themes_requested
+                        && (!self.chat_telegram_theme_ids.is_empty()
+                            || self.account_telegram_theme_id.as_deref()
+                                .is_some_and(|id| id != theme_settings_ui::TELEGRAM_BUILTIN))
+                    {
+                        self.request_telegram_themes();
+                    }
                     if !self.connected {
                         self.dialogs_loaded = false;
                         self.folders_loaded = false;
@@ -51503,6 +51511,25 @@ mod tests {
         app.telegram_themes.retain(|theme| theme.id != "account:test");
         app.restore_manual_theme(&ctx);
         assert_eq!(crate::theme::current(&ctx).colors.msg_out_bg, crate::theme::DEFAULT_THEME.colors.msg_out_bg);
+    }
+
+    #[test]
+    fn connecting_fetches_the_catalog_only_for_a_saved_catalog_theme() {
+        for (id, expected) in [(None, false), (Some(super::theme_settings_ui::TELEGRAM_BUILTIN), false), (Some("account:test"), true)] {
+            let ctx = egui::Context::default();
+            let mut app = make_visual_v2_test_app(&ctx, true, true);
+            app.live = true;
+            app.chat_telegram_theme_ids.clear();
+            app.account_telegram_theme_id = id.map(str::to_owned);
+            let (request_tx, requests) = mpsc::channel();
+            let (update_tx, updates) = mpsc::channel();
+            app.request = request_tx;
+            app.updates = updates;
+            update_tx.send(super::Update::Connected(Ok(()))).unwrap();
+            app.receive(&ctx);
+            let asked = requests.try_iter().any(|request| matches!(request, Request::FetchTelegramThemes { .. }));
+            assert_eq!(asked, expected, "{id:?}");
+        }
     }
 
     #[test]
