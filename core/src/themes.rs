@@ -25,6 +25,14 @@ pub struct TelegramThemeSettings {
     pub message_colors: Vec<u32>,
 }
 
+impl SharedTelegramTheme {
+    /// Telegram's own themes carry an emoji. Users cannot set one: neither
+    /// `account.createTheme` nor `account.updateTheme` takes an emoticon.
+    pub fn is_official(&self) -> bool {
+        !self.emoticon.is_empty()
+    }
+}
+
 /// Loads account and conversation theme catalogs without changing remote state.
 pub async fn telegram_themes(tg: &Telegram) -> Result<Vec<SharedTelegramTheme>, UiError> {
     let handles = tg.handles().await?;
@@ -114,6 +122,18 @@ mod tests {
             emoticon: emoticon.map(str::to_owned),
             installs_count: None,
         }
+    }
+
+    #[test]
+    fn only_themes_with_an_emoticon_are_official() {
+        let official = |emoticon| telegram_theme(fixture(false, emoticon), false).unwrap().is_official();
+        assert!(official(Some("🌙")));
+        assert!(!official(None));
+        assert!(!official(Some("")));
+        // The title is user-controlled, so it never counts.
+        let mut lookalike = fixture(false, None);
+        lookalike.title = "🌙 Theme".into();
+        assert!(!telegram_theme(lookalike, false).unwrap().is_official());
     }
 
     #[test]
