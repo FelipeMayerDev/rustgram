@@ -1224,6 +1224,54 @@ pub async fn composer_media(tg: &Telegram, stickers: bool) -> Result<Vec<Compose
     }).take(200).collect())
 }
 
+/// The bot behind Telegram's own GIF search.
+const GIF_BOT: &str = "gif";
+
+/// GIFs found online through Telegram's @gif bot (what is popular now when
+/// `query` is empty) and the offset of the next page, empty after the last.
+pub async fn search_gifs(tg: &Telegram, query: &str, offset: &str) -> Result<(Vec<ComposerMedia>, String), UiError> {
+    // Resolving a username is rate limited, so the id is kept.
+    static BOT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let handles = tg.handles().await?;
+    let known = match BOT.get() {
+        Some(id) => chats::resolve_peer(&handles, *id).await.ok(),
+        None => None,
+    };
+    let bot = match known {
+        Some(bot) => bot,
+        // Unknown, or resolved for another account.
+        None => {
+            let id = resolve_username(tg, GIF_BOT).await?.id;
+            let _ = BOT.set(id);
+            chats::resolve_peer(&handles, id).await?
+        }
+    };
+    let tl::enums::messages::BotResults::Results(found) = handles
+        .client
+        .invoke(&tl::functions::messages::GetInlineBotResults {
+            bot: (&bot).into(),
+            peer: tl::enums::InputPeer::Empty,
+            geo_point: None,
+            query: query.to_owned(),
+            offset: offset.to_owned(),
+        })
+        .await?;
+    Ok(gif_results(found))
+}
+
+fn gif_results(found: tl::types::messages::BotResults) -> (Vec<ComposerMedia>, String) {
+    let documents = found
+        .results
+        .into_iter()
+        .filter_map(|result| match result {
+            tl::enums::BotInlineResult::BotInlineMediaResult(result) => result.document,
+            _ => None,
+        })
+        .collect();
+    let gifs = composer_media_documents(documents, &mut std::collections::HashSet::new(), usize::MAX);
+    (gifs, found.next_offset.unwrap_or_default())
+}
+
 /// tdesktop lists every installed pack; this only bounds a pathological
 /// collection.
 const PICKER_STICKER_LIMIT: usize = 3000;
@@ -3712,5 +3760,43 @@ mod upload_cancel_tests {
         reader.read_exact(&mut part).await.unwrap();
         flag.store(true, Ordering::Relaxed);
         assert!(reader.read_exact(&mut part).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod gif_search_tests {
+    use super::*;
+
+    #[test]
+    fn gif_results_keep_each_document_once_with_the_next_page() {
+        let found = |id: i64| {
+            tl::enums::BotInlineResult::BotInlineMediaResult(tl::types::BotInlineMediaResult {
+                id: id.to_string(),
+                r#type: "gif".into(),
+                photo: None,
+                document: Some(preview_sticker(id, "x").raw.into()),
+                title: None,
+                description: None,
+                send_message: tl::types::BotInlineMessageMediaAuto {
+                    invert_media: false,
+                    message: String::new(),
+                    entities: None,
+                    reply_markup: None,
+                }
+                .into(),
+            })
+        };
+        let (gifs, next) = gif_results(tl::types::messages::BotResults {
+            gallery: true,
+            query_id: 1,
+            next_offset: Some("50".into()),
+            switch_pm: None,
+            switch_webview: None,
+            results: vec![found(1), found(2), found(1)],
+            cache_time: 0,
+            users: Vec::new(),
+        });
+        assert_eq!(gifs.iter().map(|gif| gif.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(next, "50");
     }
 }

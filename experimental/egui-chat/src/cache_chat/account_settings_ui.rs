@@ -45,31 +45,6 @@ pub(super) fn birthday_text((day, month, year): (i32, i32, Option<i32>)) -> Stri
     }
 }
 
-/// Center square of an image file, as the JPEG Telegram takes for a profile photo.
-// ponytail: no crop box; add one when the center square is not enough.
-pub(super) fn square_photo(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    use image::ImageDecoder;
-    let read = || -> image::ImageResult<image::DynamicImage> {
-        let mut decoder =
-            image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
-        let orientation = decoder.orientation()?;
-        let mut photo = image::DynamicImage::from_decoder(decoder)?;
-        photo.apply_orientation(orientation);
-        Ok(photo)
-    };
-    let photo = read().map_err(|_| "This file is not an image Rustgram can read.".to_owned())?;
-    let side = photo.width().min(photo.height());
-    let photo = photo.crop_imm((photo.width() - side) / 2, (photo.height() - side) / 2, side, side);
-    // Telegram refuses photos that are too small.
-    let size = side.clamp(320, 1280);
-    let photo = photo.resize_exact(size, size, image::imageops::FilterType::Triangle).into_rgb8();
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
-        .encode_image(&photo)
-        .map_err(|error| error.to_string())?;
-    Ok(jpeg)
-}
-
 impl MyAccountEdit {
     pub(super) fn for_field(field: AccountEditField, profile: &AccountProfile) -> Self {
         Self {
@@ -363,8 +338,20 @@ impl CacheChat {
         let button = Rect::from_center_size(photo.right_bottom() - vec2(16.0, 16.0), vec2(34.0, 34.0));
         let enabled = self.live && self.connected && !self.my_account_fixture && !self.my_account_photo_busy;
         let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+        // The photo opens the viewer; without one there is only the button.
+        if let Some(avatar) = avatar {
+            let view = settings_text("View photos", &self.language);
+            let photos = ui.interact(photo, ui.scope_id().with("account-photos"), egui::Sense::click()).on_hover_text(&view);
+            photos.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &view));
+            if photos.clicked() {
+                self.open_profile_photos(profile.id, profile.name.clone(), Some(avatar.clone()));
+            }
+            if photos.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
         let label = settings_text("Change photo", &self.language);
-        let response = ui.interact(button.union(photo), ui.id().with("account-photo"), sense).on_hover_text(&label);
+        let response = ui.interact(button.expand(2.0), ui.id().with("account-photo"), sense).on_hover_text(&label);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
         let painter = ui.painter();
         painter.circle_filled(button.center(), 19.0, colors.filter_input_inactive_bg);
@@ -378,7 +365,7 @@ impl CacheChat {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if response.clicked() {
-            self.my_account_photo_busy = self.request.send(Request::SetAccountPhoto).is_ok();
+            self.my_account_photo_busy = self.request.send(Request::PickAccountPhoto).is_ok();
         }
         let mut job = egui::text::LayoutJob::simple_singleline(
             profile.name.clone(),
@@ -560,24 +547,5 @@ mod tests {
         birthday.birthday = (5, 3, 1990);
         assert!(matches!(birthday.to_request(), Request::SetAccountBirthday(Some((5, 3, Some(1990))))));
         assert_eq!(parse_birthday(&birthday_text((5, 3, Some(1990)))), Some((5, 3, 1990)));
-    }
-
-    #[test]
-    fn a_profile_photo_is_the_center_square() {
-        // Red, green, blue thirds: only the green middle stays.
-        let wide = image::RgbImage::from_fn(1200, 400, |x, _| image::Rgb(match x / 400 {
-            0 => [255, 0, 0],
-            1 => [0, 255, 0],
-            _ => [0, 0, 255],
-        }));
-        let mut png = Vec::new();
-        image::DynamicImage::from(wide).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-        let photo = image::load_from_memory(&square_photo(&png).unwrap()).unwrap().into_rgb8();
-        assert_eq!(photo.dimensions(), (400, 400));
-        for x in [20, 200, 380] {
-            let [red, green, blue] = photo.get_pixel(x, 200).0;
-            assert!(green > 200 && red < 60 && blue < 60, "{x}: {red} {green} {blue}");
-        }
-        assert!(square_photo(b"not an image").is_err());
     }
 }

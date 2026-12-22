@@ -20,6 +20,7 @@ const MAX_THUMB_SIDE: i32 = 800;
 const STICKER_SIDE: i32 = 512;
 
 /// A downloadable picture: a photo thumbnail, a static sticker or an avatar.
+#[derive(Clone, Debug)]
 pub struct ImageSource {
     pub(crate) location: tl::enums::InputFileLocation,
     pub(crate) dc_id: Option<i32>,
@@ -417,7 +418,7 @@ pub fn full_photo(message: &Message) -> Option<ImageSource> {
     photo_source(photo.raw.photo.as_ref()?, pick_largest)
 }
 
-fn photo_source(
+pub(crate) fn photo_source(
     photo: &tl::enums::Photo,
     pick: fn(&[tl::enums::PhotoSize]) -> Option<(String, i32, i32)>,
 ) -> Option<ImageSource> {
@@ -633,7 +634,7 @@ fn largest_bytes(sizes: &[tl::enums::PhotoSize]) -> u64 {
 }
 
 /// Picks the largest downloadable size, whatever its dimensions.
-fn pick_largest(sizes: &[tl::enums::PhotoSize]) -> Option<(String, i32, i32)> {
+pub(crate) fn pick_largest(sizes: &[tl::enums::PhotoSize]) -> Option<(String, i32, i32)> {
     sizes
         .iter()
         .filter_map(|size| match size {
@@ -646,7 +647,7 @@ fn pick_largest(sizes: &[tl::enums::PhotoSize]) -> Option<(String, i32, i32)> {
 
 /// Picks the largest thumbnail that still fits `MAX_THUMB_SIDE`, or the
 /// smallest one when all are bigger. Returns its type and dimensions.
-fn pick_thumb(sizes: &[tl::enums::PhotoSize]) -> Option<(String, i32, i32)> {
+pub(crate) fn pick_thumb(sizes: &[tl::enums::PhotoSize]) -> Option<(String, i32, i32)> {
     let downloadable = sizes.iter().filter_map(|size| match size {
         tl::enums::PhotoSize::Size(s) => Some((s.r#type.clone(), s.w, s.h)),
         tl::enums::PhotoSize::Progressive(s) => Some((s.r#type.clone(), s.w, s.h)),

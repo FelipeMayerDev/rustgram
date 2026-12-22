@@ -20,6 +20,7 @@ use rustgram_core::{
     forums,
     groups,
     privacy,
+    profile_photos::{self, ProfilePhoto},
     proxy::ProxyConfig,
     tg::{Telegram, UiState},
     updates::{EventSink, NotificationPreferences, UiEvent},
@@ -38,11 +39,15 @@ use account_settings_ui::{AccountEditField, MyAccountEdit};
 mod media_grid;
 #[cfg(test)]
 mod picker_animation_tests;
+mod profile_photos_ui;
+use profile_photos_ui::{CropSquare, PhotoCrop, ProfileViewer};
 mod proxy_settings_ui;
 mod saved_messages_ui;
 mod theme_settings_ui;
 #[cfg(test)]
 mod viewer_photo_tests;
+#[cfg(test)]
+mod profile_gif_tests;
 
 const PAGE_SIZE: usize = 80;
 /// Byte budget for decoded picture textures (RGBA pixels), following
@@ -3538,6 +3543,7 @@ pub(crate) enum Request {
     PickerMedia(PickerTab),
     PickerStickerSets,
     PickerThumbnail(Arc<actions::ComposerMedia>, bool),
+    SearchGifs { query: String, offset: String },
     SendPickerMedia {
         peer: i64,
         reply: Option<i32>,
@@ -3863,7 +3869,14 @@ pub(crate) enum Request {
         username: Option<String>,
     },
     /// Lets the user pick the account's new profile photo and uploads it.
-    SetAccountPhoto,
+    PickAccountPhoto,
+    UploadAccountPhoto { picture: Arc<image::RgbImage>, crop: CropSquare },
+    ProfilePhotos { peer: i64, offset: usize },
+    ProfilePhotoImage { photo: Arc<ProfilePhoto>, full: bool },
+    /// `current` is the account's main photo, the first of the list.
+    DeleteProfilePhoto { peer: i64, photo: Arc<ProfilePhoto>, current: bool },
+    SetCurrentProfilePhoto { peer: i64, photo: Arc<ProfilePhoto> },
+    SaveProfilePhoto(Arc<ProfilePhoto>),
     /// Day, month and optional year; `None` removes the date of birth.
     SetAccountBirthday(Option<(i32, i32, Option<i32>)>),
     EmojiStatuses,
@@ -4656,6 +4669,11 @@ pub(crate) enum Update {
     PickerMedia(PickerTab, Result<Vec<Arc<actions::ComposerMedia>>, String>),
     PickerStickerSets(Result<Vec<PickerStickerSet>, String>),
     PickerThumbnail(i64, Option<ColorImage>),
+    GifsFound {
+        query: String,
+        offset: String,
+        result: Result<(Vec<Arc<actions::ComposerMedia>>, String), String>,
+    },
     PickerAnimation(i64, Vec<ColorImage>),
     CachedDialogs(Vec<DialogRow>),
     /// A further page of the server's list; `done` ends the walk.
@@ -4810,7 +4828,13 @@ pub(crate) enum Update {
     /// Result of saving profile edits in My Account.
     AccountProfileUpdated(Result<actions::UpdatedProfile, String>),
     /// The new photo's id; `None` when the file dialog was cancelled.
-    AccountPhotoSet(Result<Option<i64>, String>),
+    AccountPhotoPicked(Result<Option<image::RgbImage>, String>),
+    AccountPhotoSet(Result<i64, String>),
+    ProfilePhotos { peer: i64, offset: usize, result: Result<(Vec<ProfilePhoto>, usize), String> },
+    ProfilePhotoImage { id: i64, full: bool, image: Option<ColorImage> },
+    /// `front` when the photo now shown is the first of the list.
+    ProfilePhotoChanged { peer: i64, front: bool, result: Result<(), String> },
+    ProfilePhotoSaved(Result<(), String>),
     AccountBirthdaySet(Result<Option<(i32, i32, Option<i32>)>, String>),
     EmojiStatuses(Result<Vec<i64>, String>),
     EmojiStatusSet { previous: Option<i64>, result: Result<(), String> },
@@ -8041,6 +8065,7 @@ fn worker(
                 | Request::PickerMedia(_)
                 | Request::PickerStickerSets
                 | Request::PickerThumbnail(..)
+                | Request::SearchGifs { .. }
                 | Request::SendPickerMedia { .. }
                 | Request::Delete { .. }
                 | Request::DeleteEveryone { .. }
@@ -8090,7 +8115,13 @@ fn worker(
                 | Request::StickerSetUninstall { .. }
                 | Request::MessageStickerSet(_)
                 | Request::UpdateAccountProfile { .. }
-                | Request::SetAccountPhoto
+                | Request::PickAccountPhoto
+                | Request::UploadAccountPhoto { .. }
+                | Request::ProfilePhotos { .. }
+                | Request::ProfilePhotoImage { .. }
+                | Request::DeleteProfilePhoto { .. }
+                | Request::SetCurrentProfilePhoto { .. }
+                | Request::SaveProfilePhoto(_)
                 | Request::SetAccountBirthday(_)
                 | Request::EmojiStatuses
                 | Request::SetEmojiStatus { .. }
@@ -9299,8 +9330,8 @@ fn online_worker(
                     sink.publish(Update::AccountProfileUpdated(result));
                 });
             }
-            Request::SetAccountPhoto => {
-                let (sink, telegram) = (sink.clone(), telegram.clone());
+            Request::PickAccountPhoto => {
+                let sink = sink.clone();
                 runtime.spawn(async move {
                     let file = rfd::AsyncFileDialog::new()
                         .set_title("Selecionar foto")
@@ -9309,18 +9340,82 @@ fn online_worker(
                         .await;
                     let result = match file.map(|file| file.path().to_owned()) {
                         None => Ok(None),
-                        Some(path) => match tokio::task::spawn_blocking(move || {
+                        Some(path) => tokio::task::spawn_blocking(move || {
                             let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-                            account_settings_ui::square_photo(&bytes)
+                            profile_photos_ui::open_photo(&bytes).map(Some)
                         })
                         .await
-                        .unwrap_or_else(|error| Err(error.to_string()))
-                        {
-                            Ok(jpeg) => actions::set_profile_photo(&telegram, jpeg).await.map(Some).map_err(live_error),
-                            Err(error) => Err(error),
-                        },
+                        .unwrap_or_else(|error| Err(error.to_string())),
+                    };
+                    sink.publish(Update::AccountPhotoPicked(result));
+                });
+            }
+            Request::UploadAccountPhoto { picture, crop } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let jpeg = tokio::task::spawn_blocking(move || profile_photos_ui::crop_photo(&picture, crop))
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()));
+                    let result = match jpeg {
+                        Ok(jpeg) => actions::set_profile_photo(&telegram, jpeg).await.map_err(live_error),
+                        Err(error) => Err(error),
                     };
                     sink.publish(Update::AccountPhotoSet(result));
+                });
+            }
+            Request::ProfilePhotos { peer, offset } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = profile_photos::profile_photos(&telegram, peer, offset).await.map_err(live_error);
+                    sink.publish(Update::ProfilePhotos { peer, offset, result });
+                });
+            }
+            Request::ProfilePhotoImage { photo, full } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let image = match profile_photos::profile_photo_file(&telegram, &photo, full).await {
+                        Ok(path) => tokio::task::spawn_blocking(move || {
+                            let fit = if full { FULL_PHOTO_SIDE } else { (160, 160) };
+                            decode_photo(&path, fit, 256 * 1024 * 1024)
+                        })
+                        .await
+                        .ok()
+                        .flatten(),
+                        Err(_) => None,
+                    };
+                    sink.publish(Update::ProfilePhotoImage { id: photo.id, full, image });
+                });
+            }
+            Request::DeleteProfilePhoto { peer, photo, current } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = profile_photos::delete_profile_photo(&telegram, &photo, current).await.map_err(live_error);
+                    sink.publish(Update::ProfilePhotoChanged { peer, front: current, result });
+                });
+            }
+            Request::SetCurrentProfilePhoto { peer, photo } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = profile_photos::set_current_profile_photo(&telegram, &photo).await.map_err(live_error);
+                    sink.publish(Update::ProfilePhotoChanged { peer, front: true, result });
+                });
+            }
+            Request::SaveProfilePhoto(photo) => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let file = rfd::AsyncFileDialog::new()
+                        .set_title("Salvar imagem")
+                        .set_file_name(format!("foto-{}.jpg", photo.id))
+                        .save_file()
+                        .await;
+                    let Some(file) = file else { return };
+                    let result = match profile_photos::profile_photo_file(&telegram, &photo, true).await {
+                        Ok(path) => rustgram_core::vault::read_media(&path)
+                            .map_err(|error| error.to_string())
+                            .and_then(|bytes| std::fs::write(file.path(), bytes).map_err(|error| error.to_string())),
+                        Err(error) => Err(live_error(error)),
+                    };
+                    sink.publish(Update::ProfilePhotoSaved(result));
                 });
             }
             Request::SetAccountBirthday(birthday) => {
@@ -9623,6 +9718,16 @@ fn online_worker(
                         })
                         .map_err(live_error);
                     sink.publish(Update::PickerStickerSets(result));
+                });
+            }
+            Request::SearchGifs { query, offset } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::search_gifs(&telegram, &query, &offset)
+                        .await
+                        .map(|(found, next)| (found.into_iter().map(Arc::new).collect(), next))
+                        .map_err(live_error);
+                    sink.publish(Update::GifsFound { query, offset, result });
                 });
             }
             Request::PickerThumbnail(media, animate) => {
@@ -12687,6 +12792,10 @@ fn settings_text(source: &str, language: &str) -> String {
         "online" => "online",
         "connecting…" => "conectando…",
         "Change photo" => "Alterar foto",
+        "View photos" => "Ver fotos",
+        "Crop photo" => "Recortar foto",
+        "Set photo" => "Definir foto",
+        "Drag to move, use the corners or the wheel to resize." => "Arraste para mover; use os cantos ou a roda do mouse para redimensionar.",
         "Copy name" => "Copiar nome",
         "Copy phone number" => "Copiar número de telefone",
         "Copy username" => "Copiar nome de usuário",
@@ -13944,9 +14053,204 @@ struct PickerState {
     /// Emoji footer click: the section to scroll to.
     emoji_jump: Option<usize>,
     manage_sticker_sets: bool,
+    gifs: GifSearch,
+}
+
+/// The online GIF search behind the picker's field and the composer's `@gif`.
+#[derive(Default)]
+struct GifSearch {
+    /// `None` until the first search.
+    query: Option<String>,
+    typed_at: Option<Instant>,
+    found: Vec<Arc<actions::ComposerMedia>>,
+    /// Where the next page starts; empty after the last one.
+    next: String,
+    pending: bool,
+    error: Option<String>,
+    /// The `@gif` text whose panel Escape closed.
+    dismissed: Option<String>,
+}
+
+/// Typing pause before a GIF search goes out.
+const GIF_SEARCH_DELAY: Duration = Duration::from_millis(400);
+
+impl GifSearch {
+    /// Follows what is typed: a new query waits for the typing to pause, then
+    /// replaces the results.
+    fn follow(&mut self, ctx: &egui::Context, request: &mpsc::Sender<Request>, query: &str) {
+        if self.query.as_deref() != Some(query) {
+            let first = self.query.replace(query.to_owned()).is_none();
+            self.typed_at = Some(if first { Instant::now() - GIF_SEARCH_DELAY } else { Instant::now() });
+            self.pending = true;
+            self.error = None;
+        }
+        let Some(typed_at) = self.typed_at else { return };
+        let left = GIF_SEARCH_DELAY.saturating_sub(typed_at.elapsed());
+        if left.is_zero() {
+            self.typed_at = None;
+            self.ask(request, String::new());
+        } else {
+            ctx.request_repaint_after(left);
+        }
+    }
+
+    fn ask(&mut self, request: &mpsc::Sender<Request>, offset: String) {
+        let query = self.query.clone().unwrap_or_default();
+        self.error = None;
+        self.pending = request.send(Request::SearchGifs { query, offset }).is_ok();
+    }
+
+    fn receive(
+        &mut self,
+        query: String,
+        offset: String,
+        result: Result<(Vec<Arc<actions::ComposerMedia>>, String), String>,
+    ) {
+        // An answer to what was typed before.
+        if self.query.as_deref() != Some(&query) || self.typed_at.is_some() {
+            return;
+        }
+        self.pending = false;
+        match result {
+            Ok((found, next)) => {
+                if offset.is_empty() {
+                    self.found.clear();
+                }
+                let known: HashSet<i64> = self.found.iter().map(|gif| gif.id).collect();
+                let before = self.found.len();
+                self.found.extend(found.into_iter().filter(|gif| !known.contains(&gif.id)));
+                // A page with nothing new would be asked for again and again.
+                self.next = if self.found.len() > before { next } else { String::new() };
+            }
+            Err(error) => {
+                self.next.clear();
+                self.error = Some(error);
+            }
+        }
+    }
+}
+
+/// Keeps Escape and Tab for a panel over the composer. Without this egui takes
+/// the focus away first, and Escape goes on to close the chat.
+fn keep_panel_keys(ctx: &egui::Context, editor: egui::Id) {
+    let keys = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+    ctx.memory_mut(|memory| memory.set_focus_lock_filter(editor, keys));
+}
+
+/// What a draft like `@gif cats` (or `@gifs cats`) searches for.
+fn inline_gif_query(text: &str) -> Option<&str> {
+    let (bot, query) = text.split_once(char::is_whitespace)?;
+    (bot.eq_ignore_ascii_case("@gif") || bot.eq_ignore_ascii_case("@gifs")).then(|| query.trim())
 }
 
 impl PickerState {
+    /// Whether `@gif` in this draft has its panel open over the composer.
+    fn inline_gifs_open(&self, ctx: &egui::Context, text: &str) -> bool {
+        inline_gif_query(text).is_some()
+            && self.gifs.dismissed.as_deref() != Some(text)
+            && !egui::Popup::is_any_open(ctx)
+    }
+
+    /// The panel over the composer with the GIFs `@gif` found; a click sends
+    /// one and clears the draft.
+    #[allow(clippy::too_many_arguments)]
+    fn inline_gifs(
+        &mut self,
+        ui: &Ui,
+        request: &mpsc::Sender<Request>,
+        connected: bool,
+        send_as_id: Option<i64>,
+        sending: &mut Option<i64>,
+        peer: i64,
+        composing: &mut Option<(i32, bool)>,
+        draft: &mut ComposerDraft,
+        field: Rect,
+    ) {
+        if !self.inline_gifs_open(ui.ctx(), &draft.text) {
+            return;
+        }
+        let query = inline_gif_query(&draft.text).unwrap_or_default().to_owned();
+        let colors = crate::theme::current(ui.ctx()).colors;
+        let screen = ui.ctx().content_rect();
+        let size = vec2(420.0_f32.min(screen.width() - 32.0), 300.0_f32.min(field.top() - screen.top() - 32.0));
+        if size.min_elem() < 60.0 {
+            return;
+        }
+        let idle = *sending != Some(peer);
+        egui::Area::new(egui::Id::unique("composer-inline-gifs"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(pos2(field.left(), field.top() - 8.0))
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(colors.window_bg)
+                    .stroke(egui::Stroke::new(1.0, colors.border))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_min_size(size);
+                        ui.set_max_size(size);
+                        self.gif_results(ui, request, &query, connected, send_as_id, sending, peer, composing);
+                    });
+            });
+        if idle && *sending == Some(peer) {
+            *draft = ComposerDraft::default();
+        }
+    }
+
+    /// GIFs found online for `query`, a page at a time.
+    #[allow(clippy::too_many_arguments)]
+    fn gif_results(
+        &mut self,
+        ui: &mut Ui,
+        request: &mpsc::Sender<Request>,
+        query: &str,
+        connected: bool,
+        send_as_id: Option<i64>,
+        sending: &mut Option<i64>,
+        peer: i64,
+        composing: &mut Option<(i32, bool)>,
+    ) {
+        if !connected && !self.fixture_connected {
+            ui.label("Conecte-se para buscar GIFs.");
+            return;
+        }
+        self.gifs.follow(ui.ctx(), request, query);
+        if let Some(error) = self.gifs.error.clone() {
+            ui.label(error);
+            if ui.button("Tentar novamente").clicked() {
+                let offset = self.gifs.next.clone();
+                self.gifs.ask(request, offset);
+            }
+            return;
+        }
+        let found = self.gifs.found.clone();
+        if found.is_empty() {
+            if self.gifs.pending {
+                ui.centered_and_justified(|ui| ui.spinner());
+            } else {
+                ui.label("Nenhum GIF encontrado.");
+            }
+            return;
+        }
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt(("gif-search", query))
+            .max_height(ui.available_height().max(60.0))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.media_tiles(
+                    ui, request, &found, PickerTab::Gifs, connected, send_as_id, sending, peer, composing,
+                    PICKER_TILE_SIZE,
+                );
+            });
+        let below = scroll.content_size.y - scroll.state.offset().y - scroll.inner_rect.height();
+        if below < 300.0 && !self.gifs.pending && !self.gifs.next.is_empty() {
+            let offset = self.gifs.next.clone();
+            self.gifs.ask(request, offset);
+        }
+    }
+
     fn new(ctx: &egui::Context) -> Self {
         Self {
             tab: PickerTab::Emoji,
@@ -13978,6 +14282,7 @@ impl PickerState {
             sticker_jump: None,
             emoji_jump: None,
             manage_sticker_sets: false,
+            gifs: GifSearch::default(),
         }
     }
 
@@ -14038,7 +14343,7 @@ impl PickerState {
         let hint = match self.tab {
             PickerTab::Emoji => "Buscar emoji",
             PickerTab::Stickers => "Buscar stickers",
-            PickerTab::Gifs => "Buscar GIFs salvos",
+            PickerTab::Gifs => "Buscar GIFs",
         };
         let tone_selector = self.tab == PickerTab::Emoji;
         let search_width = ui.available_width() - if tone_selector { 32.0 } else { 0.0 };
@@ -14055,7 +14360,7 @@ impl PickerState {
                         ui.style_mut().visuals.extreme_bg_color = Color32::TRANSPARENT;
                         ui.add_sized(
                             [search_width - 24.0, search_h - 10.0],
-                            egui::TextEdit::singleline(&mut self.query)
+                            egui::TextEdit::singleline(&mut self.query).align(Align2::LEFT_CENTER)
                                 .frame(egui::Frame::NONE)
                                 .hint_text(hint),
                         );
@@ -14070,7 +14375,10 @@ impl PickerState {
                         ui.style_mut().visuals.extreme_bg_color = Color32::TRANSPARENT;
                         ui.add_sized(
                             [search_width - 16.0, 29.0],
-                            egui::TextEdit::singleline(&mut self.query).hint_text(hint),
+                            egui::TextEdit::singleline(&mut self.query)
+                                .align(Align2::LEFT_CENTER)
+                                .frame(egui::Frame::NONE)
+                                .hint_text(hint),
                         );
                     });
             }
@@ -14391,24 +14699,11 @@ impl PickerState {
                         }
                     }
                 } else {
-                    let assets = self.media.get(&tab).cloned().unwrap_or_default();
-                    let matching: Vec<_> = assets
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, asset)| {
-                            query.is_empty()
-                                || asset.label.to_lowercase().contains(&query)
-                                || (tab == PickerTab::Gifs
-                                    && (query == "gif" || query == format!("gif {}", index + 1)))
-                        })
-                        .map(|(_, asset)| asset.clone())
-                        .collect();
-                    if matching.is_empty() {
-                        ui.label(if query.is_empty() {
-                            "Nenhum GIF salvo"
-                        } else {
-                            "Nenhum resultado"
-                        });
+                    let matching = self.media.get(&tab).cloned().unwrap_or_default();
+                    if !query.is_empty() {
+                        self.gif_results(ui, request, &query, connected, send_as_id, sending, peer, composing);
+                    } else if matching.is_empty() {
+                        ui.label("Nenhum GIF salvo");
                     } else {
                         egui::ScrollArea::vertical()
                             .max_height(ui.available_height().max(60.0))
@@ -14428,13 +14723,6 @@ impl PickerState {
                                 );
                             });
                     }
-                }
-                if !query.is_empty() && tab == PickerTab::Gifs && connected {
-                    ui.label(
-                        egui::RichText::new("Busca local nos GIFs salvos")
-                            .small()
-                            .color(crate::theme::current(ui.ctx()).colors.dialogs_text_fg),
-                    );
                 }
             }
         }
@@ -15311,7 +15599,8 @@ pub struct CacheChat {
     /// navigation used to reset both, tdesktop keeps them while the lightbox
     /// session lives. Not written to disk, so a restart starts neutral.
     viewer_orientations: HashMap<MediaKey, ViewerOrientation>,
-    profile_photo_viewer: Option<(String, TextureHandle)>,
+    profile_viewer: Option<ProfileViewer>,
+    photo_crop: Option<PhotoCrop>,
     confirm_delete: Option<ConfirmDelete>,
     confirm_chat_action: Option<ChatActionConfirmation>,
     confirm_chat_action_pending: bool,
@@ -16644,7 +16933,8 @@ impl CacheChat {
             viewer_last_motion: None,
             viewer_info_open: false,
             viewer_orientations: HashMap::new(),
-            profile_photo_viewer: None,
+            profile_viewer: None,
+            photo_crop: None,
             confirm_delete: None,
             confirm_chat_action: chat_confirmation_fixture.then(|| ChatActionConfirmation {
                 peer: -901,
@@ -17783,6 +18073,7 @@ impl CacheChat {
             }
             app.media_viewer = Some((peer, 20));
         }
+        app.photo_and_gif_fixtures(ctx);
         if viewer_filmstrip_fixture {
             let (dialog, history) = viewer_filmstrip_fixture_data();
             let peer = dialog.id;
@@ -21196,7 +21487,8 @@ impl CacheChat {
         self.viewer_transition_at = None;
         self.viewer_closing_at = None;
         self.media_viewer_transform.reset(None);
-        self.profile_photo_viewer = None;
+        self.profile_viewer = None;
+        self.photo_crop = None;
         self.confirm_delete = None;
         self.confirm_unblock_user = None;
         self.unblock_user_pending = None;
@@ -22048,16 +22340,30 @@ impl CacheChat {
                     }
                     Err(error) => self.account_edit_failed(error),
                 },
-                Update::AccountPhotoSet(result) => {
+                Update::AccountPhotoPicked(result) => {
                     self.my_account_photo_busy = false;
                     match result {
-                        Ok(Some(photo)) => if let Some(profile) = self.my_account.as_mut() {
-                            profile.photo_id = Some(photo.to_string());
-                        },
+                        Ok(Some(picture)) => self.open_photo_crop(ctx, picture),
                         Ok(None) => {}
                         Err(error) => self.notify(settings_text(&error, &self.language)),
                     }
                 }
+                Update::AccountPhotoSet(result) => {
+                    self.my_account_photo_busy = false;
+                    match result {
+                        Ok(photo) => if let Some(profile) = self.my_account.as_mut() {
+                            profile.photo_id = Some(photo.to_string());
+                        },
+                        Err(error) => self.notify(settings_text(&error, &self.language)),
+                    }
+                }
+                Update::ProfilePhotos { peer, offset, result } => self.profile_photos_loaded(peer, offset, result),
+                Update::ProfilePhotoImage { id, full, image } => self.profile_photo_image(ctx, id, full, image),
+                Update::ProfilePhotoChanged { peer, front, result } => self.profile_photo_changed(peer, front, result),
+                Update::ProfilePhotoSaved(result) => match result {
+                    Ok(()) => self.notify("Imagem salva"),
+                    Err(error) => self.notify(format!("Não foi possível salvar a imagem. {error}")),
+                },
                 Update::AccountBirthdaySet(result) => match result {
                     Ok(birthday) => {
                         if let Some(profile) = self.my_account.as_mut() {
@@ -22287,6 +22593,7 @@ impl CacheChat {
                         Err(error) => self.picker.error = Some(error),
                     }
                 }
+                Update::GifsFound { query, offset, result } => self.picker.gifs.receive(query, offset, result),
                 Update::PickerStickerSets(result) => {
                     self.picker.sets_pending = false;
                     match result {
@@ -25831,6 +26138,7 @@ impl CacheChat {
             || self.media_viewer.is_some()
             || self.info_modal
             || self.settings_open
+            || self.profile_viewer.is_some()
             || self.folder_editor.is_some()
     }
 
@@ -25977,6 +26285,14 @@ impl CacheChat {
             && !voice_active)
             .then(|| latest_outgoing_text(&self.history, peer))
             .flatten();
+        // Enter must not send the search text, Escape closes the panel.
+        if !editing && editor_has_focus && self.picker.inline_gifs_open(ui.ctx(), &draft_before.text) {
+            let send = composer_key_modifiers(self.send_on_enter).0;
+            ui.input_mut(|input| input.consume_key(send, egui::Key::Enter));
+            if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.picker.gifs.dismissed = Some(draft_before.text.clone());
+            }
+        }
         let mut shortcut_edit = None;
         let autocomplete_key = if editor_has_focus && autocomplete_visible_before {
             ui.input_mut(|input| {
@@ -26188,13 +26504,13 @@ impl CacheChat {
                 ui.label("Texto");
                 let label_field = ui.add_sized(
                     [150.0, 27.0],
-                    egui::TextEdit::singleline(&mut draft.link_text)
+                    egui::TextEdit::singleline(&mut draft.link_text).align(Align2::LEFT_CENTER)
                         .hint_text("Texto exibido"),
                 );
                 ui.label("Link");
                 let url = ui.add_sized(
                     [190.0, 27.0],
-                    egui::TextEdit::singleline(&mut draft.link_url)
+                    egui::TextEdit::singleline(&mut draft.link_url).align(Align2::LEFT_CENTER)
                         .hint_text("https://exemplo.com")
                         .desired_width(190.0),
                 );
@@ -26526,6 +26842,22 @@ impl CacheChat {
                 );
             }
 
+            if autocomplete_visible_before || !editing && self.picker.inline_gifs_open(ui.ctx(), &draft.text) {
+                keep_panel_keys(ui.ctx(), editor_id);
+            }
+            if !editing && can_send_media {
+                self.picker.inline_gifs(
+                    ui,
+                    &self.request,
+                    self.connected && send_as_ready && self.active_topic.is_none(),
+                    send_as_id,
+                    &mut self.sending,
+                    peer,
+                    &mut self.composing,
+                    draft,
+                    output.response.rect,
+                );
+            }
             let mut accepted = None;
             if !editing {
                 if let Some(token) = autocomplete_token(&draft.text, draft.selection) {
@@ -27318,6 +27650,14 @@ impl CacheChat {
             && !voice_active)
             .then(|| latest_outgoing_text(&self.history, peer))
             .flatten();
+        // Enter must not send the search text, Escape closes the panel.
+        if !editing && editor_has_focus && self.picker.inline_gifs_open(ui.ctx(), &draft_before.text) {
+            let send = composer_key_modifiers(self.send_on_enter).0;
+            ui.input_mut(|input| input.consume_key(send, egui::Key::Enter));
+            if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.picker.gifs.dismissed = Some(draft_before.text.clone());
+            }
+        }
         let mut shortcut_edit = None;
         let autocomplete_key = if editor_has_focus && autocomplete_visible_before {
             ui.input_mut(|input| {
@@ -27507,13 +27847,13 @@ impl CacheChat {
                     ui.label("Texto");
                     let label_field = ui.add_sized(
                         [130.0, 26.0],
-                        egui::TextEdit::singleline(&mut draft.link_text)
+                        egui::TextEdit::singleline(&mut draft.link_text).align(Align2::LEFT_CENTER)
                             .hint_text("Texto exibido"),
                     );
                     ui.label("Link");
                     let url = ui.add_sized(
                         [170.0, 26.0],
-                        egui::TextEdit::singleline(&mut draft.link_url)
+                        egui::TextEdit::singleline(&mut draft.link_url).align(Align2::LEFT_CENTER)
                             .hint_text("https://exemplo.com")
                             .desired_width(170.0),
                     );
@@ -27745,7 +28085,7 @@ impl CacheChat {
                 if let Some(action) = self.picker.show(
                     ui,
                     &self.request,
-                    self.connected && send_as_ready,
+                    self.connected && send_as_ready && self.active_topic.is_none(),
                     send_as_id,
                     &mut self.sending,
                     peer,
@@ -27983,6 +28323,22 @@ impl CacheChat {
             refocus_editor = true;
         }
 
+        if autocomplete_visible_before || !editing && self.picker.inline_gifs_open(ui.ctx(), &draft.text) {
+            keep_panel_keys(ui.ctx(), editor_id);
+        }
+        if !editing && can_send_media {
+            self.picker.inline_gifs(
+                ui,
+                &self.request,
+                self.connected && send_as_ready && self.active_topic.is_none(),
+                send_as_id,
+                &mut self.sending,
+                peer,
+                &mut self.composing,
+                draft,
+                pill_rect,
+            );
+        }
         let mut accepted = None;
         if !editing {
             if let Some(token) = autocomplete_token(&draft.text, draft.selection) {
@@ -30499,7 +30855,6 @@ impl CacheChat {
             let (viewer, request) = (&mut self.stories_viewer, &self.request);
             viewer.paint(ctx, &theme, request);
         }
-        self.profile_avatar_viewer(ctx);
         self.shortcuts_window(ctx);
     }
 
@@ -31914,54 +32269,6 @@ impl CacheChat {
         }
     }
 
-    fn profile_avatar_viewer(&mut self, ctx: &egui::Context) {
-        let Some((title, image)) = self.profile_photo_viewer.clone() else {
-            return;
-        };
-        let screen = ctx.content_rect();
-        let max_width = (screen.width() - 64.0).clamp(320.0, 540.0);
-        let max_height = (screen.height() - 180.0).max(220.0);
-
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.profile_photo_viewer = None;
-            return;
-        }
-
-        let mut close = false;
-        let modal = egui::Modal::new(egui::Id::unique("profile_avatar_viewer")).show(ctx, |ui| {
-            ui.set_min_width(max_width.min(360.0));
-            ui.set_max_width(max_width);
-            ui.horizontal(|ui| {
-                ui.label(title);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("×").clicked() {
-                        close = true;
-                    }
-                });
-            });
-            ui.separator();
-
-            // The shared avatar loader supplies a cached 96 × 96 image; cap upscaling to keep it tidy.
-            let natural = image.size_vec2().max(vec2(1.0, 1.0));
-            let available = vec2(max_width - 28.0, max_height - 90.0).max(vec2(120.0, 120.0));
-            let scale = (available.x / natural.x)
-                .min(available.y / natural.y)
-                .min(4.0);
-            let size = natural * scale;
-            ui.vertical_centered(|ui| {
-                ui.add(egui::Image::new((image.id(), size)).fit_to_exact_size(size));
-            });
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("Prévia em cache · 96 × 96 px · Esc fecha");
-                });
-            });
-        });
-        if close || modal.should_close() {
-            self.profile_photo_viewer = None;
-        }
-    }
-
     fn shortcut_binding(&self, action: crate::shortcuts::ShortcutAction) -> crate::shortcuts::ShortcutBinding {
         self.shortcut_bindings
             .get(&action)
@@ -32596,7 +32903,7 @@ impl CacheChat {
                         .show(ui, |ui| {
                             ui.add_sized(
                                 vec2(ui.available_width(), 24.0),
-                                egui::TextEdit::singleline(&mut self.settings_search)
+                                egui::TextEdit::singleline(&mut self.settings_search).align(Align2::LEFT_CENTER)
                                     .frame(egui::Frame::NONE)
                                     .hint_text(settings_text(hint, &self.language)),
                             );
@@ -35904,6 +36211,7 @@ impl CacheChat {
                 ui.centered_and_justified(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.contacts_search)
+                            .align(Align2::LEFT_CENTER)
                             .hint_text("Buscar por nome ou nome de usuário")
                             .background_color(Color32::TRANSPARENT)
                             .frame(egui::Frame::NONE)
@@ -41677,7 +41985,7 @@ impl CacheChat {
             }
         }
         if avatar_clicked && let Some(photo) = avatar_photo {
-            self.profile_photo_viewer = Some((dialog_title(&dialog).to_owned(), photo));
+            self.open_profile_photos(dialog.id, dialog_title(&dialog).to_owned(), Some(photo));
         }
         if mute_clicked && actions_enabled {
             let _ = self.request.send(Request::Mute {
@@ -41998,8 +42306,11 @@ impl CacheChat {
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
-                                    self.profile_photo_viewer =
-                                        Some((dialog_title(&dialog).to_owned(), photo.clone()));
+                                    self.open_profile_photos(
+                                        dialog.id,
+                                        dialog_title(&dialog).to_owned(),
+                                        Some(photo.clone()),
+                                    );
                                 }
                             } else {
                                 appearance::draw_initials_avatar(
@@ -45135,7 +45446,7 @@ impl CacheChat {
                                                     vec2(ui.available_width(), 34.0),
                                                     egui::TextEdit::singleline(
                                                         &mut self.phone_country_search,
-                                                    )
+                                                    ).align(Align2::LEFT_CENTER)
                                                     .hint_text("Search countries"),
                                                 );
                                                 let countries = crate::countries::search(
@@ -45193,7 +45504,7 @@ impl CacheChat {
                                         .or_else(|| crate::countries::by_iso("US"));
                                         let phone_edit = ui.add_sized(
                                             vec2(ui.available_width(), 46.0),
-                                            egui::TextEdit::singleline(&mut self.phone_number)
+                                            egui::TextEdit::singleline(&mut self.phone_number).align(Align2::LEFT_CENTER)
                                                 .hint_text("Phone number")
                                                 .font(FontId::proportional(18.0)),
                                         );
@@ -45491,7 +45802,7 @@ impl CacheChat {
                                         );
                                         let code_edit = ui.add_sized(
                                             vec2(ui.available_width(), 46.0),
-                                            egui::TextEdit::singleline(&mut self.phone_code)
+                                            egui::TextEdit::singleline(&mut self.phone_code).align(Align2::LEFT_CENTER)
                                                 .hint_text("Code")
                                                 .char_limit(12)
                                                 .font(FontId::proportional(20.0)),
@@ -45614,7 +45925,7 @@ impl CacheChat {
                                         );
                                         let password_edit = ui.add_sized(
                                             vec2(ui.available_width(), 46.0),
-                                            egui::TextEdit::singleline(&mut self.phone_password)
+                                            egui::TextEdit::singleline(&mut self.phone_password).align(Align2::LEFT_CENTER)
                                                 .hint_text("Cloud password")
                                                 .password(true)
                                                 .font(FontId::proportional(18.0)),
@@ -45751,7 +46062,7 @@ impl CacheChat {
             if matches!(form, PasscodeForm::Change | PasscodeForm::Disable) {
                 ui.add_sized(
                     vec2(ui.available_width(), 36.0),
-                    egui::TextEdit::singleline(&mut self.passcode_current.0)
+                    egui::TextEdit::singleline(&mut self.passcode_current.0).align(Align2::LEFT_CENTER)
                         .id(egui::Id::unique("rustgram-passcode-current"))
                         .password(true)
                         .hint_text(settings_text("Current passcode", &self.language)),
@@ -45761,7 +46072,7 @@ impl CacheChat {
             if matches!(form, PasscodeForm::Enable | PasscodeForm::Change) {
                 ui.add_sized(
                     vec2(ui.available_width(), 36.0),
-                    egui::TextEdit::singleline(&mut self.passcode_new.0)
+                    egui::TextEdit::singleline(&mut self.passcode_new.0).align(Align2::LEFT_CENTER)
                         .id(egui::Id::unique("rustgram-passcode-new"))
                         .password(true)
                         .hint_text(settings_text("New passcode · at least 4 characters", &self.language)),
@@ -45769,7 +46080,7 @@ impl CacheChat {
                 ui.add_space(8.0);
                 ui.add_sized(
                     vec2(ui.available_width(), 36.0),
-                    egui::TextEdit::singleline(&mut self.passcode_confirmation.0)
+                    egui::TextEdit::singleline(&mut self.passcode_confirmation.0).align(Align2::LEFT_CENTER)
                         .id(egui::Id::unique("rustgram-passcode-confirmation"))
                         .password(true)
                         .hint_text(settings_text("Confirm new passcode", &self.language)),
@@ -45875,7 +46186,7 @@ impl CacheChat {
                                                 vec2(ui.available_width(), 44.0),
                                                 egui::TextEdit::singleline(
                                                     &mut self.passcode_input,
-                                                )
+                                                ).align(Align2::LEFT_CENTER)
                                                 .id(egui::Id::unique(
                                                     "rustgram-passcode-input",
                                                 ))
@@ -46455,7 +46766,8 @@ impl eframe::App for CacheChat {
             && self.confirm_chat_action.is_none()
             && !self.confirm_logout
             && self.media_viewer.is_none()
-            && self.profile_photo_viewer.is_none()
+            && self.profile_viewer.is_none()
+            && self.photo_crop.is_none()
             && self.report.is_none()
             && self.confirm_delete.is_none()
             && self.confirm_unblock_user.is_none()
@@ -47287,6 +47599,8 @@ impl eframe::App for CacheChat {
         self.action_windows(ui.ctx());
         self.navigation_drawer(ui.ctx());
         self.settings_window(ui.ctx());
+        self.profile_photo_viewer(ui.ctx());
+        self.photo_crop_box(ui.ctx());
         self.logout_confirmation(ui.ctx());
         self.unblock_confirmation_window(ui.ctx());
         self.chat_context_confirmation_window(ui.ctx());
