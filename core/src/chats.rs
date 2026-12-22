@@ -1998,28 +1998,77 @@ pub async fn message_image(tg: &Telegram, peer_id: i64, message_id: i32) -> Resu
     Ok(path_string(path))
 }
 
+/// Where the full-size photo of a message is cached: beside the thumbnail,
+/// under a `_full` suffix. The file only exists once complete.
+pub fn photo_full_path(cache_dir: &Path, peer_id: i64, message_id: i32) -> PathBuf {
+    cache_dir.join("messages").join(format!("{peer_id}_{message_id}_full.jpg"))
+}
+
 /// Path of the full-size photo of a message, downloading it on first use.
-/// Cached beside the thumbnail under a `_full` suffix.
-pub async fn message_photo_full(tg: &Telegram, peer_id: i64, message_id: i32) -> Result<String, UiError> {
-    let path = tg.cache_dir.join("messages").join(format!("{peer_id}_{message_id}_full.jpg"));
+///
+/// `prefetch` is `None` for a photo the user opened, which does not wait
+/// behind queued downloads. A background fetch passes its size limit in bytes
+/// and takes its turn like any thumbnail.
+pub async fn message_photo_full(
+    tg: &Telegram,
+    peer_id: i64,
+    message_id: i32,
+    prefetch: Option<u64>,
+) -> Result<String, UiError> {
+    let path = photo_full_path(&tg.cache_dir, peer_id, message_id);
     if path.is_file() {
         return Ok(path_string(path));
     }
+    // Before the lock: a queued prefetch must not hold up a click on its photo.
+    let _permit = match prefetch {
+        Some(_) => Some(tg.downloads.acquire().await.map_err(UiError::internal)?),
+        None => None,
+    };
+    // A click during the prefetch of the same photo waits for that download.
+    static PHOTO_LOCKS: [tokio::sync::Mutex<()>; 64] =
+        [const { tokio::sync::Mutex::const_new(()) }; 64];
+    let key = (peer_id.rotate_left(17) ^ i64::from(message_id)) as usize;
+    let _lock = PHOTO_LOCKS[key % PHOTO_LOCKS.len()].lock().await;
+    if path.is_file() {
+        return Ok(path_string(path));
+    }
+
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
-    let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
-    let message = handles
-        .client
-        .get_messages_by_id(peer, &[message_id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .filter(|m| message_belongs_to_peer(dialog_id(m.peer_id()), peer_id))
-        .ok_or_else(no_picture)?;
-    let source = media::full_photo(&message).ok_or_else(no_picture)?;
-    media::fetch(&handles.client, &source, &path).await?;
-    Ok(path_string(path))
+    // As in `message_image`: the page just loaded saves a refetch per photo.
+    let mut cached = tg
+        .recent_messages
+        .lock()
+        .expect("recent messages")
+        .get(&(peer_id, message_id))
+        .filter(|(seen, _)| seen.elapsed() < std::time::Duration::from_secs(1800))
+        .map(|(_, message)| message.clone())
+        .filter(|message| media::full_photo(message).is_some());
+    loop {
+        let refetched = cached.is_none();
+        let message = match cached.take() {
+            Some(message) => message,
+            None => handles
+                .client
+                .get_messages_by_id(peer, &[message_id])
+                .await?
+                .into_iter()
+                .next()
+                .flatten()
+                .filter(|m| message_belongs_to_peer(dialog_id(m.peer_id()), peer_id))
+                .ok_or_else(no_picture)?,
+        };
+        let source = media::full_photo(&message).ok_or_else(no_picture)?;
+        if prefetch.is_some_and(|limit| media::full_photo_bytes(&message) > limit) {
+            return Err(UiError::new("MEDIA_TOO_BIG", "over the automatic download limit"));
+        }
+        match media::fetch(&handles.client, &source, &path).await {
+            Ok(()) => return Ok(path_string(path)),
+            // A stale file reference deserves a refetch; a flood wait does not.
+            Err(error) if refetched || error.wait_seconds.is_some() => return Err(error),
+            Err(_) => {}
+        }
+    }
 }
 
 /// Path of a story's photo, downloading it on first use.

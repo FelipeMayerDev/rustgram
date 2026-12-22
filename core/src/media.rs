@@ -609,6 +609,29 @@ fn document_thumbnail(document: &tl::types::Document) -> Option<ImageSource> {
     })
 }
 
+/// Download size in bytes of what [`full_photo`] picks; 0 when unknown.
+pub fn full_photo_bytes(message: &Message) -> u64 {
+    match media_of(message) {
+        Some(Media::Photo(photo)) => match &photo.raw.photo {
+            Some(tl::enums::Photo::Photo(photo)) => largest_bytes(&photo.sizes),
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn largest_bytes(sizes: &[tl::enums::PhotoSize]) -> u64 {
+    let Some((picked, ..)) = pick_largest(sizes) else { return 0 };
+    sizes
+        .iter()
+        .find_map(|size| match size {
+            tl::enums::PhotoSize::Size(s) if s.r#type == picked => Some(s.size),
+            tl::enums::PhotoSize::Progressive(s) if s.r#type == picked => s.sizes.iter().max().copied(),
+            _ => None,
+        })
+        .map_or(0, |bytes| bytes.max(0) as u64)
+}
+
 /// Picks the largest downloadable size, whatever its dimensions.
 fn pick_largest(sizes: &[tl::enums::PhotoSize]) -> Option<(String, i32, i32)> {
     sizes
@@ -798,6 +821,7 @@ mod tests {
         // The viewer wants the biggest one.
         let sizes = [stripped, size("x", 800, 600), size("w", 2560, 1920), size("y", 1280, 960)];
         assert_eq!(pick_largest(&sizes), Some(("w".to_owned(), 2560, 1920)));
+        assert_eq!(largest_bytes(&sizes), 2560 * 1920 / 10);
     }
 
     #[test]
