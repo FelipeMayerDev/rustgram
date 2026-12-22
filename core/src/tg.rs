@@ -128,6 +128,8 @@ pub struct Telegram {
     pub voice_calls: Arc<crate::voice_call::VoiceCallManager>,
     /// Files uploaded for an album and not sent yet, by their upload token.
     pub uploads: std::sync::Mutex<std::collections::HashMap<String, grammers_client::media::Uploaded>>,
+    /// Token prefixes whose running uploads must stop at the next part.
+    pub cancelled_uploads: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Messages seen recently, so thumbnail downloads reuse their file
     /// reference instead of refetching each message. Timestamps make stale
     /// entries (dead file references) evictable.
@@ -194,6 +196,7 @@ impl Telegram {
             ui: Arc::new(UiSink::default()),
             voice_calls: Arc::new(crate::voice_call::VoiceCallManager::default()),
             uploads: Default::default(),
+            cancelled_uploads: Default::default(),
             recent_messages: Default::default(),
             instance_lock: std::sync::Mutex::new(None),
             proxy: std::sync::Mutex::new(proxy),
