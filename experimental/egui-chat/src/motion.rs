@@ -43,6 +43,45 @@ pub fn menu_progress(ctx: &Context, id: Id, on: bool) -> f32 {
     progress(ctx, id, on, MENU_SECS)
 }
 
+/// Position of a panel sliding in from an edge: 0 is off screen, 1 is in place.
+/// Unlike [`progress`], a reversal starts from the current position, because
+/// egui mirrors an asymmetric easing curve when a boolean flips midway.
+#[derive(Default)]
+pub struct Slide {
+    pub open: bool,
+    from: f32,
+    start: f64,
+    last_frame: Option<u64>,
+}
+
+impl Slide {
+    /// Call on every frame. Snaps when `animate` is off, when effects are off,
+    /// and when the previous frame did not draw it (start, lock screen, tray).
+    pub fn step(&mut self, ctx: &Context, open: bool, animate: bool) -> f32 {
+        let now = ctx.input(|input| input.time);
+        let frame = ctx.cumulative_frame_nr();
+        let seen = self.last_frame.replace(frame).is_some_and(|last| frame <= last + 1);
+        if open != self.open {
+            self.from = self.at(now);
+            self.open = open;
+            self.start = if animate { now } else { f64::NEG_INFINITY };
+        }
+        if !seen || !crate::power::effects_allowed(ctx) || ctx.global_style().animation_time <= 0.0 {
+            self.start = f64::NEG_INFINITY;
+        }
+        if now - self.start < f64::from(MODAL_SECS) {
+            ctx.request_repaint();
+        }
+        self.at(now)
+    }
+
+    fn at(&self, now: f64) -> f32 {
+        let t = ((now - self.start) / f64::from(MODAL_SECS)).clamp(0.0, 1.0) as f32;
+        let to = f32::from(u8::from(self.open));
+        self.from + (to - self.from) * egui::emath::easing::cubic_out(t)
+    }
+}
+
 /// Web A-style click ripple: a circle grows from the press point and fades out.
 /// `painter` must already be clipped to `rect`.
 pub fn ripple(
