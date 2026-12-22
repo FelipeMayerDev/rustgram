@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="native/icons/icon.png" width="120" alt="Логотип Rustgram">
+<img src="design/rustgram-icons/option-4-geometric-claw-wings.png" width="120" alt="Логотип Rustgram">
 
 # Rustgram
 
