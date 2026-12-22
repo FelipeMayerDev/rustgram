@@ -7042,6 +7042,54 @@ fn select_until_anchor(selection: &BTreeSet<i32>, history: &[MessageRow]) -> Opt
         })
 }
 
+/// Message under `pos`, or the closest one on that line when it is beside a
+/// bubble or in a gap.
+fn selection_row_at(rows: &[(i32, Rect)], pos: Pos2) -> Option<i32> {
+    rows.iter()
+        .find(|(_, bounds)| bounds.contains(pos))
+        .or_else(|| {
+            rows.iter().min_by(|(_, a), (_, b)| {
+                let gap = |bounds: &Rect| (bounds.y_range().clamp(pos.y) - pos.y).abs();
+                gap(a).total_cmp(&gap(b))
+            })
+        })
+        .map(|(id, _)| *id)
+}
+
+/// Last message a selection drag from `anchor` reaches with the pointer at
+/// `pos`. In a gap or over a date or service row it stops at the message
+/// already passed, which may be off screen. `None` without a visible message.
+fn selection_drag_target(
+    rows: &[(i32, Rect)],
+    history: &[MessageRow],
+    anchor: i32,
+    pos: Pos2,
+) -> Option<i32> {
+    if let Some((id, _)) = rows.iter().find(|(_, bounds)| bounds.contains(pos)) {
+        return Some(*id);
+    }
+    let (first, last) = (rows.first()?.0, rows.last()?.0);
+    let mut messages = history.iter().filter(|row| row.kind != "service").map(|row| row.id);
+    let passed_down = rows.iter().rev().find(|(_, bounds)| bounds.top() <= pos.y)
+        .map(|(id, _)| *id)
+        .or_else(|| messages.clone().rev().find(|id| *id < first));
+    let passed_up = rows.iter().find(|(_, bounds)| bounds.bottom() >= pos.y)
+        .map(|(id, _)| *id)
+        .or_else(|| messages.find(|id| *id > last));
+    passed_down
+        .filter(|id| *id > anchor)
+        .or(passed_up.filter(|id| *id < anchor))
+        .or(Some(anchor))
+}
+
+/// Auto-scroll speed (points per second) of a selection drag near or past the
+/// history's top (negative) or bottom (positive) edge.
+fn selection_scroll_speed(area: Rect, y: f32) -> f32 {
+    const MARGIN: f32 = 24.0;
+    let past = (y - (area.bottom() - MARGIN)).max(0.0) - (area.top() + MARGIN - y).max(0.0);
+    (past * 12.0).clamp(-3000.0, 3000.0)
+}
+
 fn selection_with_drag_range(
     base: &BTreeSet<i32>,
     history: &[MessageRow],
@@ -15043,6 +15091,10 @@ pub struct CacheChat {
 struct SelectionDrag {
     anchor: i32,
     base: BTreeSet<i32>,
+    /// Where the button went down.
+    origin: Pos2,
+    /// Message the range reaches; `None` until the press becomes a drag.
+    target: Option<i32>,
 }
 
 #[derive(Clone, Copy)]
@@ -35453,7 +35505,73 @@ impl CacheChat {
     }
 
     fn selection_active(&self) -> bool {
-        !self.selection.is_empty() || self.selection_drag.is_some()
+        !self.selection.is_empty()
+            || self.selection_drag.as_ref().is_some_and(|drag| drag.target.is_some())
+    }
+
+    /// Press-and-drag range selection over the painted messages (`id`, bounds),
+    /// in history order. It reads the pointer directly instead of owning a
+    /// widget, so clicks keep their targets and a control that senses drags
+    /// (seek bar, scrollbar) wins the press.
+    fn update_selection_drag(&mut self, ui: &Ui, rows: &[(i32, Rect)]) {
+        let ctx = ui.ctx();
+        let clip = ui.clip_rect();
+        let (pointer, pressed, down, touch, moving, blurred) = ui.input(|input| {
+            (
+                input.pointer.interact_pos(),
+                input.pointer.primary_pressed(),
+                input.pointer.primary_down(),
+                input.any_touches(),
+                input.pointer.is_decidedly_dragging(),
+                input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))),
+            )
+        });
+        if pressed {
+            self.selection_drag = ui
+                .input(|input| input.pointer.press_origin())
+                .filter(|pos| {
+                    !touch
+                        && clip.contains(*pos)
+                        && ctx.layer_id_at(*pos) == Some(ui.layer_id())
+                        && !egui::Popup::is_any_open(ctx)
+                })
+                .and_then(|origin| {
+                    Some(SelectionDrag {
+                        anchor: selection_row_at(rows, origin)?,
+                        base: self.selection.clone(),
+                        origin,
+                        target: None,
+                    })
+                });
+        }
+        let Some(drag) = &mut self.selection_drag else {
+            return;
+        };
+        if blurred || (drag.target.is_none() && (!down || ctx.dragged_id().is_some())) {
+            self.selection_drag = None;
+            return;
+        }
+        if let Some(pointer) = pointer {
+            let threshold = ctx.options(|options| options.input_options.max_click_dist);
+            if drag.target.is_some() || (moving && drag.origin.distance(pointer) > threshold) {
+                let target =
+                    selection_drag_target(rows, &self.history, drag.anchor, clip.clamp(pointer))
+                        .or(drag.target)
+                        .unwrap_or(drag.anchor);
+                if drag.target != Some(target) {
+                    drag.target = Some(target);
+                    self.selection_anchor = Some(drag.anchor);
+                    self.selection =
+                        selection_with_drag_range(&drag.base, &self.history, drag.anchor, target);
+                    // The rows were already painted with the previous selection.
+                    self.repaint_diagnostics.record_reason(crate::power::RepaintReason::UiEffect);
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if !down {
+            self.selection_drag = None;
+        }
     }
 
     /// The contacts window content, drawn into whatever column hosts it: the
@@ -42505,10 +42623,38 @@ impl CacheChat {
                 self.history_scroll_multiplier,
             )
         });
+        let history_area_rect = ui.available_rect_before_wrap();
+        // Once a touch screen was used egui also scrolls by dragging the content
+        // with the mouse; the mouse selects messages instead.
+        let content_drag = ui.make_persistent_id(self.peer).with("area");
+        if ui.ctx().is_being_dragged(content_drag) && !ui.input(|input| input.any_touches()) {
+            ui.ctx().stop_dragging();
+        }
+        let drag_scroll = if self.selection_drag.as_ref().is_some_and(|drag| drag.target.is_some()) {
+            let max_top = (total - viewport_height).max(0.0);
+            ui.input(|input| {
+                input.pointer.interact_pos().filter(|_| input.pointer.primary_down()).map_or(0.0, |pos| {
+                    let step = selection_scroll_speed(history_area_rect, pos.y)
+                        * input.stable_dt.min(0.1);
+                    let top = self.previous_top + self.offsets[self.prepend];
+                    // egui rounds the content size: within a point is the end.
+                    if step > 0.0 && top >= max_top - 1.0 {
+                        0.0
+                    } else {
+                        (top + step).clamp(0.0, max_top) - top
+                    }
+                })
+            })
+        } else {
+            0.0
+        };
+        if drag_scroll != 0.0 {
+            self.repaint_diagnostics.record_reason(crate::power::RepaintReason::UiEffect);
+            ui.ctx().request_repaint();
+        }
         let mut scroll = message_history_scroll_area(self.peer, self.history_scroll_multiplier)
             .stick_to_bottom(self.scroll_to_message.is_none() && self.jump_motion.is_none()
-                && self.newer_cursor.is_none());
-        let history_area_rect = ui.available_rect_before_wrap();
+                && self.newer_cursor.is_none() && drag_scroll == 0.0);
         let intentional_history_scroll = ui.input(|input| {
             history_user_scrolled(
                 &input.raw.events,
@@ -42603,16 +42749,16 @@ impl CacheChat {
             let from = self.offsets[index];
             let to = self.offsets[index + 1];
             scroll = scroll.vertical_scroll_offset(from + fraction * (to - from));
-        } else if self.prepend > 0 {
-            scroll = scroll.vertical_scroll_offset(self.previous_top + self.offsets[self.prepend]);
+        } else if self.prepend > 0 || drag_scroll != 0.0 {
+            scroll = scroll.vertical_scroll_offset(
+                self.previous_top + self.offsets[self.prepend] + drag_scroll,
+            );
         }
         self.prepend = 0;
         let mut jump_to_reply = None;
         let mut open_comments = None;
         let mut retry_send = None;
         let mut first_visible_date = None;
-        let mut selection_drag_start = None;
-        let mut selection_drag_target = None;
         let previous_style = ui.style().clone();
         let style = ui.style_mut();
         style.spacing.scroll.floating = true;
@@ -42900,6 +43046,13 @@ impl CacheChat {
             let mut cancel_document_download = None;
             let mut clicked_link = None;
             let mut open_add_contact = None;
+            let selectable: Vec<_> = interaction_targets
+                .iter()
+                .map(|(index, output, _)| (&self.history[*index], output.bounds))
+                .filter(|(row, _)| row.kind != "service")
+                .map(|(row, bounds)| (row.id, bounds))
+                .collect();
+            self.update_selection_drag(ui, &selectable);
             let selection_mode = self.selection_active();
             // Pick one owner before registering any row widgets. Only an already
             // visible overlay can extend the hit area onto the adjacent message.
@@ -43007,29 +43160,8 @@ impl CacheChat {
                     }
                 }
                 if selection_mode {
-                    let allow_drag = !crate::theme::is_visual_v2(ui.ctx());
-                    let response = ui.interact(
-                        bounds,
-                        ui.scope_id().with(key),
-                        if allow_drag {
-                            egui::Sense::click_and_drag()
-                        } else {
-                            egui::Sense::click()
-                        },
-                    );
-                    if allow_drag && response.drag_started_by(egui::PointerButton::Primary) {
-                        selection_drag_start = Some(row_id);
-                    }
-                    if ui
-                        .input(|input| input.pointer.interact_pos())
-                        .is_some_and(|pointer| {
-                            allow_drag
-                                && rect.x_range().contains(pointer.x)
-                                && bounds.y_range().contains(pointer.y)
-                        })
-                    {
-                        selection_drag_target = Some(row_id);
-                    }
+                    let response =
+                        ui.interact(bounds, ui.scope_id().with(key), egui::Sense::click());
                     let checkbox_click = output.selection_checkbox.is_some_and(|checkbox| {
                         ui.interact(
                             checkbox,
@@ -44054,31 +44186,7 @@ impl CacheChat {
                 cancel_document(&cancel);
             }
         });
-        if let Some(anchor) = selection_drag_start {
-            self.selection_anchor = Some(anchor);
-            self.selection_drag = Some(SelectionDrag {
-                anchor,
-                base: self.selection.clone(),
-            });
-        }
-        let (primary_down, primary_released) = ui.input(|input| {
-            (
-                input.pointer.primary_down(),
-                input.pointer.button_released(egui::PointerButton::Primary),
-            )
-        });
-        if let Some(drag) = self.selection_drag.clone() {
-            if (primary_down || primary_released)
-                && let Some(target) = selection_drag_target
-            {
-                self.selection =
-                    selection_with_drag_range(&drag.base, &self.history, drag.anchor, target);
-            }
-            if primary_released || !primary_down {
-                self.selection_drag = None;
-            }
-        }
-        if self.selection.is_empty() && !primary_down {
+        if self.selection.is_empty() && !ui.input(|input| input.pointer.primary_down()) {
             self.selection_anchor = None;
             self.selection_drag = None;
         }
@@ -51076,6 +51184,345 @@ mod tests {
         fn click_text(&mut self, label: &str) {
             let pos = self.frame(1.0 / 60.0, vec![]).into_iter().find(|(text, _)| text == label).expect(label).1;
             self.frame(1.0 / 60.0, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }, egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        }
+    }
+
+    /// Real pointer events over the whole app, in both visual modes.
+    struct SelectDriver {
+        ctx: egui::Context,
+        app: CacheChat,
+        requests: mpsc::Receiver<Request>,
+        time: f64,
+        urls: usize,
+        texts: Vec<(String, Pos2)>,
+    }
+
+    impl SelectDriver {
+        /// Messages 41..=140 (service row at 135) unless `edit` changes them.
+        fn new(v2: bool, edit: impl FnOnce(&mut Vec<MessageRow>)) -> Self {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, v2, false);
+            app.dialogs = vec![super::folder_fixture_dialog(7, "user", "Ana", 0, false, false, true, 0)];
+            app.peer = Some(7);
+            app.pinned = Default::default();
+            app.page_requests = None;
+            app.history = (41..=140).map(Self::row).collect();
+            app.history[94].kind = "service".into();
+            edit(&mut app.history);
+            app.history_established = true;
+            app.live = true;
+            app.connected = true;
+            app.more = false;
+            let (request_tx, requests) = mpsc::channel();
+            app.request = request_tx;
+            let mut driver = Self { ctx, app, requests, time: 0.0, urls: 0, texts: Vec::new() };
+            for _ in 0..4 { driver.frame(vec![]); }
+            let _ = driver.requests.try_iter().count();
+            driver
+        }
+
+        fn row(id: i32) -> MessageRow {
+            let mut row = super::fixture_message(7, id, &format!("Mensagem {id}"), 1_750_000_000 + i64::from(id) * 60);
+            row.reply_to_id = None;
+            row
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1400.0))),
+                events, time: Some(self.time), ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+            });
+            output.textures_delta.clear();
+            self.urls += output.platform_output.commands.iter()
+                .filter(|command| matches!(command, egui::OutputCommand::OpenUrl(_))).count();
+            self.texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos + text.galley.size() * 0.5)),
+                _ => None,
+            }).collect();
+        }
+
+        fn at(&self, id: i32) -> Pos2 {
+            let label = format!("Mensagem {id}");
+            self.texts.iter().rfind(|(text, pos)| text.starts_with(&label) && pos.x > 420.0)
+                .unwrap_or_else(|| panic!("{label} is not on screen: {:?}", self.texts)).1
+        }
+
+        fn button(pos: Pos2, pressed: bool) -> egui::Event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+        }
+        fn press(&mut self, pos: Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![egui::Event::PointerMoved(pos), Self::button(pos, true)]);
+        }
+        /// The second frame settles the composer/selection bar swap, so `at` is current.
+        fn drag(&mut self, pos: Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![]);
+        }
+        fn release(&mut self, pos: Pos2) {
+            self.frame(vec![Self::button(pos, false)]);
+            self.frame(vec![]);
+        }
+        fn selected(&self) -> Vec<i32> { self.app.selection.iter().copied().collect() }
+        fn top(&self) -> f32 { self.app.previous_top }
+    }
+
+    #[test]
+    fn dragging_selects_a_range_that_follows_the_pointer_both_ways() {
+        for v2 in [false, true] {
+            let mut d = SelectDriver::new(v2, |_| {});
+            let start = d.at(130);
+            d.press(start);
+            d.drag(start + vec2(3.0, 0.0));
+            assert!(!d.app.selection_active(), "v2={v2}: below the click threshold");
+            d.drag(start + vec2(12.0, 0.0));
+            assert_eq!(d.selected(), [130], "v2={v2}");
+            d.drag(d.at(133));
+            assert_eq!(d.selected(), [130, 131, 132, 133], "v2={v2}: down");
+            d.drag(d.at(131));
+            assert_eq!(d.selected(), [130, 131], "v2={v2}: shrinks back");
+            d.drag(d.at(128));
+            assert_eq!(d.selected(), [128, 129, 130], "v2={v2}: up through the anchor");
+            // Between two bubbles the last message passed stays the end.
+            d.drag(d.at(136));
+            assert_eq!(d.selected(), [130, 131, 132, 133, 134, 136], "v2={v2}: service row skipped");
+            let end = d.at(136);
+            d.release(end);
+            assert_eq!(d.selected(), [130, 131, 132, 133, 134, 136], "v2={v2}: release keeps it");
+            assert!(d.app.selection_drag.is_none());
+            d.drag(d.at(128));
+            assert_eq!(d.selected().len(), 6, "v2={v2}: no button, no drag");
+
+            // A second drag keeps the earlier selection, and shrinks only its own part.
+            d.press(d.at(126));
+            d.drag(d.at(128));
+            assert_eq!(d.selected(), [126, 127, 128, 130, 131, 132, 133, 134, 136], "v2={v2}");
+            d.drag(d.at(127));
+            assert_eq!(d.selected(), [126, 127, 130, 131, 132, 133, 134, 136], "v2={v2}");
+            let end = d.at(127);
+            d.release(end);
+            // A plain click in selection mode still toggles one row.
+            let row = d.at(127);
+            d.press(row);
+            d.release(row);
+            assert_eq!(d.selected(), [126, 130, 131, 132, 133, 134, 136], "v2={v2}");
+
+            // Escape in the middle of a drag cancels it for good.
+            d.press(d.at(126));
+            d.drag(d.at(128));
+            d.frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            d.frame(vec![]);
+            d.drag(d.at(130));
+            d.drag(d.at(131));
+            assert!(!d.app.selection_active(), "v2={v2}: Escape");
+        }
+    }
+
+    #[test]
+    fn dragging_starts_beside_a_bubble_and_through_gaps_on_either_side() {
+        for v2 in [false, true] {
+            for (incoming_left, outgoing_left) in [(true, false), (false, true)] {
+                let mut d = SelectDriver::new(v2, |_| {});
+                d.app.incoming_messages_left = incoming_left;
+                d.app.outgoing_messages_left = outgoing_left;
+                d.frame(vec![]);
+                d.frame(vec![]);
+                let xs: Vec<f32> = (128..=132).map(|id| d.at(id).x).collect();
+                let middle = (xs.iter().copied().fold(f32::MAX, f32::min) + xs.iter().copied().fold(f32::MIN, f32::max)) * 0.5;
+                let y = |d: &SelectDriver, id| pos2(middle, d.at(id).y);
+                let start = y(&d, 129);
+                d.press(start);
+                d.drag(y(&d, 131));
+                assert_eq!(d.selected(), [129, 130, 131], "v2={v2}");
+                let (from, to) = (y(&d, 131), y(&d, 132));
+                let mut previous = 3;
+                for step in 0..=20 {
+                    d.drag(from + (to - from) * (step as f32 / 20.0));
+                    let len = d.selected().len();
+                    assert!(len == previous || len == previous + 1, "v2={v2}: gap dropped the range");
+                    previous = len;
+                }
+                assert_eq!(d.selected(), [129, 130, 131, 132], "v2={v2}");
+                let end = y(&d, 132);
+                d.release(end);
+                assert_eq!(d.selected(), [129, 130, 131, 132], "v2={v2}");
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_over_a_photo_or_link_never_opens_it_and_clicks_still_do() {
+        let edit = |history: &mut Vec<MessageRow>| {
+            history[97].kind = "photo".into();
+            (history[97].image_w, history[97].image_h) = (300, 200);
+            let row = &mut history[98];
+            row.text = "Mensagem 139 https://example.com/abc".into();
+            row.entities = vec![rustgram_core::store::chats::Entity {
+                kind: "url".into(), offset: 13, length: 23, target: None,
+            }];
+        };
+        for v2 in [false, true] {
+            // The painted link rect is not exposed: find it by clicking along the line.
+            let mut d = SelectDriver::new(v2, edit);
+            let center = d.at(139);
+            let link = (-10..=10).map(|step| center + vec2(step as f32 * 10.0, 0.0)).find(|pos| {
+                let before = d.urls;
+                d.press(*pos);
+                d.release(*pos);
+                d.urls > before
+            }).unwrap_or_else(|| panic!("v2={v2}: a plain click opens the link"));
+            assert!(!d.app.selection_active());
+            let urls = d.urls;
+            d.press(link);
+            d.drag(link + vec2(0.0, 9.0));
+            d.drag(link);
+            d.release(link);
+            assert_eq!(d.urls, urls, "v2={v2}: the drag must not open the link");
+            assert_eq!(d.selected(), [139], "v2={v2}");
+
+            let mut d = SelectDriver::new(v2, edit);
+            let photo = d.at(138) - vec2(0.0, 60.0);
+            d.press(photo);
+            d.drag(d.at(137));
+            d.release(photo);
+            assert!(d.app.media_viewer.is_none(), "v2={v2}: the drag must not open the photo");
+            assert!(d.app.selection.contains(&138), "v2={v2}");
+
+            let mut d = SelectDriver::new(v2, edit);
+            let photo = d.at(138) - vec2(0.0, 60.0);
+            d.press(photo);
+            d.release(photo);
+            assert_eq!(d.app.media_viewer, Some((7, 138)), "v2={v2}: a click opens the photo");
+            assert!(!d.app.selection_active());
+        }
+    }
+
+    #[test]
+    fn dragging_a_voice_seek_bar_or_a_finger_does_not_select() {
+        for v2 in [false, true] {
+            let mut d = SelectDriver::new(v2, |history| {
+                let row = &mut history[98];
+                (row.kind, row.text, row.playable) = ("voice".into(), String::new(), true);
+                (row.duration, row.waveform) = (20, vec![9; 60]);
+            });
+            // Sweep the voice bubble: a horizontal drag either seeks or selects, never both.
+            let (above, below) = (d.at(138), d.at(140));
+            let mut seeks = 0;
+            let middle = (above.y + below.y) * 0.5;
+            for (x, y) in (0..25).flat_map(|x| [-14.0, -7.0, 0.0, 7.0].map(|y| (x, y))) {
+                let pos = pos2(below.x - 20.0 + x as f32 * 10.0, middle + y);
+                d.press(pos);
+                d.drag(pos + vec2(8.0, 0.0));
+                let seeking = d.ctx.dragged_id().is_some();
+                assert_eq!(d.app.selection_active(), !seeking, "v2={v2} x={x}");
+                seeks += usize::from(seeking);
+                d.release(pos + vec2(8.0, 0.0));
+                d.app.selection.clear();
+                d.frame(vec![]);
+            }
+            assert!(seeks > 0, "v2={v2}: the seek bar was exercised");
+
+            // A finger scrolls; afterwards the mouse still selects instead of scrolling.
+            let mut d = SelectDriver::new(v2, |_| {});
+            let touch = |phase, pos| egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+            };
+            let start = d.at(132);
+            // egui enables content dragging after the first touch it sees.
+            d.frame(vec![touch(egui::TouchPhase::Start, start), egui::Event::PointerMoved(start), SelectDriver::button(start, true)]);
+            d.frame(vec![touch(egui::TouchPhase::End, start), SelectDriver::button(start, false), egui::Event::PointerGone]);
+            d.frame(vec![]);
+            let top = d.top();
+            d.frame(vec![touch(egui::TouchPhase::Start, start), egui::Event::PointerMoved(start), SelectDriver::button(start, true)]);
+            for step in 1..=5 {
+                let pos = start + vec2(0.0, step as f32 * 20.0);
+                d.frame(vec![touch(egui::TouchPhase::Move, pos), egui::Event::PointerMoved(pos)]);
+            }
+            assert!(!d.app.selection_active(), "v2={v2}: touch must not select");
+            assert!(d.top() < top - 50.0, "v2={v2}: touch scrolls");
+            let end = start + vec2(0.0, 100.0);
+            d.frame(vec![touch(egui::TouchPhase::End, end), SelectDriver::button(end, false), egui::Event::PointerGone]);
+            for _ in 0..240 { d.frame(vec![]); }
+            assert!(!d.app.selection_active());
+            let ids: Vec<i32> = (41..=140).filter(|id| *id != 135 && d.texts.iter().any(|(text, pos)| {
+                *text == format!("Mensagem {id}") && pos.x > 420.0 && (300.0..600.0).contains(&pos.y)
+            })).collect();
+            let top = d.top();
+            d.press(d.at(ids[0]));
+            d.drag(d.at(ids[2]));
+            assert_eq!(d.selected(), ids[..3], "v2={v2}: the mouse selects");
+            assert_eq!(d.top(), top, "v2={v2}: and does not scroll");
+        }
+    }
+
+    #[test]
+    fn dragging_past_an_edge_scrolls_and_survives_older_pages_and_release_outside() {
+        for v2 in [false, true] {
+            let mut d = SelectDriver::new(v2, |_| {});
+            d.app.more = true;
+            let start = d.at(136);
+            d.press(start);
+            d.drag(d.at(134));
+            // Farther past the edge scrolls faster.
+            let mut steps = Vec::new();
+            for y in [20.0, -300.0] {
+                d.drag(pos2(start.x, y));
+                let top = d.top();
+                d.frame(vec![]);
+                d.frame(vec![]);
+                steps.push(top - d.top());
+            }
+            assert!(steps[1] > steps[0], "v2={v2}: {steps:?}");
+            for _ in 0..600 {
+                if d.app.pending { break; }
+                d.frame(vec![]);
+            }
+            assert!(d.app.pending, "v2={v2}: the drag reached the older-page request");
+            for _ in 0..60 { d.frame(vec![]); }
+            assert_eq!(d.top(), 0.0, "v2={v2}");
+            assert_eq!(d.app.selection.first(), Some(&41), "v2={v2}: rows that scrolled in are selected");
+
+            // The older page lands with the button still down.
+            d.app.history.splice(0..0, (1..=40).map(SelectDriver::row));
+            d.app.prepend = 40;
+            d.app.pending = false;
+            d.app.more = false;
+            d.frame(vec![]);
+            assert_eq!(d.app.selection_drag.as_ref().map(|drag| drag.anchor), Some(136), "v2={v2}");
+            assert!(d.top() > 500.0, "v2={v2}: the view stays put when history is prepended");
+            for _ in 0..600 { d.frame(vec![]); }
+            let expected: Vec<i32> = (1..=136).filter(|id| *id != 135).collect();
+            assert_eq!(d.selected(), expected, "v2={v2}");
+
+            // And back down past the bottom edge: only the anchor's lower side stays.
+            d.drag(pos2(start.x, 1700.0));
+            for _ in 0..900 { d.frame(vec![]); }
+            assert!(d.app.at_bottom, "v2={v2}");
+            assert_eq!(d.selected(), [136, 137, 138, 139, 140], "v2={v2}");
+
+            // Released outside the window after the pointer left it.
+            d.frame(vec![egui::Event::PointerGone]);
+            d.frame(vec![SelectDriver::button(pos2(start.x, 1700.0), false), egui::Event::PointerGone]);
+            assert!(d.app.selection_drag.is_none(), "v2={v2}");
+            assert_eq!(d.selected(), [136, 137, 138, 139, 140], "v2={v2}");
+            let top = d.top();
+            d.drag(pos2(start.x, 20.0));
+            d.frame(vec![]);
+            assert_eq!((d.top(), d.selected().len()), (top, 5), "v2={v2}: the drag ended");
+
+            // Losing focus ends it too, even if the release never arrives.
+            d.press(d.at(139));
+            d.drag(d.at(138));
+            d.frame(vec![egui::Event::WindowFocused(false)]);
+            assert!(d.app.selection_drag.is_none(), "v2={v2}");
+            d.drag(d.at(130));
+            assert_eq!(d.selected(), [136, 137, 138, 139, 140], "v2={v2}: no longer dragging");
         }
     }
 
