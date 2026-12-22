@@ -7,7 +7,7 @@ Este guia cobre os temas do cliente egui em `experimental/egui-chat`. O V1 e o V
 1. Copie `experimental/egui-chat/theme.json` para um arquivo seu.
 2. Edite o JSON sem remover as seções que quer preservar.
 3. Inicie a versão de desenvolvimento egui. Para usar outro arquivo, defina `RUSTGRAM_EGUI_THEME` antes de iniciar.
-4. Abra Configurações e alterne entre V1 e Visual V2. O arquivo é relido enquanto o app está aberto.
+4. Abra **Rustgram → Aparência** e alterne entre V1 e Visual V2. O arquivo é relido enquanto o app está aberto.
 
 Exemplo mínimo funcional:
 
@@ -36,13 +36,13 @@ A paleta padrão (V1 e V2, claro e escuro) segue o ícone do app. **Azul é aç�
 
 Em desenvolvimento, o caminho padrão é `experimental/egui-chat/theme.json`, resolvido a partir de `CARGO_MANIFEST_DIR`. `RUSTGRAM_EGUI_THEME` substitui esse caminho por um arquivo escolhido por você. A versão de pacote não inicia o watcher de `theme.json`; use o caminho de desenvolvimento para experimentar overrides JSON. O arquivo padrão versionado também serve de catálogo completo dos campos.
 
-No app, altere o tema pelo menu lateral e abra **Rustgram** para ligar ou desligar **Seguir Omarchy**, **Seguir tema do sistema** ou **Alto contraste**. As preferências são persistidas. Também é possível escolher claro, escuro ou padrão global para a conversa aberta; essa preferência local acompanha o ID do chat e não muda a conta Telegram.
+No app, o tema fica em dois lugares. **Configurações → Configurações de conversa** tem **Claro**, **Escuro**, **Sistema** e os temas do Telegram. **Rustgram → Temas** tem **Rustgram** (o padrão) e **Omarchy** (quando detectado), além de **Alto contraste** e do tema **Só nesta conversa**, que vale apenas neste dispositivo. As escolhas são exclusivas: selecionar qualquer outro tema desliga o Omarchy. As preferências são persistidas.
 
 No Linux, o Rustgram acompanha `$XDG_STATE_HOME/omarchy/current/theme/colors.toml`, usando `~/.local/state/omarchy/current/theme/colors.toml` quando `XDG_STATE_HOME` não está definido. Também tenta `~/.config/omarchy/current/theme/colors.toml` como compatibilidade. A integração observa mudanças em `colors.toml`, `theme.generation` e trocas atômicas do tema, agrupando eventos e atualizando a janela aberta. Não escreve nos arquivos Omarchy. Um arquivo ausente ou inválido mantém a última paleta válida.
 
-Precedência visual: **Omarchy > tema Telegram local escolhido para a conversa > escolha claro/escuro local da conversa > tema Telegram local do perfil > tema nativo do sistema > `theme.json` de desenvolvimento > modo manual**. Omarchy aplica a paleta externa ao V1/V2 e suspende `theme.json`; desligá-lo restaura a escolha da conversa ou a fonte seguinte. O eframe fornece o tema do sistema quando o backend nativo conhece a preferência; mudanças disponíveis atualizam a janela e fontes que não expõem preferência usam o modo manual. Alto contraste é aplicado por cima da fonte selecionada.
+Precedência visual: **Omarchy > tema Telegram local escolhido para a conversa > escolha claro/escuro local da conversa > tema Telegram local do perfil > tema nativo do sistema > `theme.json` de desenvolvimento > modo manual**. Omarchy aplica a paleta externa ao V1/V2 e suspende `theme.json`; escolher outro tema restaura a escolha da conversa ou a fonte seguinte. O eframe fornece o tema do sistema quando o backend nativo conhece a preferência; mudanças disponíveis atualizam a janela e fontes que não expõem preferência usam o modo manual. Alto contraste é aplicado por cima da fonte selecionada.
 
-Os catálogos da conta e de conversa são carregados ao abrir **Temas por conversa e sistema**, dentro de **Rustgram**. Uma atualização `updateTheme` recebida pelo fluxo de updates do Telegram notifica a janela egui para buscar o catálogo de novo; não há polling periódico. Rajadas são agrupadas em uma consulta em voo e uma consulta final, e respostas de uma sessão anterior são descartadas. Cada entrada local do perfil/conversa usa as variantes `ThemeSettings` recebidas do Telegram: dia/noite, accent, outbox accent e cores de mensagens. Os tokens de texto derivados passam pela verificação de contraste; dados sem variante/cor disponível usam a paleta-base V1/V2. Ao atualizar o catálogo, a escolha local existente é reaplicada; Omarchy continua tendo precedência. Escolher **Usar neste perfil** ou **Usar localmente** persiste a escolha para este perfil e não escreve no Telegram. **Aplicar no Telegram** continua sendo uma ação separada e explícita que chama `messages.setChatTheme`; **Remover tema compartilhado no Telegram** também exige clique.
+Os catálogos da conta e de conversa são carregados ao abrir uma das telas de tema. Uma atualização `updateTheme` recebida pelo fluxo de updates do Telegram notifica a janela egui para buscar o catálogo de novo; não há polling periódico. Rajadas são agrupadas em uma consulta em voo e uma consulta final, e respostas de uma sessão anterior são descartadas. Cada entrada local do perfil/conversa usa as variantes `ThemeSettings` recebidas do Telegram: dia/noite, accent, outbox accent e cores de mensagens. Os tokens de texto derivados passam pela verificação de contraste; dados sem variante/cor disponível usam a paleta-base V1/V2. Ao atualizar o catálogo, a escolha local existente é reaplicada; Omarchy continua tendo precedência. Os temas da conta e os de **Só nesta conversa** são aplicados localmente e não escrevem no Telegram. Em uma conversa privada, **Tema desta conversa**, em Configurações, chama `messages.setChatTheme` e muda o tema para as duas pessoas; **Sem tema** o remove.
 
 ## Contraste e legibilidade
 
@@ -52,7 +52,7 @@ Teste texto normal, texto secundário, links, estados selecionados e ícones con
 
 Salve o JSON no disco: no modo de desenvolvimento o watcher verifica alterações em intervalos curtos e aplica o próximo arquivo válido sem reiniciar. Um JSON inválido mantém o tema anterior e imprime o motivo no terminal. Confira vírgulas, aspas, nomes camelCase, valores hexadecimais e números positivos; chaves desconhecidas também invalidam o arquivo.
 
-Para restaurar o tema JSON padrão, remova `RUSTGRAM_EGUI_THEME` e reverta as edições locais de `experimental/egui-chat/theme.json`, ou copie novamente o arquivo versionado. Para deixar de acompanhar Omarchy, desligue **Seguir Omarchy** em **Rustgram**; o modo manual volta imediatamente. Sem uma instalação Omarchy detectável, a opção fica ativa aguardando um arquivo válido.
+Para restaurar o tema JSON padrão, remova `RUSTGRAM_EGUI_THEME` e reverta as edições locais de `experimental/egui-chat/theme.json`, ou copie novamente o arquivo versionado. Para deixar de acompanhar Omarchy, escolha **Rustgram** em **Rustgram → Temas**. Sem uma instalação Omarchy detectável, a opção não aparece.
 
 ## Limites atuais
 

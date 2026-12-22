@@ -261,8 +261,8 @@ pub struct Preferences {
     /// Defaults to night so pre-light-theme preferences stay dark.
     #[serde(default = "default_night_mode")]
     pub night_mode: bool,
-    /// Follow Omarchy when its theme files are available; manual mode is retained otherwise.
-    #[serde(default = "default_true")]
+    /// Use the Omarchy desktop palette instead of the default Rustgram theme.
+    #[serde(default)]
     pub follow_omarchy: bool,
     #[serde(default)]
     pub high_contrast: bool,
@@ -336,7 +336,7 @@ impl Default for Preferences {
             wallpaper_pattern: true,
             wallpaper_index: 0,
             night_mode: true,
-            follow_omarchy: true,
+            follow_omarchy: false,
             high_contrast: false,
             chat_theme_modes: BTreeMap::new(),
             chat_telegram_theme_ids: BTreeMap::new(),

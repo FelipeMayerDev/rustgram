@@ -1,4 +1,5 @@
 use super::{CacheChat, Profile, ProxyConfig, Request};
+use super::settings_text;
 use eframe::egui::{self, Color32, Ui, vec2};
 
 fn supported_proxy_kind(kind: &str) -> bool {
@@ -133,12 +134,12 @@ impl CacheChat {
         let mut cancel_draft = false;
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Proxy list").size(15.0).strong());
+            ui.label(egui::RichText::new(settings_text("Proxy list", &self.language)).size(15.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(
                         !self.proxy_add_open && !self.proxy_apply_pending,
-                        egui::Button::new("＋ Add Proxy"),
+                        egui::Button::new(settings_text("＋ Add Proxy", &self.language)),
                     )
                     .clicked()
                 {
@@ -151,7 +152,7 @@ impl CacheChat {
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
-                "Select a saved proxy for new connections. Connection status is not checked here.",
+                settings_text("Select a saved proxy for new connections. Connection status is not checked here.", &self.language),
             )
             .color(colors.dialogs_text_fg),
         );
@@ -179,7 +180,7 @@ impl CacheChat {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Saving proxy settings…");
+                ui.label(settings_text("Saving proxy settings…", &self.language));
             });
         }
         ui.add_space(14.0);
@@ -191,10 +192,10 @@ impl CacheChat {
                 .corner_radius(9)
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
-                    ui.label("No saved proxies");
+                    ui.label(settings_text("No saved proxies", &self.language));
                     ui.add_space(3.0);
                     ui.label(
-                        egui::RichText::new("Add a SOCKS5 or HTTP proxy to get started.")
+                        egui::RichText::new(settings_text("Add a SOCKS5 or HTTP proxy to get started.", &self.language))
                             .color(colors.dialogs_text_fg),
                     );
                 });
@@ -223,23 +224,23 @@ impl CacheChat {
                                     .strong(),
                             );
                             let address = if proxy.kind == "websocket" {
-                                "Telegram WebSocket endpoints".to_owned()
+                                settings_text("Telegram WebSocket endpoints", &self.language)
                             } else {
                                 format!("{}:{}", proxy.host, proxy.port)
                             };
                             ui.label(egui::RichText::new(address).color(colors.window_fg));
                             if !proxy.username.is_empty() {
                                 ui.label(
-                                    egui::RichText::new("Authentication configured")
+                                    egui::RichText::new(settings_text("Authentication configured", &self.language))
                                         .small()
                                         .color(colors.dialogs_text_fg),
                                 );
                             }
                             ui.label(
                                 egui::RichText::new(if is_selected {
-                                    "Selected · not checked"
+                                    settings_text("Selected · not checked", &self.language)
                                 } else {
-                                    "Not checked"
+                                    settings_text("Not checked", &self.language)
                                 })
                                 .small()
                                 .color(if is_selected {
@@ -251,7 +252,7 @@ impl CacheChat {
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_enabled(!self.proxy_apply_pending, egui::Button::new("Remove"))
+                                .add_enabled(!self.proxy_apply_pending, egui::Button::new(settings_text("Remove", &self.language)))
                                 .clicked()
                             {
                                 remove = Some(index);
@@ -260,7 +261,7 @@ impl CacheChat {
                                 && ui
                                     .add_enabled(
                                         !self.proxy_apply_pending,
-                                        egui::Button::new("Use proxy"),
+                                        egui::Button::new(settings_text("Use proxy", &self.language)),
                                     )
                                     .clicked()
                             {
@@ -305,7 +306,7 @@ impl CacheChat {
                         ui.add_space(3.0);
                         ui.label(
                             egui::RichText::new(
-                                "Not supported by core yet. MTProto entries cannot be added or activated.",
+                                settings_text("Not supported by core yet. MTProto entries cannot be added or activated.", &self.language),
                             )
                             .color(colors.dialogs_text_fg),
                         );
@@ -320,7 +321,7 @@ impl CacheChat {
                 .corner_radius(9)
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new("Add proxy").size(15.0).strong());
+                    ui.label(egui::RichText::new(settings_text("Add proxy", &self.language)).size(15.0).strong());
                     ui.add_space(10.0);
                     egui::ComboBox::from_id_salt("proxy-draft-kind")
                         .selected_text(proxy_kind_label(&self.proxy_draft_kind))
@@ -332,42 +333,42 @@ impl CacheChat {
                             );
                             ui.selectable_value(&mut self.proxy_draft_kind, "http".into(), "HTTP");
                             ui.add_enabled_ui(false, |ui| {
-                                let _ = ui.selectable_label(false, "MTProto · not supported");
+                                let _ = ui.selectable_label(false, settings_text("MTProto · not supported", &self.language));
                             });
                         });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label("Host");
+                        ui.label(settings_text("Host", &self.language));
                         ui.add_sized(
                             vec2((ui.available_width() - 76.0).max(120.0), 32.0),
                             egui::TextEdit::singleline(&mut self.proxy_draft_host)
                                 .hint_text("proxy.example.com"),
                         );
-                        ui.label("Port");
+                        ui.label(settings_text("Port", &self.language));
                         ui.add_sized(
                             vec2(72.0, 32.0),
                             egui::TextEdit::singleline(&mut self.proxy_draft_port)
                                 .hint_text("1080"),
                         );
                     });
-                    egui::CollapsingHeader::new("Authentication (optional)")
+                    egui::CollapsingHeader::new(settings_text("Authentication (optional)", &self.language))
                         .id_salt("proxy-authentication")
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label("Username");
+                                ui.label(settings_text("Username", &self.language));
                                 ui.add_sized(
                                     vec2(ui.available_width(), 30.0),
                                     egui::TextEdit::singleline(&mut self.proxy_draft_username)
-                                        .hint_text("Username"),
+                                        .hint_text(settings_text("Username", &self.language)),
                                 );
                             });
                             ui.horizontal(|ui| {
-                                ui.label("Password");
+                                ui.label(settings_text("Password", &self.language));
                                 ui.add_sized(
                                     vec2(ui.available_width(), 30.0),
                                     egui::TextEdit::singleline(&mut self.proxy_draft_password)
                                         .password(true)
-                                        .hint_text("Password"),
+                                        .hint_text(settings_text("Password", &self.language)),
                                 );
                             });
                         });
@@ -378,12 +379,12 @@ impl CacheChat {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(!self.proxy_apply_pending, egui::Button::new("Save proxy"))
+                            .add_enabled(!self.proxy_apply_pending, egui::Button::new(settings_text("Save proxy", &self.language)))
                             .clicked()
                         {
                             save_draft = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(settings_text("Cancel", &self.language)).clicked() {
                             cancel_draft = true;
                         }
                     });
@@ -392,7 +393,7 @@ impl CacheChat {
 
         if self.active_proxy.is_some() {
             ui.add_space(8.0);
-            let disable = egui::Button::new("Disable proxy");
+            let disable = egui::Button::new(settings_text("Disable proxy", &self.language));
             if ui.add_enabled(!self.proxy_apply_pending, disable).clicked() {
                 selection = Some(usize::MAX);
             }
@@ -413,7 +414,7 @@ impl CacheChat {
                     self.proxy_add_open = false;
                     self.proxy_validation_error = None;
                     self.proxy_message = Some((
-                        "Proxy added to the list. Connection has not been checked.".into(),
+                        settings_text("Proxy added to the list. Connection has not been checked.", &self.language),
                         true,
                     ));
                     self.proxy_draft_host.clear();
@@ -439,7 +440,7 @@ impl CacheChat {
     fn proxy_draft_config(&self) -> Result<ProxyConfig, String> {
         let host = self.proxy_draft_host.trim();
         if !valid_proxy_host(host) {
-            return Err("Enter a valid host name, IPv4 address, or IPv6 address.".into());
+            return Err(settings_text("Enter a valid host name, IPv4 address, or IPv6 address.", &self.language));
         }
         let port = self
             .proxy_draft_port
@@ -447,9 +448,9 @@ impl CacheChat {
             .parse::<u16>()
             .ok()
             .filter(|port| *port > 0)
-            .ok_or_else(|| "Port must be a number from 1 to 65535.".to_owned())?;
+            .ok_or_else(|| settings_text("Port must be a number from 1 to 65535.", &self.language))?;
         if !self.proxy_draft_password.is_empty() && self.proxy_draft_username.trim().is_empty() {
-            return Err("Enter a username when setting a password.".into());
+            return Err(settings_text("Enter a username when setting a password.", &self.language));
         }
         let mut config = ProxyConfig {
             enabled: true,
@@ -463,9 +464,9 @@ impl CacheChat {
             .validate()
             .map_err(|error| match error.code.as_str() {
                 "PROXY_HOST_INVALID" => {
-                    "Enter a valid host name, IPv4 address, or IPv6 address.".to_owned()
+                    settings_text("Enter a valid host name, IPv4 address, or IPv6 address.", &self.language)
                 }
-                "PROXY_PORT_INVALID" => "Port must be a number from 1 to 65535.".to_owned(),
+                "PROXY_PORT_INVALID" => settings_text("Port must be a number from 1 to 65535.", &self.language),
                 _ => error.message,
             })?;
         config.enabled = false;
@@ -549,7 +550,7 @@ impl CacheChat {
                 self.proxy_apply_pending = false;
                 self.proxy_pending_selection = None;
                 self.proxy_pending_remove = None;
-                self.proxy_message = Some(("Could not save proxy settings.".into(), false));
+                self.proxy_message = Some((settings_text("Could not save proxy settings.", &self.language), false));
             }
         } else {
             let result = Profile::locate()
@@ -560,9 +561,9 @@ impl CacheChat {
                     self.finish_proxy_change(selection, remove);
                     self.proxy_message = Some((
                         if selection.is_some() {
-                            "Saved for future connections. Connection was not checked.".into()
+                            settings_text("Saved for future connections. Connection was not checked.", &self.language)
                         } else {
-                            "Proxy disabled. Connection was not checked.".into()
+                            settings_text("Proxy disabled. Connection was not checked.", &self.language)
                         },
                         true,
                     ));

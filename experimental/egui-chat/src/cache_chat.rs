@@ -36,6 +36,7 @@ use crate::photo_menu;
 mod media_grid;
 mod proxy_settings_ui;
 mod saved_messages_ui;
+mod theme_settings_ui;
 
 const PAGE_SIZE: usize = 80;
 /// Byte budget for decoded picture textures (RGBA pixels), following
@@ -693,12 +694,16 @@ fn notification_option(
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.set_width((ui.available_width() - 40.0).max(1.0));
+            ui.set_width((ui.available_width() - 56.0).max(1.0));
             ui.label(egui::RichText::new(title).size(15.0).strong());
             ui.label(egui::RichText::new(description).color(muted));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            changed = ui.checkbox(enabled, "").changed()
+            let colors = crate::theme::current(ui.ctx()).colors;
+            let switch = crate::visual_v2::v2_toggle_switch(ui, enabled, colors.window_active_text_fg, colors.slider_bg_inactive);
+            let on = *enabled;
+            switch.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), on, title));
+            changed = switch.changed();
         });
     });
     ui.add_space(8.0);
@@ -4809,6 +4814,8 @@ fn account_detail_row(
     let mut action = None;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
+            // Long bios wrap instead of running under the buttons.
+            ui.set_max_width((ui.available_width() - 150.0).max(1.0));
             ui.label(egui::RichText::new(label).small().color(muted));
             ui.add_space(2.0);
             if let Some(text) = value {
@@ -4823,12 +4830,12 @@ fn account_detail_row(
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if editable
-                && ui.add_enabled(edit_enabled, egui::Button::new("Edit")).clicked()
+                && ui.add_enabled(edit_enabled, egui::Button::new(settings_text("Edit", ""))).clicked()
             {
                 action = Some(AccountRowAction::Edit);
             }
             if let Some(value) = value
-                && ui.button("Copy").clicked()
+                && ui.button(settings_text("Copy", "")).clicked()
             {
                 action = Some(AccountRowAction::Copy(value.to_owned()));
             }
@@ -11970,9 +11977,9 @@ fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
             "settings-nav-chat",
             Icon::AllChats,
             "Chat Settings",
-            "chat settings appearance wallpaper interface scale message text size message alignment incoming outgoing left right large emoji emojis papel de parede escala",
+            "chat settings theme light dark system telegram themes wallpaper interface scale message text size tema claro escuro sistema papel de parede escala",
         ),
-        ("stickers", Icon::Sticker, "Stickers and Emoji", "stickers emoji figurinhas pacotes coleções"),
+        ("stickers", Icon::Sticker, "Stickers and Emoji", "stickers large emoji emojis grandes figurinhas pacotes coleções"),
         (
             "settings-nav-power",
             Icon::Animations,
@@ -11995,13 +12002,7 @@ fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
             "settings-nav-advanced",
             Icon::Settings,
             "Advanced",
-            "advanced general autostart startup connection proxy keyboard shortcuts avançado inicialização",
-        ),
-        (
-            "settings-nav-about",
-            Icon::InfoSidebar,
-            "About",
-            "about version help information",
+            "advanced general autostart startup connection proxy avançado inicialização conexão",
         ),
         ("shortcuts", Icon::Edit, "Keyboard Shortcuts", "atalhos teclado shortcuts"),
         ("faq", Icon::Link, "Telegram FAQ", "help ajuda perguntas frequentes"),
@@ -12013,11 +12014,11 @@ fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
 
 fn rustgram_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static str)] {
     &[
-        ("appearance", Icon::Wallpaper, "Appearance", "visual v2 v1 omarchy high contrast alto contraste sistema tema"),
-        ("alignment", Icon::AllChats, "Message Alignment", "incoming outgoing left right esquerda direita mensagens"),
-        ("themes", Icon::Photo, "Telegram themes", "temas catálogo restaurar perfil conversa reset"),
+        ("themes", Icon::Wallpaper, "Themes", "theme rustgram omarchy high contrast tema temas alto contraste conversa"),
+        ("appearance", Icon::AllChats, "Appearance", "visual v2 v1 layout message alignment incoming outgoing left right alinhamento esquerda direita mensagens"),
         ("performance", Icon::Animations, "Performance and diagnostics", "texturas textura memória cache texture repaint diagnóstico"),
         ("mcp", Icon::Bot, "MCP · Telegram", "mcp integrations servidor integrações permissões escopo ferramentas"),
+        ("settings-nav-about", Icon::InfoSidebar, "About", "about version help sobre versão"),
     ]
 }
 
@@ -12148,29 +12149,18 @@ fn settings_text(source: &str, language: &str) -> String {
         "Ask a Question" => "Fazer uma pergunta",
         "Performance and diagnostics" => "Desempenho e diagnóstico",
         "Search Rustgram" => "Buscar no Rustgram",
-        "Reset conversation theme" => "Restaurar tema local da conversa",
-        "Reset profile theme" => "Restaurar tema local do perfil",
-        "Remove shared Telegram theme" => "Remover tema compartilhado no Telegram",
         "Rustgram" => "Rustgram",
         "Customize Rustgram appearance, themes, and integrations." => "Personalize a aparência, os temas e as integrações do Rustgram.",
-        "Follow Omarchy" => "Seguir Omarchy",
         "High contrast" => "Alto contraste",
-        "Follow system theme" => "Seguir tema do sistema",
         "Theme for this conversation" => "Tema desta conversa",
         "Light" => "Claro",
         "Dark" => "Escuro",
-        "Global default" => "Padrão global",
-        "This preference applies to this conversation only." => "Esta preferência se aplica somente a esta conversa.",
         "Telegram themes" => "Temas do Telegram",
         "Retry loading themes" => "Tentar carregar temas novamente",
         "Connect to Telegram to load available themes." => "Conecte ao Telegram para carregar os temas disponíveis.",
-        "Refresh Telegram catalog" => "Atualizar catálogo do Telegram",
         "No shared themes available." => "Nenhum tema compartilhado disponível.",
         "chat" => "conversa",
         "profile" => "perfil",
-        "Use locally" => "Usar localmente",
-        "Apply in Telegram" => "Aplicar no Telegram",
-        "Use for this profile" => "Usar neste perfil",
         "Enable full access" => "Ativar acesso completo",
         "Enable read only" => "Ativar somente leitura",
         "Disable MCP" => "Desativar MCP",
@@ -12193,7 +12183,7 @@ fn settings_text(source: &str, language: &str) -> String {
         "Choose what appears in desktop message alerts." => "Escolha o que aparece nas notificações de mensagens.",
         "Manage downloaded media stored on this device." => "Gerencie as mídias baixadas neste dispositivo.",
         "Choose a proxy for new Telegram connections." => "Escolha um proxy para novas conexões do Telegram.",
-        "Connection details, startup, and shortcuts." => "Conexão, inicialização e atalhos.",
+        "Connection details and startup." => "Conexão e inicialização.",
         "Customize actions with key combinations that work for you." => {
             "Personalize ações com combinações de teclas."
         }
@@ -12233,6 +12223,235 @@ fn settings_text(source: &str, language: &str) -> String {
         "Enter inserts a new line; Ctrl+Enter sends." => {
             "Enter insere uma nova linha; Ctrl+Enter envia."
         }
+        "Hint" => "Dica",
+        "A password reset requested from another device takes effect on" => "Uma redefinição de senha pedida em outro dispositivo vale a partir de",
+        "Theme" => "Tema",
+        "Themes" => "Temas",
+        "System" => "Sistema",
+        "Default" => "Padrão",
+        "No theme" => "Sem tema",
+        "The Omarchy theme is active. Choosing one here replaces it." => "O tema Omarchy está ativo. Escolher um aqui o substitui.",
+        "Both of you see this theme in Telegram." => "Você e a outra pessoa veem este tema no Telegram.",
+        "Follows your desktop colors, including light and dark." => "Segue as cores do seu desktop, inclusive claro e escuro.",
+        "Light, dark or system is chosen in Settings → Chat Settings." => "Claro, escuro ou sistema: escolha em Configurações → Configurações de conversa.",
+        "Strengthens text colors in any theme." => "Reforça as cores do texto em qualquer tema.",
+        "Only in this conversation" => "Só nesta conversa",
+        "Changes this device only. Nobody else sees it." => "Muda só neste dispositivo. Ninguém mais vê.",
+        "Not set" => "Não definido",
+        "None" => "Nenhum",
+        "Add a few words about yourself" => "Escreva algo sobre você",
+        "First name (required)" => "Nome (obrigatório)",
+        "Last name (optional)" => "Sobrenome (opcional)",
+        "A few words about yourself" => "Algo sobre você",
+        "5–32 chars · empty to clear" => "5 a 32 caracteres · vazio para remover",
+        "Saving…" => "Salvando…",
+        "Save" => "Salvar",
+        "Cancel" => "Cancelar",
+        "Connect to Telegram to save changes." => "Conecte-se ao Telegram para salvar as alterações.",
+        "First name" => "Nome",
+        "Last name" => "Sobrenome",
+        "Username" => "Nome de usuário",
+        "Bio" => "Bio",
+        "Phone" => "Telefone",
+        "Not provided" => "Não informado",
+        "Read-only · changing phone number is not supported in this version." => "Somente leitura · esta versão não permite trocar o número.",
+        "Could not load account details" => "Não foi possível carregar os dados da conta",
+        "Retry" => "Tentar novamente",
+        "Loading account details…" => "Carregando dados da conta…",
+        "Sign in to view your account details." => "Entre para ver os dados da sua conta.",
+        "Copied to clipboard." => "Copiado.",
+        "First name cannot be empty." => "O nome não pode ficar vazio.",
+        "First name can be at most 64 characters." => "O nome pode ter até 64 caracteres.",
+        "Last name can be at most 64 characters." => "O sobrenome pode ter até 64 caracteres.",
+        "Use 5–32 letters, numbers, or underscores, starting with a letter." => "Use de 5 a 32 letras, números ou _, começando por uma letra.",
+        "Bio can be at most 70 characters." => "A bio pode ter até 70 caracteres.",
+        "Edit" => "Editar",
+        "Copy" => "Copiar",
+        "Automatic Lock" => "Bloqueio automático",
+        "Lock this profile after a period without keyboard, mouse, or touch input." => "Bloqueia este perfil após um período sem uso do teclado, mouse ou toque.",
+        "Never" => "Nunca",
+        "1 minute" => "1 minuto",
+        "5 minutes" => "5 minutos",
+        "1 hour" => "1 hora",
+        "Passcode protection" => "Proteção por senha",
+        "Enabled" => "Ativada",
+        "Set a passcode in Rustgram to use automatic locking." => "Defina uma senha no Rustgram para usar o bloqueio automático.",
+        "This profile stays unlocked until you lock it with Ctrl+L." => "Este perfil fica desbloqueado até você bloqueá-lo com Ctrl+L.",
+        "Your profile locks after the selected period without input." => "O perfil é bloqueado após o período escolhido sem uso.",
+        "Media Cache" => "Cache de mídia",
+        "Downloaded photos, videos, files, and avatars." => "Fotos, vídeos, arquivos e avatares baixados.",
+        "Refresh" => "Atualizar",
+        "Current size" => "Tamanho atual",
+        "Clearing…" => "Limpando…",
+        "Clear Cache" => "Limpar cache",
+        "Only downloaded media and cache files are removed." => "Remove apenas mídias baixadas e arquivos de cache.",
+        "Message history and account data are kept. Media can be downloaded again when needed." => "O histórico e os dados da conta são mantidos. As mídias podem ser baixadas de novo.",
+        "Auto-download media" => "Download automático de mídia",
+        "Download media up to the size limit without tapping it." => "Baixa mídias até o limite de tamanho sem precisar clicar.",
+        "Photos" => "Fotos",
+        "Download photos as soon as they appear on screen." => "Baixar fotos assim que aparecem na tela.",
+        "Videos" => "Vídeos",
+        "Download videos (and GIFs) as soon as they appear on screen." => "Baixar vídeos e GIFs assim que aparecem na tela.",
+        "Voice messages" => "Mensagens de voz",
+        "Download voice notes and audio for instant playback." => "Baixar mensagens de voz e áudios para tocar na hora.",
+        "Files" => "Arquivos",
+        "Download document attachments automatically." => "Baixar documentos automaticamente.",
+        "Up to" => "Até",
+        "No limit" => "Sem limite",
+        "Start with the system" => "Iniciar com o sistema",
+        "Start Rustgram automatically when you sign in to your device." => "Abre o Rustgram ao entrar no computador.",
+        "Unavailable in cache-only previews." => "Indisponível na prévia sem conexão.",
+        "Connection" => "Conexão",
+        "How Rustgram reaches Telegram on this device." => "Como o Rustgram se conecta ao Telegram neste dispositivo.",
+        "Connected" => "Conectado",
+        "Connecting…" => "Conectando…",
+        "Updating…" => "Atualizando…",
+        "Offline" => "Offline",
+        "Status" => "Status",
+        "Off" => "Desativado",
+        "Configure" => "Configurar",
+        "Calculating breakdown…" => "Calculando detalhes…",
+        "Documents" => "Documentos",
+        "Audio" => "Áudio",
+        "Stickers" => "Stickers",
+        "Other" => "Outros",
+        "Calculating…" => "Calculando…",
+        "Not loaded" => "Não carregado",
+        "Actions and key combinations" => "Ações e combinações de teclas",
+        "Restore defaults" => "Restaurar padrão",
+        "Choose Change, then press the combination you want. Escape cancels." => "Clique em Alterar e pressione a combinação desejada. Esc cancela.",
+        "Customized" => "Personalizado",
+        "Press keys…" => "Pressione…",
+        "Change" => "Alterar",
+        "Last Seen & Online" => "Visto por último e online",
+        "Profile Photo" => "Foto do perfil",
+        "Calls" => "Chamadas",
+        "Forwarded Messages" => "Mensagens encaminhadas",
+        "Sessions" => "Sessões",
+        "Cloud Password" => "Senha na nuvem",
+        "Who can see my last seen and online status?" => "Quem pode ver quando estive online?",
+        "Who can see my profile photo?" => "Quem pode ver minha foto do perfil?",
+        "Who can call me?" => "Quem pode me ligar?",
+        "Who can forward my messages?" => "Quem pode encaminhar minhas mensagens?",
+        "Signed-in devices for this account." => "Dispositivos conectados a esta conta.",
+        "The 2FA password for this account." => "A senha de verificação em duas etapas desta conta.",
+        "Everybody" => "Todos",
+        "My contacts" => "Meus contatos",
+        "Nobody" => "Ninguém",
+        "No sessions" => "Nenhuma sessão",
+        "Set" => "Definida",
+        "Could not load this rule." => "Não foi possível carregar esta regra.",
+        "Loading…" => "Carregando…",
+        "Never allow" => "Nunca permitir",
+        "Always allow" => "Sempre permitir",
+        "No exceptions." => "Nenhuma exceção.",
+        "Exception lists show as counts; editing them is not available yet." => "As exceções aparecem só como contagem; ainda não é possível editá-las.",
+        "Connect to Telegram to change this rule." => "Conecte-se ao Telegram para alterar esta regra.",
+        "Could not start saving." => "Não foi possível salvar.",
+        "Could not load privacy rules." => "Não foi possível carregar as regras de privacidade.",
+        "Loading sessions…" => "Carregando sessões…",
+        "No active sessions found." => "Nenhuma sessão ativa encontrada.",
+        "Current session" => "Sessão atual",
+        "Signing out of other devices is not available yet." => "Ainda não é possível encerrar sessões em outros dispositivos.",
+        "Could not load sessions." => "Não foi possível carregar as sessões.",
+        "Loading password status…" => "Carregando status da senha…",
+        "A cloud password is set." => "Há uma senha na nuvem definida.",
+        "No cloud password is set." => "Nenhuma senha na nuvem definida.",
+        "A recovery email is configured." => "Há um e-mail de recuperação configurado.",
+        "Could not load the cloud password status." => "Não foi possível carregar o status da senha na nuvem.",
+        "Changing the cloud password is not available yet." => "Ainda não é possível alterar a senha na nuvem.",
+        "Open the connected profile to manage its passcode." => "Abra o perfil conectado para gerenciar a senha.",
+        "Set passcode" => "Definir senha",
+        "Change passcode" => "Alterar senha",
+        "Turn off" => "Desativar",
+        "Set a passcode" => "Definir uma senha",
+        "Turn off passcode protection" => "Desativar a proteção por senha",
+        "Current passcode" => "Senha atual",
+        "New passcode · at least 4 characters" => "Nova senha · mínimo de 4 caracteres",
+        "Confirm new passcode" => "Confirme a nova senha",
+        "Encrypting profile data…" => "Criptografando os dados do perfil…",
+        "Changing passcode…" => "Alterando a senha…",
+        "Decrypting profile data…" => "Descriptografando os dados do perfil…",
+        "Turn off passcode" => "Desativar senha",
+        "Blocked Users" => "Usuários bloqueados",
+        "Unblocking…" => "Desbloqueando…",
+        "Unblock" => "Desbloquear",
+        "Nobody is blocked." => "Ninguém está bloqueado.",
+        "Connect to load this account's blocked users." => "Conecte-se para carregar os usuários bloqueados.",
+        "Could not load blocked users." => "Não foi possível carregar os usuários bloqueados.",
+        "Clear downloaded media cache?" => "Limpar o cache de mídia?",
+        "This removes locally downloaded photos, videos, files, and avatars. Message history and account data are kept." => "Remove fotos, vídeos, arquivos e avatares baixados neste dispositivo. O histórico e os dados da conta são mantidos.",
+        "Could not clear the local media cache." => "Não foi possível limpar o cache de mídia.",
+        "Could not read the local media cache." => "Não foi possível ler o cache de mídia.",
+        "Proxy list" => "Lista de proxies",
+        "＋ Add Proxy" => "＋ Adicionar proxy",
+        "Select a saved proxy for new connections. Connection status is not checked here." => "Escolha um proxy salvo para novas conexões. O funcionamento não é testado aqui.",
+        "Saving proxy settings…" => "Salvando proxy…",
+        "No saved proxies" => "Nenhum proxy salvo",
+        "Add a SOCKS5 or HTTP proxy to get started." => "Adicione um proxy SOCKS5 ou HTTP para começar.",
+        "Telegram WebSocket endpoints" => "Endereços WebSocket do Telegram",
+        "Authentication configured" => "Autenticação configurada",
+        "Selected · not checked" => "Selecionado · não testado",
+        "Not checked" => "Não testado",
+        "Remove" => "Remover",
+        "Use proxy" => "Usar proxy",
+        "Not supported by core yet. MTProto entries cannot be added or activated." => "Ainda não há suporte a MTProto. Não é possível adicionar nem ativar esse tipo.",
+        "Add proxy" => "Adicionar proxy",
+        "MTProto · not supported" => "MTProto · sem suporte",
+        "Host" => "Servidor",
+        "Port" => "Porta",
+        "Authentication (optional)" => "Autenticação (opcional)",
+        "Password" => "Senha",
+        "Save proxy" => "Salvar proxy",
+        "Disable proxy" => "Desativar proxy",
+        "Proxy added to the list. Connection has not been checked." => "Proxy adicionado à lista. A conexão não foi testada.",
+        "Enter a valid host name, IPv4 address, or IPv6 address." => "Informe um servidor, IPv4 ou IPv6 válido.",
+        "Port must be a number from 1 to 65535." => "A porta deve ser um número de 1 a 65535.",
+        "Enter a username when setting a password." => "Informe um usuário ao definir uma senha.",
+        "Could not save proxy settings." => "Não foi possível salvar o proxy.",
+        "Saved for future connections. Connection was not checked." => "Salvo para as próximas conexões. A conexão não foi testada.",
+        "Proxy disabled. Connection was not checked." => "Proxy desativado. A conexão não foi testada.",
+        "Open Saved Messages" => "Abrir Mensagens salvas",
+        "Open archived chats" => "Abrir conversas arquivadas",
+        "Previous chat" => "Conversa anterior",
+        "Next chat" => "Próxima conversa",
+        "Previous chat (PageUp)" => "Conversa anterior (PageUp)",
+        "Next chat (PageDown)" => "Próxima conversa (PageDown)",
+        "Previous chat (Tab)" => "Conversa anterior (Tab)",
+        "Next chat (Tab)" => "Próxima conversa (Tab)",
+        "Go to first conversation" => "Ir para a primeira conversa",
+        "Go to last conversation" => "Ir para a última conversa",
+        "Previous unread chat" => "Conversa não lida anterior",
+        "Next unread chat" => "Próxima conversa não lida",
+        "Previous folder" => "Pasta anterior",
+        "Next folder" => "Próxima pasta",
+        "Show All Chats folder" => "Mostrar todas as conversas",
+        "Close current chat" => "Fechar a conversa atual",
+        "Show people and contacts" => "Mostrar contatos",
+        "Lock the protected profile" => "Bloquear o perfil",
+        "Mark conversation as read" => "Marcar conversa como lida",
+        "Mark conversation as unread" => "Marcar conversa como não lida",
+        "Save or restore draft" => "Guardar ou restaurar rascunho",
+        "Open conversation menu" => "Abrir o menu da conversa",
+        "Toggle the Info panel" => "Mostrar ou ocultar o painel de informações",
+        "Global search" => "Busca global",
+        "Search in current chat" => "Buscar na conversa atual",
+        "Toggle night mode" => "Alternar modo noturno",
+        "Mute or unmute current chat" => "Silenciar ou reativar a conversa atual",
+        "Open pinned chat 1" => "Abrir conversa fixada 1",
+        "Open pinned chat 2" => "Abrir conversa fixada 2",
+        "Open pinned chat 3" => "Abrir conversa fixada 3",
+        "Open pinned chat 4" => "Abrir conversa fixada 4",
+        "Open pinned chat 5" => "Abrir conversa fixada 5",
+        "Open pinned chat 6" => "Abrir conversa fixada 6",
+        "Open pinned chat 7" => "Abrir conversa fixada 7",
+        "Open pinned chat 8" => "Abrir conversa fixada 8",
+        "Open folder 1" => "Abrir pasta 1",
+        "Open folder 2" => "Abrir pasta 2",
+        "Open folder 3" => "Abrir pasta 3",
+        "Open folder 4" => "Abrir pasta 4",
+        "Open folder 5" => "Abrir pasta 5",
+        "Open folder 6" => "Abrir pasta 6",
         _ => source,
     };
     portuguese.to_owned()
@@ -19150,14 +19369,14 @@ impl CacheChat {
         self.blocked_users_error = None;
         if !self.live || !self.connected {
             self.blocked_users_loading = false;
-            self.blocked_users_error = Some("Connect to load this account's blocked users.".into());
+            self.blocked_users_error = Some(settings_text("Connect to load this account's blocked users.", &self.language));
             return;
         }
         if self.request.send(Request::BlockedUsers).is_ok() {
             self.blocked_users_request_sent = true;
         } else {
             self.blocked_users_loading = false;
-            self.blocked_users_error = Some("Could not load blocked users.".into());
+            self.blocked_users_error = Some(settings_text("Could not load blocked users.", &self.language));
         }
     }
 
@@ -19171,14 +19390,10 @@ impl CacheChat {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Blocked Users").size(15.0).strong());
+                        ui.label(egui::RichText::new(settings_text("Blocked Users", &self.language)).size(15.0).strong());
                         ui.add_space(4.0);
                         let count = self.blocked_users.len();
-                        let summary = if count == 1 {
-                            "1 blocked user".to_owned()
-                        } else {
-                            format!("{count} blocked users")
-                        };
+                        let summary = self.settings_count(count, ["blocked user", "blocked users"], ["usuário bloqueado", "usuários bloqueados"]);
                         ui.label(egui::RichText::new(summary).color(theme.colors.dialogs_text_fg));
                     });
                     ui.with_layout(
@@ -19187,7 +19402,7 @@ impl CacheChat {
                             if ui
                                 .add_enabled(
                                     !self.cache_only && !self.blocked_users_loading,
-                                    egui::Button::new("Refresh"),
+                                    egui::Button::new(settings_text("Refresh", &self.language)),
                                 )
                                 .clicked()
                             {
@@ -19200,19 +19415,19 @@ impl CacheChat {
                 ui.separator();
                 ui.add_space(10.0);
                 if self.blocked_users_loading {
-                    ui.weak("Loading…");
+                    ui.weak(settings_text("Loading…", &self.language));
                     return;
                 }
                 let error = self.blocked_users_error.clone();
                 if let Some(error) = error {
                     ui.colored_label(theme.colors.attention_button_fg, error);
-                    if ui.add(egui::Button::new("Retry")).clicked() {
+                    if ui.add(egui::Button::new(settings_text("Retry", &self.language))).clicked() {
                         self.request_blocked_users();
                     }
                     return;
                 }
                 if self.cache_only && !self.blocked_users_fixture {
-                    ui.weak("Unavailable in cache-only previews.");
+                    ui.weak(settings_text("Unavailable in cache-only previews.", &self.language));
                     return;
                 }
                 let count = self.blocked_users.len();
@@ -19233,9 +19448,9 @@ impl CacheChat {
                             |ui| {
                                 let pending = self.unblock_user_pending == Some(user.id);
                                 let button = egui::Button::new(if pending {
-                                    "Unblocking…"
+                                    settings_text("Unblocking…", &self.language)
                                 } else {
-                                    "Unblock"
+                                    settings_text("Unblock", &self.language)
                                 })
                                 .corner_radius(7);
                                 if ui.add_enabled(!pending && !self.cache_only, button).clicked() {
@@ -19249,7 +19464,7 @@ impl CacheChat {
                     }
                 }
                 if count == 0 {
-                    ui.weak("Nobody is blocked.");
+                    ui.weak(settings_text("Nobody is blocked.", &self.language));
                 }
             });
     }
@@ -19266,12 +19481,12 @@ impl CacheChat {
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 let rows = [
-                    (PrivacyPane::LastSeen, "privacy-last-seen", Icon::Read, "Last Seen & Online"),
-                    (PrivacyPane::ProfilePhoto, "privacy-photo", Icon::Photo, "Profile Photo"),
-                    (PrivacyPane::Calls, "privacy-calls", Icon::Voice, "Calls"),
-                    (PrivacyPane::Forwards, "privacy-forwards", Icon::Forward, "Forwarded Messages"),
-                    (PrivacyPane::Sessions, "privacy-sessions", Icon::InfoSidebar, "Sessions"),
-                    (PrivacyPane::CloudPassword, "privacy-password", Icon::Lock, "Cloud Password"),
+                    (PrivacyPane::LastSeen, "privacy-last-seen", Icon::Read, settings_text("Last Seen & Online", &self.language)),
+                    (PrivacyPane::ProfilePhoto, "privacy-photo", Icon::Photo, settings_text("Profile Photo", &self.language)),
+                    (PrivacyPane::Calls, "privacy-calls", Icon::Voice, settings_text("Calls", &self.language)),
+                    (PrivacyPane::Forwards, "privacy-forwards", Icon::Forward, settings_text("Forwarded Messages", &self.language)),
+                    (PrivacyPane::Sessions, "privacy-sessions", Icon::InfoSidebar, settings_text("Sessions", &self.language)),
+                    (PrivacyPane::CloudPassword, "privacy-password", Icon::Lock, settings_text("Cloud Password", &self.language)),
                 ];
                 let mut picked = None;
                 for (pane, id, icon, label) in rows {
@@ -19279,7 +19494,7 @@ impl CacheChat {
                         ui,
                         id,
                         icon,
-                        label,
+                        &label,
                         true,
                         self.privacy_summary(pane).as_deref(),
                         false,
@@ -19316,13 +19531,12 @@ impl CacheChat {
                 self.privacy_rules.get(&key).map(|setting| {
                     let exceptions = setting.always_allow.len() + setting.never_allow.len();
                     if exceptions == 0 {
-                        setting.visibility.label().to_owned()
+                        settings_text(setting.visibility.label(), &self.language)
                     } else {
                         format!(
-                            "{} · {} exception{}",
-                            setting.visibility.label(),
-                            exceptions,
-                            if exceptions == 1 { "" } else { "s" }
+                            "{} · {}",
+                            settings_text(setting.visibility.label(), &self.language),
+                            self.settings_count(exceptions, ["exception", "exceptions"], ["exceção", "exceções"]),
                         )
                     }
                 })
@@ -19336,13 +19550,12 @@ impl CacheChat {
                 }
                 let count = self.privacy_sessions.len();
                 Some(match count {
-                    0 => "No sessions".into(),
-                    1 => "1 session".into(),
-                    _ => format!("{count} sessions"),
+                    0 => settings_text("No sessions", &self.language),
+                    _ => self.settings_count(count, ["session", "sessions"], ["sessão", "sessões"]),
                 })
             }
             PrivacyPane::CloudPassword => match &self.privacy_cloud_password {
-                Some(status) => Some(if status.set { "Set" } else { "Not set" }.into()),
+                Some(status) => Some(if status.set { settings_text("Set", &self.language) } else { settings_text("Not set", &self.language) }.into()),
                 None if self.privacy_cloud_password_loading => Some("…".into()),
                 None => None,
             },
@@ -19368,10 +19581,10 @@ impl CacheChat {
             .backdrop_color(Color32::from_black_alpha(170))
             .show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 72.0).clamp(1.0, 480.0));
-                ui.heading(pane.title());
+                ui.heading(settings_text(pane.title(), &self.language));
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(pane.question()).color(theme.colors.dialogs_text_fg),
+                    egui::RichText::new(settings_text(pane.question(), &self.language)).color(theme.colors.dialogs_text_fg),
                 );
                 ui.add_space(16.0);
                 match pane {
@@ -19415,11 +19628,11 @@ impl CacheChat {
             if self.privacy_rules_pending.contains(&key) {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.weak("Loading…");
+                    ui.weak(settings_text("Loading…", &self.language));
                 });
             } else {
-                ui.weak("Could not load this rule.");
-                if ui.add(egui::Button::new("Retry")).clicked() {
+                ui.weak(settings_text("Could not load this rule.", &self.language));
+                if ui.add(egui::Button::new(settings_text("Retry", &self.language))).clicked() {
                     self.request_privacy_rule(key);
                 }
             }
@@ -19435,7 +19648,7 @@ impl CacheChat {
             privacy::Visibility::Contacts,
             privacy::Visibility::Nobody,
         ] {
-            ui.radio_value(&mut selected, visibility, visibility.label());
+            ui.radio_value(&mut selected, visibility, settings_text(visibility.label(), &self.language));
             ui.add_space(2.0);
         }
         ui.add_space(10.0);
@@ -19444,43 +19657,37 @@ impl CacheChat {
         if !setting.never_allow.is_empty() {
             let count = setting.never_allow.len();
             ui.horizontal(|ui| {
-                ui.label("Never allow");
+                ui.label(settings_text("Never allow", &self.language));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(format!(
-                        "{count} user{}",
-                        if count == 1 { "" } else { "s" }
-                    ));
+                    ui.weak(self.settings_count(count, ["user", "users"], ["usuário", "usuários"]));
                 });
             });
         }
         if !setting.always_allow.is_empty() {
             let count = setting.always_allow.len();
             ui.horizontal(|ui| {
-                ui.label("Always allow");
+                ui.label(settings_text("Always allow", &self.language));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(format!(
-                        "{count} user{}",
-                        if count == 1 { "" } else { "s" }
-                    ));
+                    ui.weak(self.settings_count(count, ["user", "users"], ["usuário", "usuários"]));
                 });
             });
         }
         if setting.always_allow.is_empty() && setting.never_allow.is_empty() {
-            ui.weak("No exceptions.");
+            ui.weak(settings_text("No exceptions.", &self.language));
         }
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new("Exception lists show as counts; editing them is not available yet.")
+            egui::RichText::new(settings_text("Exception lists show as counts; editing them is not available yet.", &self.language))
                 .small()
                 .color(theme.colors.dialogs_text_fg),
         );
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
+            if ui.button(settings_text("Cancel", &self.language)).clicked() {
                 *close = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if self.privacy_saving { "Saving…" } else { "Save" };
+                let label = if self.privacy_saving { settings_text("Saving…", &self.language) } else { settings_text("Save", &self.language) };
                 if ui.add_enabled(can_save, egui::Button::new(label)).clicked() {
                     *save = Some(selected);
                 }
@@ -19496,13 +19703,13 @@ impl CacheChat {
             ui.weak(note);
         } else if !self.live || !self.connected {
             ui.add_space(8.0);
-            ui.weak("Connect to Telegram to change this rule.");
+            ui.weak(settings_text("Connect to Telegram to change this rule.", &self.language));
         }
         if self.privacy_saving {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.weak("Saving…");
+                ui.weak(settings_text("Saving…", &self.language));
             });
         } else if let Some(error) = &self.privacy_rules_error {
             ui.add_space(8.0);
@@ -19526,7 +19733,7 @@ impl CacheChat {
             self.privacy_saving = true;
             self.privacy_rules_error = None;
         } else {
-            self.privacy_rules_error = Some("Could not start saving.".into());
+            self.privacy_rules_error = Some(settings_text("Could not start saving.", &self.language));
         }
     }
 
@@ -19542,7 +19749,7 @@ impl CacheChat {
         if self.request.send(Request::PrivacySetting(key)).is_ok() {
             self.privacy_rules_pending.push(key);
         } else {
-            self.privacy_rules_error = Some("Could not load privacy rules.".into());
+            self.privacy_rules_error = Some(settings_text("Could not load privacy rules.", &self.language));
         }
     }
 
@@ -19552,15 +19759,15 @@ impl CacheChat {
         if self.privacy_sessions_loading {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.weak("Loading sessions…");
+                ui.weak(settings_text("Loading sessions…", &self.language));
             });
         } else if let Some(error) = self.privacy_sessions_error.clone() {
             ui.colored_label(theme.colors.attention_button_fg, error);
-            if ui.add(egui::Button::new("Retry")).clicked() {
+            if ui.add(egui::Button::new(settings_text("Retry", &self.language))).clicked() {
                 self.retry_privacy_sessions();
             }
         } else if self.privacy_sessions.is_empty() {
-            ui.weak("No active sessions found.");
+            ui.weak(settings_text("No active sessions found.", &self.language));
         }
         let sessions = self.privacy_sessions.clone();
         for (index, session) in sessions.iter().enumerate() {
@@ -19573,7 +19780,7 @@ impl CacheChat {
                 ui.label(egui::RichText::new(&session.device_model).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if session.current {
-                        ui.colored_label(theme.colors.window_active_text_fg, "Current session");
+                        ui.colored_label(theme.colors.window_active_text_fg, settings_text("Current session", &self.language));
                     }
                 });
             });
@@ -19631,7 +19838,11 @@ impl CacheChat {
             let created = session_date(i64::from(session.date_created));
             let active = session_date(i64::from(session.date_active));
             ui.label(
-                egui::RichText::new(format!("Created {created} · Last active {active}"))
+                egui::RichText::new(if crate::rich_text::language_is_english(&self.language) {
+                    format!("Created {created} · Last active {active}")
+                } else {
+                    format!("Criada em {created} · Última atividade em {active}")
+                })
                     .small()
                     .color(theme.colors.dialogs_text_fg),
             );
@@ -19640,10 +19851,16 @@ impl CacheChat {
         ui.separator();
         ui.add_space(8.0);
         ui.label(
-            egui::RichText::new("Signing out of other devices is not available yet.")
+            egui::RichText::new(settings_text("Signing out of other devices is not available yet.", &self.language))
                 .small()
                 .color(theme.colors.dialogs_text_fg),
         );
+    }
+
+    /// "3 sessions" / "3 sessões" in the interface language.
+    fn settings_count(&self, count: usize, english: [&str; 2], portuguese: [&str; 2]) -> String {
+        let forms = if crate::rich_text::language_is_english(&self.language) { english } else { portuguese };
+        format!("{count} {}", forms[usize::from(count != 1)])
     }
 
     fn retry_privacy_sessions(&mut self) {
@@ -19654,7 +19871,7 @@ impl CacheChat {
         if self.request.send(Request::Sessions).is_ok() {
             self.privacy_sessions_loading = true;
         } else {
-            self.privacy_sessions_error = Some("Could not load sessions.".into());
+            self.privacy_sessions_error = Some(settings_text("Could not load sessions.", &self.language));
         }
     }
 
@@ -19664,31 +19881,31 @@ impl CacheChat {
         if self.privacy_cloud_password_loading {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.weak("Loading password status…");
+                ui.weak(settings_text("Loading password status…", &self.language));
             });
         } else if let Some(error) = self.privacy_cloud_password_error.clone() {
             ui.colored_label(theme.colors.attention_button_fg, error);
-            if ui.add(egui::Button::new("Retry")).clicked() {
+            if ui.add(egui::Button::new(settings_text("Retry", &self.language))).clicked() {
                 self.retry_privacy_cloud_password();
             }
         } else if let Some(status) = &self.privacy_cloud_password {
             ui.label(
                 egui::RichText::new(if status.set {
-                    "A cloud password is set."
+                    settings_text("A cloud password is set.", &self.language)
                 } else {
-                    "No cloud password is set."
+                    settings_text("No cloud password is set.", &self.language)
                 })
                 .strong(),
             );
             if let Some(hint) = &status.hint {
                 ui.label(
-                    egui::RichText::new(format!("Hint: {hint}"))
+                    egui::RichText::new(format!("{}: {hint}", settings_text("Hint", &self.language)))
                         .color(theme.colors.dialogs_text_fg),
                 );
             }
             if status.has_recovery {
                 ui.label(
-                    egui::RichText::new("A recovery email is configured.")
+                    egui::RichText::new(settings_text("A recovery email is configured.", &self.language))
                         .color(theme.colors.dialogs_text_fg),
                 );
             }
@@ -19696,17 +19913,17 @@ impl CacheChat {
                 let date = session_date(i64::from(reset_date));
                 ui.colored_label(
                     theme.colors.attention_button_fg,
-                    format!("A password reset requested from another device takes effect on {date}."),
+                    format!("{} {date}.", settings_text("A password reset requested from another device takes effect on", &self.language)),
                 );
             }
         } else {
-            ui.weak("Could not load the cloud password status.");
+            ui.weak(settings_text("Could not load the cloud password status.", &self.language));
         }
         ui.add_space(14.0);
         ui.separator();
         ui.add_space(8.0);
         ui.label(
-            egui::RichText::new("Changing the cloud password is not available yet.")
+            egui::RichText::new(settings_text("Changing the cloud password is not available yet.", &self.language))
                 .small()
                 .color(theme.colors.dialogs_text_fg),
         );
@@ -23338,11 +23555,11 @@ impl CacheChat {
         if self.cache_only {
             format_cache_size(DEMO_CACHE_SIZE)
         } else if self.media_cache_loading {
-            "Calculating…".to_owned()
+            settings_text("Calculating…", &self.language)
         } else {
             self.media_cache_size
                 .map(format_cache_size)
-                .unwrap_or_else(|| "Not loaded".to_owned())
+                .unwrap_or_else(|| settings_text("Not loaded", &self.language))
         }
     }
 
@@ -31011,12 +31228,12 @@ impl CacheChat {
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(420.0);
-                ui.heading("Keyboard shortcuts");
+                ui.heading(settings_text("Keyboard Shortcuts", &self.language));
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
                     for action in crate::shortcuts::ShortcutAction::ALL {
                         ui.horizontal(|ui| {
-                            ui.label(action.label());
+                            ui.label(settings_text(action.label(), &self.language));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -31281,7 +31498,7 @@ impl CacheChat {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Actions and key combinations").strong(),
+                        egui::RichText::new(settings_text("Actions and key combinations", &self.language)).strong(),
                     );
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -31289,7 +31506,7 @@ impl CacheChat {
                             if ui
                                 .add_enabled(
                                     !self.shortcut_bindings.is_empty(),
-                                    egui::Button::new("Restore defaults"),
+                                    egui::Button::new(settings_text("Restore defaults", &self.language)),
                                 )
                                 .clicked()
                             {
@@ -31303,7 +31520,7 @@ impl CacheChat {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "Choose Change, then press the combination you want. Escape cancels.",
+                        settings_text("Choose Change, then press the combination you want. Escape cancels.", &self.language),
                     )
                     .small()
                     .color(theme.colors.dialogs_text_fg),
@@ -31329,10 +31546,10 @@ impl CacheChat {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
-                                            ui.label(action.label());
+                                            ui.label(settings_text(action.label(), &self.language));
                                             if customized {
                                                 ui.label(
-                                                    egui::RichText::new("Customized")
+                                                    egui::RichText::new(settings_text("Customized", &self.language))
                                                         .small()
                                                         .color(theme.colors.window_active_text_fg),
                                                 );
@@ -31343,9 +31560,9 @@ impl CacheChat {
                                             |ui| {
                                                 let capturing = self.shortcut_capture == Some(action);
                                                 let label = if capturing {
-                                                    "Press keys…"
+                                                    settings_text("Press keys…", &self.language)
                                                 } else {
-                                                    "Change"
+                                                    settings_text("Change", &self.language)
                                                 };
                                                 if ui
                                                     .add_sized(
@@ -31435,7 +31652,7 @@ impl CacheChat {
         } else if self.settings_language {
             "Choose a language for the interface and date formatting."
         } else if self.settings_advanced {
-            "Connection details, startup, and shortcuts."
+            "Connection details and startup."
         } else if self.settings_extra_page.is_some() {
             ""
         } else if self.settings_shortcuts {
@@ -31561,7 +31778,7 @@ impl CacheChat {
                                             continue;
                                         }
                                         if shown > 0 && query.is_empty() && matches!(id,
-                                            "settings-nav-chat" | "settings-nav-advanced" | "faq" | "mcp") {
+                                            "settings-nav-chat" | "settings-nav-advanced" | "faq" | "mcp" | "settings-nav-about") {
                                             ui.add_space(6.0);
                                             ui.separator();
                                             ui.add_space(6.0);
@@ -31602,7 +31819,10 @@ impl CacheChat {
                                                         self.settings_extra_page = Some((id, source));
                                                         self.load_settings_stickers();
                                                     }
-                                                    _ => self.settings_extra_page = Some((id, source)),
+                                                    _ => {
+                                                        if id == "themes" { self.load_omarchy_palette(); }
+                                                        self.settings_extra_page = Some((id, source));
+                                                    }
                                                 }
                                             }
                                         }
@@ -31711,22 +31931,22 @@ impl CacheChat {
                                             (
                                                 AccountEditField::FirstName,
                                                 first_display,
-                                                "Not set",
+                                                settings_text("Not set", &self.language),
                                             ),
                                             (
                                                 AccountEditField::LastName,
                                                 last_display,
-                                                "Not set",
+                                                settings_text("Not set", &self.language),
                                             ),
                                             (
                                                 AccountEditField::Username,
                                                 username_display.as_deref(),
-                                                "None",
+                                                settings_text("None", &self.language),
                                             ),
                                             (
                                                 AccountEditField::Bio,
                                                 bio_display,
-                                                "Add a few words about yourself",
+                                                settings_text("Add a few words about yourself", &self.language),
                                             ),
                                         ];
 
@@ -31749,7 +31969,7 @@ impl CacheChat {
 
                                                 ui.horizontal(|ui| {
                                                     ui.label(
-                                                        egui::RichText::new(field.label())
+                                                        egui::RichText::new(settings_text(field.label(), &self.language))
                                                             .small()
                                                             .strong()
                                                             .color(
@@ -31770,7 +31990,7 @@ impl CacheChat {
                                                                     )
                                                                 }
                                                                 AccountEditField::Username => {
-                                                                    "5–32 chars · empty to clear"
+                                                                    settings_text("5–32 chars · empty to clear", &self.language)
                                                                         .to_owned()
                                                                 }
                                                                 AccountEditField::Bio => format!(
@@ -31802,7 +32022,7 @@ impl CacheChat {
                                                             )
                                                             .background_color(theme.colors.window_bg)
                                                             .margin(egui::Margin::symmetric(8, 6))
-                                                            .hint_text("First name (required)")
+                                                            .hint_text(settings_text("First name (required)", &self.language))
                                                             .char_limit(64)
                                                             .desired_width(f32::INFINITY),
                                                         );
@@ -31828,7 +32048,7 @@ impl CacheChat {
                                                             )
                                                             .background_color(theme.colors.window_bg)
                                                             .margin(egui::Margin::symmetric(8, 6))
-                                                            .hint_text("Last name (optional)")
+                                                            .hint_text(settings_text("Last name (optional)", &self.language))
                                                             .char_limit(64)
                                                             .desired_width(f32::INFINITY),
                                                         );
@@ -31892,7 +32112,7 @@ impl CacheChat {
                                                             .background_color(theme.colors.window_bg)
                                                             .margin(egui::Margin::symmetric(8, 6))
                                                             .hint_text(
-                                                                "A few words about yourself",
+                                                                settings_text("A few words about yourself", &self.language),
                                                             )
                                                             .desired_rows(2)
                                                             .char_limit(70)
@@ -31929,9 +32149,9 @@ impl CacheChat {
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
                                                     let save_label = if edit.waiting {
-                                                        "Saving…"
+                                                        settings_text("Saving…", &self.language)
                                                     } else {
-                                                        "Save"
+                                                        settings_text("Save", &self.language)
                                                     };
                                                     let save_btn = if can_save {
                                                         egui::Button::new(
@@ -31951,7 +32171,7 @@ impl CacheChat {
                                                     if ui
                                                         .add_enabled(
                                                             !edit.waiting,
-                                                            egui::Button::new("Cancel"),
+                                                            egui::Button::new(settings_text("Cancel", &self.language)),
                                                         )
                                                         .clicked()
                                                         || (escape_pressed && !edit.waiting)
@@ -31969,15 +32189,15 @@ impl CacheChat {
                                                     } else if !live || !connected {
                                                         ui.add_space(6.0);
                                                         ui.weak(
-                                                            "Connect to Telegram to save changes.",
+                                                            settings_text("Connect to Telegram to save changes.", &self.language),
                                                         );
                                                     }
                                                 });
                                             } else if let Some(action) = account_detail_row(
                                                 ui,
-                                                field.label(),
+                                                &settings_text(field.label(), &self.language),
                                                 display_value,
-                                                empty_text,
+                                                &empty_text,
                                                 None,
                                                 true,
                                                 !edit_busy,
@@ -31998,12 +32218,10 @@ impl CacheChat {
                                         if let Some(AccountRowAction::Copy(value)) =
                                             account_detail_row(
                                                 ui,
-                                                "Phone",
+                                                &settings_text("Phone", &self.language),
                                                 phone_display,
-                                                "Not provided",
-                                                Some(
-                                                    "Read-only · changing phone number is not supported in this version.",
-                                                ),
+                                                &settings_text("Not provided", &self.language),
+                                                Some(&settings_text("Read-only · changing phone number is not supported in this version.", &self.language)),
                                                 false,
                                                 false,
                                                 theme.colors.dialogs_text_fg,
@@ -32013,7 +32231,7 @@ impl CacheChat {
                                         }
                                     } else if let Some(error) = self.my_account_error.clone() {
                                         ui.label(
-                                            egui::RichText::new("Could not load account details")
+                                            egui::RichText::new(settings_text("Could not load account details", &self.language))
                                                 .strong(),
                                         );
                                         ui.add_space(4.0);
@@ -32022,19 +32240,19 @@ impl CacheChat {
                                                 .color(theme.colors.dialogs_text_fg),
                                         );
                                         ui.add_space(12.0);
-                                        if ui.button("Retry").clicked() {
+                                        if ui.button(settings_text("Retry", &self.language)).clicked() {
                                             self.my_account_requested = false;
                                             self.my_account_error = None;
                                         }
                                     } else if self.connected {
                                         ui.horizontal(|ui| {
                                             ui.spinner();
-                                            ui.label("Loading account details…");
+                                            ui.label(settings_text("Loading account details…", &self.language));
                                         });
                                     } else {
                                         ui.label(
                                             egui::RichText::new(
-                                                "Sign in to view your account details.",
+                                                settings_text("Sign in to view your account details.", &self.language),
                                             )
                                             .color(theme.colors.dialogs_text_fg),
                                         );
@@ -32043,7 +32261,7 @@ impl CacheChat {
                         });
                     if let Some(value) = copied_value {
                         ui.ctx().copy_text(value);
-                        self.notify("Copied to clipboard.");
+                        self.notify(settings_text("Copied to clipboard.", &self.language));
                     }
                     if cancel_edit {
                         self.my_account_edit = None;
@@ -32081,21 +32299,21 @@ impl CacheChat {
                                         .inner_margin(egui::Margin::same(18))
                                         .show(ui, |ui| {
                                             ui.label(
-                                                egui::RichText::new("Automatic Lock")
+                                                egui::RichText::new(settings_text("Automatic Lock", &self.language))
                                                     .size(15.0)
                                                     .strong(),
                                             );
                                             ui.add_space(4.0);
                                             ui.label(
                                                 egui::RichText::new(
-                                                    "Lock this profile after a period without keyboard, mouse, or touch input.",
+                                                    settings_text("Lock this profile after a period without keyboard, mouse, or touch input.", &self.language),
                                                 )
                                                 .color(theme.colors.dialogs_text_fg),
                                             );
                                             ui.add_space(14.0);
                                             ui.horizontal_wrapped(|ui| {
                                                 for duration in crate::layout::AutoLockDuration::OPTIONS {
-                                                    let button = egui::Button::new(duration.label())
+                                                    let button = egui::Button::new(settings_text(duration.label(), &self.language))
                                                         .selected(self.auto_lock_duration == duration)
                                                         .corner_radius(7);
                                                     if ui.add(button).clicked() {
@@ -32109,7 +32327,7 @@ impl CacheChat {
                                             ui.add_space(12.0);
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new("Passcode protection")
+                                                    egui::RichText::new(settings_text("Passcode protection", &self.language))
                                                         .strong(),
                                                 );
                                                 ui.with_layout(
@@ -32122,9 +32340,9 @@ impl CacheChat {
                                                                 theme.colors.dialogs_text_fg
                                                             },
                                                             if self.passcode_enabled {
-                                                                "Enabled"
+                                                                settings_text("Enabled", &self.language)
                                                             } else {
-                                                                "Not set"
+                                                                settings_text("Not set", &self.language)
                                                             },
                                                         );
                                                     },
@@ -32136,12 +32354,12 @@ impl CacheChat {
                                                 self.auto_lock_duration.duration(),
                                             ) {
                                                 (false, _) => {
-                                                    "Set a passcode in Rustgram to use automatic locking."
+                                                    settings_text("Set a passcode in Rustgram to use automatic locking.", &self.language)
                                                 }
                                                 (true, None) => {
-                                                    "This profile stays unlocked until you lock it with Ctrl+L."
+                                                    settings_text("This profile stays unlocked until you lock it with Ctrl+L.", &self.language)
                                                 }
-                                                (true, Some(_)) => "Your profile locks after the selected period without input.",
+                                                (true, Some(_)) => settings_text("Your profile locks after the selected period without input.", &self.language),
                                             };
                                             ui.label(
                                                 egui::RichText::new(description)
@@ -32166,14 +32384,14 @@ impl CacheChat {
                                             ui.horizontal(|ui| {
                                                 ui.vertical(|ui| {
                                                     ui.label(
-                                                        egui::RichText::new("Media Cache")
+                                                        egui::RichText::new(settings_text("Media Cache", &self.language))
                                                             .size(15.0)
                                                             .strong(),
                                                     );
                                                     ui.add_space(4.0);
                                                     ui.label(
                                                         egui::RichText::new(
-                                                            "Downloaded photos, videos, files, and avatars.",
+                                                            settings_text("Downloaded photos, videos, files, and avatars.", &self.language),
                                                         )
                                                         .color(theme.colors.dialogs_text_fg),
                                                     );
@@ -32186,7 +32404,7 @@ impl CacheChat {
                                                                 !self.cache_only
                                                                     && !self.media_cache_loading
                                                                     && !self.media_cache_clearing,
-                                                                egui::Button::new("Refresh"),
+                                                                egui::Button::new(settings_text("Refresh", &self.language)),
                                                             )
                                                             .clicked()
                                                         {
@@ -32197,7 +32415,7 @@ impl CacheChat {
                                             });
                                             ui.add_space(22.0);
                                             ui.label(
-                                                egui::RichText::new("Current size")
+                                                egui::RichText::new(settings_text("Current size", &self.language))
                                                     .color(theme.colors.dialogs_text_fg),
                                             );
                                             ui.add_space(2.0);
@@ -32220,9 +32438,9 @@ impl CacheChat {
                                             ui.add_space(18.0);
                                             ui.horizontal(|ui| {
                                                 let label = if self.media_cache_clearing {
-                                                    "Clearing…"
+                                                    settings_text("Clearing…", &self.language)
                                                 } else {
-                                                    "Clear Cache"
+                                                    settings_text("Clear Cache", &self.language)
                                                 };
                                                 let button = egui::Button::new(
                                                     egui::RichText::new(label).color(Color32::WHITE),
@@ -32240,7 +32458,7 @@ impl CacheChat {
                                                 }
                                                 ui.label(
                                                     egui::RichText::new(
-                                                        "Only downloaded media and cache files are removed.",
+                                                        settings_text("Only downloaded media and cache files are removed.", &self.language),
                                                     )
                                                     .small()
                                                     .color(theme.colors.dialogs_text_fg),
@@ -32249,7 +32467,7 @@ impl CacheChat {
                                             ui.add_space(14.0);
                                             ui.label(
                                                 egui::RichText::new(
-                                                    "Message history and account data are kept. Media can be downloaded again when needed.",
+                                                    settings_text("Message history and account data are kept. Media can be downloaded again when needed.", &self.language),
                                                 )
                                                 .color(theme.colors.dialogs_text_fg),
                                             );
@@ -32262,14 +32480,14 @@ impl CacheChat {
                                         .inner_margin(egui::Margin::same(18))
                                         .show(ui, |ui| {
                                             ui.label(
-                                                egui::RichText::new("Auto-download media")
+                                                egui::RichText::new(settings_text("Auto-download media", &self.language))
                                                     .size(15.0)
                                                     .strong(),
                                             );
                                             ui.add_space(4.0);
                                             ui.label(
                                                 egui::RichText::new(
-                                                    "Download media up to the size limit without tapping it.",
+                                                    settings_text("Download media up to the size limit without tapping it.", &self.language),
                                                 )
                                                 .color(theme.colors.dialogs_text_fg),
                                             );
@@ -32277,35 +32495,35 @@ impl CacheChat {
                                             notification_option(
                                                 ui,
                                                 &mut self.auto_download.photos,
-                                                "Photos",
-                                                "Download photos as soon as they appear on screen.",
+                                                &settings_text("Photos", &self.language),
+                                                &settings_text("Download photos as soon as they appear on screen.", &self.language),
                                                 theme.colors.dialogs_text_fg,
                                             );
                                             notification_option(
                                                 ui,
                                                 &mut self.auto_download.videos,
-                                                "Videos",
-                                                "Download videos (and GIFs) as soon as they appear on screen.",
+                                                &settings_text("Videos", &self.language),
+                                                &settings_text("Download videos (and GIFs) as soon as they appear on screen.", &self.language),
                                                 theme.colors.dialogs_text_fg,
                                             );
                                             notification_option(
                                                 ui,
                                                 &mut self.auto_download.voices,
-                                                "Voice messages",
-                                                "Download voice notes and audio for instant playback.",
+                                                &settings_text("Voice messages", &self.language),
+                                                &settings_text("Download voice notes and audio for instant playback.", &self.language),
                                                 theme.colors.dialogs_text_fg,
                                             );
                                             notification_option(
                                                 ui,
                                                 &mut self.auto_download.files,
-                                                "Files",
-                                                "Download document attachments automatically.",
+                                                &settings_text("Files", &self.language),
+                                                &settings_text("Download document attachments automatically.", &self.language),
                                                 theme.colors.dialogs_text_fg,
                                             );
                                             ui.separator();
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new("Up to")
+                                                    egui::RichText::new(settings_text("Up to", &self.language))
                                                         .color(theme.colors.dialogs_text_fg),
                                                 );
                                                 let limits = [1, 5, 10, 30, 50, 100, 0];
@@ -32313,14 +32531,14 @@ impl CacheChat {
                                                 egui::ComboBox::from_id_salt("auto-download-limit")
                                                     .width(90.0)
                                                     .selected_text(if selected == 0 {
-                                                        "No limit".to_owned()
+                                                        settings_text("No limit", &self.language)
                                                     } else {
                                                         format!("{selected} MB")
                                                     })
                                                     .show_ui(ui, |ui| {
                                                         for limit in limits {
                                                             let label = if limit == 0 {
-                                                                "No limit".to_owned()
+                                                                settings_text("No limit", &self.language)
                                                             } else {
                                                                 format!("{limit} MB")
                                                             };
@@ -32468,7 +32686,7 @@ impl CacheChat {
                                         .corner_radius(if v2 { 24 } else { 10 })
                                         .inner_margin(egui::Margin::same(18))
                                         .show(ui, |ui| {
-                                            self.alignment_controls(ui, &theme);
+                                            self.telegram_theme_settings(ui, ctx);
                                             ui.add_space(14.0);
                                             ui.separator();
                                             ui.add_space(14.0);
@@ -32584,61 +32802,19 @@ impl CacheChat {
                                                     .color(theme.colors.window_fg),
                                             );
                                             ui.add_space(12.0);
-                                            ui.checkbox(&mut self.send_on_enter, settings_text("Send messages with Enter", &self.language));
-                                            ui.label(
-                                                egui::RichText::new(if self.send_on_enter {
-                                                    settings_text("Ctrl+Enter inserts a new line.", &self.language)
-                                                } else {
-                                                    settings_text("Enter inserts a new line; Ctrl+Enter sends.", &self.language)
-                                                })
-                                                .color(theme.colors.dialogs_text_fg),
-                                            );
-                                            ui.add_space(18.0);
                                             ui.separator();
-                                            ui.add_space(14.0);
-                                            ui.horizontal(|ui| {
-                                                let (toggle, response) = ui.allocate_exact_size(
-                                                    vec2(44.0, 24.0),
-                                                    egui::Sense::click(),
-                                                );
-                                                if response.clicked() {
-                                                    self.large_emoji = !self.large_emoji;
-                                                }
-                                                ui.painter().rect_filled(
-                                                    toggle,
-                                                    12,
-                                                    if self.large_emoji {
-                                                        theme.colors.window_active_text_fg
-                                                    } else {
-                                                        theme.colors.border
-                                                    },
-                                                );
-                                                let thumb_x = if self.large_emoji {
-                                                    toggle.right() - 12.0
-                                                } else {
-                                                    toggle.left() + 12.0
-                                                };
-                                                ui.painter().circle_filled(
-                                                    pos2(thumb_x, toggle.center().y),
-                                                    8.0,
-                                                    Color32::WHITE,
-                                                );
-                                                ui.add_space(8.0);
-                                                ui.vertical(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(settings_text("Large Emoji", &self.language))
-                                                            .size(15.0)
-                                                            .strong(),
-                                                    );
-                                                    ui.add_space(4.0);
-                                                    ui.label(
-                                                        egui::RichText::new(
-                                                            settings_text("Show emoji-only messages at a larger size.", &self.language),
-                                                        )
-                                                        .color(theme.colors.dialogs_text_fg),
-                                                    );
-                                                });
-                                            });
+                                            let note = settings_text(if self.send_on_enter {
+                                                "Ctrl+Enter inserts a new line."
+                                            } else {
+                                                "Enter inserts a new line; Ctrl+Enter sends."
+                                            }, &self.language);
+                                            notification_option(
+                                                ui,
+                                                &mut self.send_on_enter,
+                                                &settings_text("Send messages with Enter", &self.language),
+                                                &note,
+                                                theme.colors.dialogs_text_fg,
+                                            );
                                         });
                                 });
                         }
@@ -32701,7 +32877,7 @@ impl CacheChat {
 
     fn alignment_controls(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
         let mut message_alignment_changed = false;
-        if !self.rustgram_open { ui.strong(settings_text("Message Alignment", &self.language)); }
+        ui.label(egui::RichText::new(settings_text("Message Alignment", &self.language)).size(15.0).strong());
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(settings_text(
@@ -32754,7 +32930,13 @@ impl CacheChat {
     }
 
     fn settings_stickers(&mut self, ui: &mut Ui) {
-        if ui.checkbox(&mut self.large_emoji, settings_text("Large Emoji", &self.language)).changed() {
+        if notification_option(
+            ui,
+            &mut self.large_emoji,
+            &settings_text("Large Emoji", &self.language),
+            &settings_text("Show emoji-only messages at a larger size.", &self.language),
+            crate::theme::current(ui.ctx()).colors.dialogs_text_fg,
+        ) {
             self.layout.clear();
             self.save_now = true;
         }
@@ -32832,68 +33014,23 @@ impl CacheChat {
             ui.set_width(ui.available_width());
             if section == "stickers" {
                 self.settings_stickers(ui);
-            } else if section == "alignment" {
-                self.alignment_controls(ui, theme);
-            } else if section == "appearance" {
-                ui.spacing_mut().item_spacing.y = 10.0;
-                let mut follow = self.follow_omarchy;
-                if ui.checkbox(&mut follow, settings_text("Follow Omarchy", &self.language)).changed() { self.set_follow_omarchy(ctx, follow); }
-                let mut contrast = self.high_contrast;
-                if ui.checkbox(&mut contrast, settings_text("High contrast", &self.language)).changed() { self.set_high_contrast(ctx, contrast); }
-                let mut system = self.follow_system_theme;
-                if ui.checkbox(&mut system, settings_text("Follow system theme", &self.language)).changed() { self.set_follow_system_theme(ctx, system); }
-                ui.separator();
-                if self.peer.is_some() {
-                    ui.label(settings_text("Theme for this conversation", &self.language));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(settings_text("Light", &self.language)).clicked() { self.set_chat_theme_mode(ctx, Some(false)); }
-                        if ui.button(settings_text("Dark", &self.language)).clicked() { self.set_chat_theme_mode(ctx, Some(true)); }
-                        if ui.button(settings_text("Global default", &self.language)).clicked() { self.set_chat_theme_mode(ctx, None); }
-                    });
-                    ui.label(settings_text("This preference applies to this conversation only.", &self.language));
-                }
-                let mut visual_v2 = self.visual_v2;
-                ui.horizontal(|ui| {
-                    ui.label("Visual v2");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        crate::visual_v2::v2_toggle_switch(ui, &mut visual_v2, theme.colors.window_active_text_fg, theme.colors.slider_bg_inactive);
-                    });
-                });
-                if visual_v2 != self.visual_v2 { self.set_visual_v2(ctx, visual_v2); }
             } else if section == "themes" {
-                if self.peer.is_some() && ui.button(settings_text("Reset conversation theme", &self.language)).clicked() {
-                    self.set_local_telegram_theme(ctx, None, true);
-                }
-                if ui.button(settings_text("Reset profile theme", &self.language)).clicked() {
-                    self.set_local_telegram_theme(ctx, None, false);
-                }
-                if let Some(peer) = self.peer
-                    && ui.button(settings_text("Remove shared Telegram theme", &self.language)).clicked()
-                {
-                    let _ = self.request.send(Request::SetTelegramChatTheme { peer, emoticon: None });
+                self.rustgram_theme_settings(ui, ctx);
+            } else if section == "appearance" {
+                let mut visual_v2 = self.visual_v2;
+                if notification_option(
+                    ui,
+                    &mut visual_v2,
+                    "Visual v2",
+                    &settings_text("Telegram Web A layout with floating rounded panels.", &self.language),
+                    theme.colors.dialogs_text_fg,
+                ) {
+                    self.set_visual_v2(ctx, visual_v2);
+                    self.save_now = true;
                 }
                 ui.separator();
-                if !self.telegram_themes_requested && self.live && self.connected { self.request_telegram_themes(); }
-                if let Some(error) = &self.telegram_themes_error {
-                    ui.colored_label(theme.photo_menu.danger, error);
-                    if ui.button(settings_text("Retry loading themes", &self.language)).clicked() { self.request_telegram_themes(); }
-                } else if !self.telegram_themes_requested {
-                    ui.label(settings_text("Connect to Telegram to load available themes.", &self.language));
-                }
-                if self.live && self.connected && ui.button(settings_text("Refresh Telegram catalog", &self.language)).clicked() { self.request_telegram_themes(); }
-                if self.telegram_themes.is_empty() && self.telegram_themes_error.is_none() {
-                    ui.label(settings_text("No shared themes available.", &self.language));
-                }
-                let peer = self.peer;
-                for shared in self.telegram_themes.clone() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(if shared.title.is_empty() { shared.emoticon.clone() } else { shared.title.clone() });
-                        if shared.for_chat {
-                            if peer.is_some() && ui.button(settings_text("Use locally", &self.language)).clicked() { self.set_local_telegram_theme(ctx, Some(&shared.id), true); }
-                            if let Some(peer) = peer && ui.button(settings_text("Apply in Telegram", &self.language)).clicked() { let _ = self.request.send(Request::SetTelegramChatTheme { peer, emoticon: Some(shared.emoticon.clone()) }); }
-                        } else if ui.button(settings_text("Use for this profile", &self.language)).clicked() { self.set_local_telegram_theme(ctx, Some(&shared.id), false); }
-                    });
-                }
+                ui.add_space(12.0);
+                self.alignment_controls(ui, theme);
             }
         });
     }
@@ -32924,50 +33061,23 @@ impl CacheChat {
             .corner_radius(10)
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
-                if self.cache_only {
-                    ui.horizontal(|ui| {
-                        let (checkbox, _) =
-                            ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
-                        ui.painter().rect_filled(
-                            checkbox,
-                            3,
-                            theme.colors.filter_input_inactive_bg,
-                        );
-                        ui.painter().rect_stroke(
-                            checkbox,
-                            3,
-                            egui::Stroke::new(1.0, theme.colors.dialogs_text_fg),
-                            egui::StrokeKind::Inside,
-                        );
-                        ui.label(
-                            egui::RichText::new("Start with the system")
-                                .size(15.0)
-                                .strong(),
-                        );
-                    });
-                } else {
-                    let changed = ui
-                        .checkbox(
+                let changed = ui
+                    .add_enabled_ui(!self.cache_only, |ui| {
+                        notification_option(
+                            ui,
                             &mut self.autostart,
-                            egui::RichText::new("Start with the system")
-                                .size(15.0)
-                                .strong(),
+                            &settings_text("Start with the system", &self.language),
+                            &settings_text("Start Rustgram automatically when you sign in to your device.", &self.language),
+                            theme.colors.dialogs_text_fg,
                         )
-                        .changed();
-                    if changed {
-                        crate::autostart::set(self.autostart);
-                    }
+                    })
+                    .inner;
+                if changed {
+                    crate::autostart::set(self.autostart);
                 }
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Start Rustgram automatically when you sign in to your device.",
-                    )
-                    .color(theme.colors.dialogs_text_fg),
-                );
                 if self.cache_only {
                     ui.add_space(10.0);
-                    ui.weak("Unavailable in cache-only previews.");
+                    ui.weak(settings_text("Unavailable in cache-only previews.", &self.language));
                 }
             });
     }
@@ -33410,7 +33520,7 @@ impl CacheChat {
     /// Advanced section, tdesktop-style: the General group (autostart),
     /// connection details, and the shortcuts entry point.
     fn advanced_settings_contents(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
-        ui.label(egui::RichText::new("General").size(15.0).strong());
+        ui.label(egui::RichText::new(settings_text("General", &self.language)).size(15.0).strong());
         ui.add_space(10.0);
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
             self.autostart_card(ui, theme);
@@ -33422,24 +33532,24 @@ impl CacheChat {
             .corner_radius(10)
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
-                ui.label(egui::RichText::new("Connection").size(15.0).strong());
+                ui.label(egui::RichText::new(settings_text("Connection", &self.language)).size(15.0).strong());
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new("How Rustgram reaches Telegram on this device.")
+                    egui::RichText::new(settings_text("How Rustgram reaches Telegram on this device.", &self.language))
                         .color(theme.colors.dialogs_text_fg),
                 );
                 ui.add_space(12.0);
                 let status = if self.connected {
-                    "Connected"
+                    settings_text("Connected", &self.language)
                 } else {
                     match self.connection_activity {
-                        Some(ConnectionActivity::Connecting) => "Connecting…",
-                        Some(ConnectionActivity::Updating) => "Updating…",
-                        None => "Offline",
+                        Some(ConnectionActivity::Connecting) => settings_text("Connecting…", &self.language),
+                        Some(ConnectionActivity::Updating) => settings_text("Updating…", &self.language),
+                        None => settings_text("Offline", &self.language),
                     }
                 };
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Status").strong());
+                    ui.label(egui::RichText::new(settings_text("Status", &self.language)).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             egui::RichText::new(status).color(theme.colors.dialogs_text_fg),
@@ -33454,7 +33564,7 @@ impl CacheChat {
                     .and_then(|index| self.proxy_entries.get(index));
                 let proxy_label = match proxy {
                     Some(proxy) => format!("{} · {}:{}", proxy.kind, proxy.host, proxy.port),
-                    None => "Off".to_owned(),
+                    None => settings_text("Off", &self.language),
                 };
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
@@ -33466,33 +33576,10 @@ impl CacheChat {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Settings").clicked() {
+                        if ui.button(settings_text("Configure", &self.language)).clicked() {
                             self.clear_settings_sections();
                             self.open_proxy_settings();
                             self.settings_home = false;
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Keyboard shortcuts").strong());
-                        ui.add_space(2.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Remap actions with your own key combinations.",
-                            )
-                            .color(theme.colors.dialogs_text_fg),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Customize").clicked() {
-                            self.clear_settings_sections();
-                            self.settings_shortcuts = true;
-                            self.settings_home = false;
-                            self.settings_search.clear();
                         }
                     });
                 });
@@ -33510,7 +33597,7 @@ impl CacheChat {
             & self.request.send(Request::CacheUsage).is_ok();
         if !sent {
             self.media_cache_loading = false;
-            self.notify("Could not read the local media cache.");
+            self.notify(settings_text("Could not read the local media cache.", &self.language));
         }
     }
 
@@ -33526,7 +33613,7 @@ impl CacheChat {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(
-                    egui::RichText::new("Calculating breakdown…")
+                    egui::RichText::new(settings_text("Calculating breakdown…", &self.language))
                         .color(theme.colors.dialogs_text_fg),
                 );
             });
@@ -33561,15 +33648,15 @@ impl CacheChat {
             ui.add_space(10.0);
         };
         for (label, bytes) in [
-            ("Photos", usage.photos),
-            ("Videos", usage.videos),
-            ("Documents", usage.documents),
-            ("Audio", usage.audio),
-            ("Stickers", usage.stickers),
-            ("Other", usage.other),
+            (settings_text("Photos", &self.language), usage.photos),
+            (settings_text("Videos", &self.language), usage.videos),
+            (settings_text("Documents", &self.language), usage.documents),
+            (settings_text("Audio", &self.language), usage.audio),
+            (settings_text("Stickers", &self.language), usage.stickers),
+            (settings_text("Other", &self.language), usage.other),
         ] {
             if bytes > 0 {
-                row(ui, label, bytes);
+                row(ui, &label, bytes);
             }
         }
     }
@@ -33589,18 +33676,18 @@ impl CacheChat {
             .backdrop_color(Color32::from_black_alpha(160))
             .show(ctx, |ui| {
                 ui.set_width(360.0);
-                ui.heading("Clear downloaded media cache?");
+                ui.heading(settings_text("Clear downloaded media cache?", &self.language));
                 ui.add_space(8.0);
                 ui.label(
-                    "This removes locally downloaded photos, videos, files, and avatars. Message history and account data are kept.",
+                    settings_text("This removes locally downloaded photos, videos, files, and avatars. Message history and account data are kept.", &self.language),
                 );
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(settings_text("Cancel", &self.language)).clicked() {
                         self.confirm_clear_cache = false;
                     }
                     let clear = egui::Button::new(
-                        egui::RichText::new("Clear Cache").color(Color32::WHITE),
+                        egui::RichText::new(settings_text("Clear Cache", &self.language)).color(Color32::WHITE),
                     )
                     .fill(theme.colors.attention_button_fg)
                     .corner_radius(16);
@@ -33612,7 +33699,7 @@ impl CacheChat {
                         self.media_cache_clearing = true;
                         if self.request.send(Request::ClearCache).is_err() {
                             self.media_cache_clearing = false;
-                            self.notify("Could not clear the local media cache.");
+                            self.notify(settings_text("Could not clear the local media cache.", &self.language));
                         }
                     }
                 });
@@ -34434,51 +34521,6 @@ impl CacheChat {
                             self.set_night_mode(ui.ctx(), !self.night_mode);
                         }
 
-                        // The Visual v2 switch right under night mode, same
-                        // geometry as the night row above it.
-                        let (v2_rect, v2_resp) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), row_height),
-                            egui::Sense::click(),
-                        );
-                        if v2_resp.hovered() {
-                            ui.painter().rect_filled(
-                                v2_rect,
-                                row_radius,
-                                colors.menu_item_bg_over,
-                            );
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        crate::icons::draw(
-                            ui.painter(),
-                            pos2(v2_rect.left() + 18.0, v2_rect.center().y),
-                            Icon::Photo,
-                            16.0,
-                            colors.menu_icon_fg,
-                        );
-                        ui.painter().text(
-                            pos2(v2_rect.left() + 38.0, v2_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            "Visual v2",
-                            appearance::themed_font(ui.ctx(), appearance::STYLE_MENU),
-                            colors.window_fg,
-                        );
-                        let switch_rect = Rect::from_min_size(
-                            pos2(v2_rect.right() - 48.0, v2_rect.center().y - 12.0),
-                            vec2(42.0, 24.0),
-                        );
-                        let mut desired_v2 = self.visual_v2;
-                        let v2_switch = ui.put(switch_rect, |ui: &mut Ui| {
-                            crate::visual_v2::v2_toggle_switch(
-                                ui,
-                                &mut desired_v2,
-                                colors.window_bg_active,
-                                colors.slider_bg_inactive,
-                            )
-                        });
-                        if v2_switch.changed() || v2_resp.clicked() {
-                            self.set_visual_v2(ui.ctx(), !self.visual_v2);
-                        }
-
                         v2_sep(ui);
 
                         if v2_row(ui, "v2-group", Icon::Group, "Novo grupo", true, false, None)
@@ -34518,21 +34560,6 @@ impl CacheChat {
                             self.drawer_open = false;
                             self.shortcuts_open = true;
                         }
-                        if v2_row(
-                            ui,
-                            "v2-about",
-                            Icon::InfoSidebar,
-                            "Sobre o Rustgram",
-                            true,
-                            false,
-                            None,
-                        )
-                        .clicked()
-                        {
-                            self.drawer_open = false;
-                            self.about_open = true;
-                        }
-
                         v2_sep(ui);
 
                         let logout_enabled = (!self.live || self.connected) && !self.signing_out;
@@ -39147,6 +39174,9 @@ impl CacheChat {
     /// Flips the persisted theme; the drawer's Night mode row is the switch.
     fn set_night_mode(&mut self, ctx: &egui::Context, night: bool) {
         self.night_mode = night;
+        self.follow_system_theme = false;
+        self.system_theme_mode = None;
+        self.save_now = true;
         if self.follow_omarchy {
             self.set_follow_omarchy(ctx, false);
         } else {
@@ -39223,7 +39253,10 @@ impl CacheChat {
     fn set_follow_system_theme(&mut self, ctx: &egui::Context, enabled: bool) {
         self.follow_system_theme = enabled;
         self.system_theme_mode = if enabled { crate::system_theme::mode(ctx.system_theme()) } else { None };
-        if !self.follow_omarchy { self.restore_manual_theme(ctx); }
+        // Keeps the night row truthful and is the fallback once unfollowed.
+        self.night_mode = self.system_theme_mode.unwrap_or(self.night_mode);
+        self.save_now = true;
+        if self.follow_omarchy { self.set_follow_omarchy(ctx, false); } else { self.restore_manual_theme(ctx); }
         self.layout_theme = None;
         ctx.request_repaint();
     }
@@ -39232,21 +39265,26 @@ impl CacheChat {
         let mode = crate::system_theme::mode(ctx.system_theme());
         if self.follow_system_theme && mode != self.system_theme_mode {
             self.system_theme_mode = mode;
+            self.night_mode = mode.unwrap_or(self.night_mode);
             if !self.follow_omarchy { self.restore_manual_theme(ctx); }
             ctx.request_repaint();
         }
     }
 
+    /// Reads the desktop palette, which may have changed while Omarchy was not
+    /// followed. Offline previews never inspect the user's desktop files.
+    fn load_omarchy_palette(&mut self) {
+        if self.live
+            && let crate::omarchy::LoadOutcome::Loaded(palette) =
+                crate::omarchy::load_from_paths(&crate::omarchy::OmarchyPaths::from_env())
+        {
+            self.omarchy_palette = Some(palette);
+        }
+    }
+
     fn set_follow_omarchy(&mut self, ctx: &egui::Context, enabled: bool) {
         self.follow_omarchy = enabled;
-        if enabled && self.omarchy_palette.is_none() {
-            let paths = crate::omarchy::OmarchyPaths::from_env();
-            if let crate::omarchy::LoadOutcome::Loaded(palette) =
-                crate::omarchy::load_from_paths(&paths)
-            {
-                self.omarchy_palette = Some(palette);
-            }
-        }
+        if enabled { self.load_omarchy_palette(); }
         if enabled {
             if self.omarchy_watcher.is_none() && self.live {
                 let wake_ctx = ctx.clone();
@@ -39327,6 +39365,9 @@ impl CacheChat {
                 crate::theme::update(ctx, |theme| *theme = themed);
                 crate::theme::apply(ctx, themed);
             }
+        } else {
+            // The layout swap resets the palette; bring back the chosen theme.
+            self.restore_manual_theme(ctx);
         }
         self.layout_theme = None;
         self.layout.clear();
@@ -45039,7 +45080,7 @@ impl CacheChat {
         } else if !can_manage {
             ui.add_space(8.0);
             ui.label(
-                egui::RichText::new("Open the connected profile to manage its passcode.")
+                egui::RichText::new(settings_text("Open the connected profile to manage its passcode.", &self.language))
                     .small()
                     .color(theme.colors.dialogs_text_fg),
             );
@@ -45052,7 +45093,7 @@ impl CacheChat {
                     if ui
                         .add_enabled(
                             can_manage,
-                            egui::Button::new("Set passcode")
+                            egui::Button::new(settings_text("Set passcode", &self.language))
                                 .fill(theme.colors.active_button_bg),
                         )
                         .clicked()
@@ -45061,7 +45102,7 @@ impl CacheChat {
                     }
                 } else {
                     if ui
-                        .add_enabled(can_manage, egui::Button::new("Change passcode"))
+                        .add_enabled(can_manage, egui::Button::new(settings_text("Change passcode", &self.language)))
                         .clicked()
                     {
                         self.open_passcode_form(PasscodeForm::Change, &ctx);
@@ -45069,7 +45110,7 @@ impl CacheChat {
                     if ui
                         .add_enabled(
                             can_manage,
-                            egui::Button::new("Turn off").fill(theme.colors.attention_button_fg),
+                            egui::Button::new(settings_text("Turn off", &self.language)).fill(theme.colors.attention_button_fg),
                         )
                         .clicked()
                     {
@@ -45086,9 +45127,9 @@ impl CacheChat {
         ui.add_space(12.0);
         ui.label(
             egui::RichText::new(match form {
-                PasscodeForm::Enable => "Set a passcode",
-                PasscodeForm::Change => "Change passcode",
-                PasscodeForm::Disable => "Turn off passcode protection",
+                PasscodeForm::Enable => settings_text("Set a passcode", &self.language),
+                PasscodeForm::Change => settings_text("Change passcode", &self.language),
+                PasscodeForm::Disable => settings_text("Turn off passcode protection", &self.language),
             })
             .strong(),
         );
@@ -45100,7 +45141,7 @@ impl CacheChat {
                     egui::TextEdit::singleline(&mut self.passcode_current.0)
                         .id(egui::Id::unique("rustgram-passcode-current"))
                         .password(true)
-                        .hint_text("Current passcode"),
+                        .hint_text(settings_text("Current passcode", &self.language)),
                 );
                 ui.add_space(8.0);
             }
@@ -45110,7 +45151,7 @@ impl CacheChat {
                     egui::TextEdit::singleline(&mut self.passcode_new.0)
                         .id(egui::Id::unique("rustgram-passcode-new"))
                         .password(true)
-                        .hint_text("New passcode · at least 4 characters"),
+                        .hint_text(settings_text("New passcode · at least 4 characters", &self.language)),
                 );
                 ui.add_space(8.0);
                 ui.add_sized(
@@ -45118,7 +45159,7 @@ impl CacheChat {
                     egui::TextEdit::singleline(&mut self.passcode_confirmation.0)
                         .id(egui::Id::unique("rustgram-passcode-confirmation"))
                         .password(true)
-                        .hint_text("Confirm new passcode"),
+                        .hint_text(settings_text("Confirm new passcode", &self.language)),
                 );
             }
         });
@@ -45138,9 +45179,9 @@ impl CacheChat {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(match form {
-                    PasscodeForm::Enable => "Encrypting profile data…",
-                    PasscodeForm::Change => "Changing passcode…",
-                    PasscodeForm::Disable => "Decrypting profile data…",
+                    PasscodeForm::Enable => settings_text("Encrypting profile data…", &self.language),
+                    PasscodeForm::Change => settings_text("Changing passcode…", &self.language),
+                    PasscodeForm::Disable => settings_text("Decrypting profile data…", &self.language),
                 });
             });
         }
@@ -45153,9 +45194,9 @@ impl CacheChat {
                 .add_enabled(
                     can_manage && !self.passcode_management_busy,
                     egui::Button::new(match form {
-                        PasscodeForm::Enable => "Set passcode",
-                        PasscodeForm::Change => "Change passcode",
-                        PasscodeForm::Disable => "Turn off passcode",
+                        PasscodeForm::Enable => settings_text("Set passcode", &self.language),
+                        PasscodeForm::Change => settings_text("Change passcode", &self.language),
+                        PasscodeForm::Disable => settings_text("Turn off passcode", &self.language),
                     })
                     .fill(if form == PasscodeForm::Disable {
                         theme.colors.attention_button_fg
@@ -45170,7 +45211,7 @@ impl CacheChat {
             if ui
                 .add_enabled(
                     !self.passcode_management_busy,
-                    egui::Button::new("Cancel"),
+                    egui::Button::new(settings_text("Cancel", &self.language)),
                 )
                 .clicked()
             {
@@ -49971,14 +50012,14 @@ mod tests {
     }
 
     #[test]
-    fn settings_nav_keeps_visual_mode_in_rustgram_and_alignment_in_chat() {
+    fn settings_nav_keeps_rustgram_options_in_the_rustgram_menu() {
         let chat_item = settings_nav_items()
             .iter()
             .find(|(id, _, _, _)| *id == "settings-nav-chat")
             .expect("settings-nav-chat item");
         assert!(super::rustgram_nav_items().iter().any(|item| item.3.contains("visual v2")));
-        assert!(chat_item.3.contains("message alignment"));
-        assert!(chat_item.3.contains("incoming outgoing left right"));
+        assert!(!chat_item.3.contains("alignment"), "Rustgram-only options stay out of Settings");
+        assert!(super::rustgram_nav_items().iter().any(|item| item.3.contains("message alignment")));
     }
 
     #[test]
@@ -49995,6 +50036,7 @@ mod tests {
             let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
             app.settings_open = true;
             app.settings_home = false;
+            app.settings_extra_page = Some(("appearance", "Appearance"));
             app.language = language.to_owned();
             crate::rich_text::set_language(language);
             let screen = if visual_v2 {
@@ -50030,6 +50072,7 @@ mod tests {
         let mut app = make_visual_v2_test_app(&ctx, true, true);
         app.settings_open = true;
         app.settings_home = false;
+            app.settings_extra_page = Some(("appearance", "Appearance"));
         app.language = "en".into();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(390.0, 520.0));
         let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
@@ -55057,6 +55100,7 @@ mod smart_power_saving_tests {
             app.settings_open = true;
             app.settings_home = true;
             app.settings_search = "energia".into();
+            app.language = "pt-BR".into();
 
             let mut bootstrap = ctx.run_ui(egui::RawInput::default(), |_| {});
             bootstrap.textures_delta.clear();
