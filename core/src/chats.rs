@@ -254,25 +254,16 @@ pub async fn history_after(
     Ok(rows)
 }
 
-/// One page of a chat's shared media of one kind ("media" = photos and
-/// videos, "file", "link", "voice", "round" = round video notes, "audio"),
-/// newest first, older than `before_id`. Not cached: the profile panel asks
-/// for it on demand.
 /// Per-kind counts of the locally indexed history of a chat, for the
 /// shared-media tab labels (tdesktop counts its local index the same way).
 pub async fn cached_media_counts(tg: &Telegram, peer_id: i64) -> Result<Vec<(String, i64)>, UiError> {
     let Handles { db, .. } = tg.handles().await?;
     with_db(&db, |conn| cache::media_counts(conn, peer_id))
 }
-pub async fn shared_media(
-    tg: &Telegram,
-    peer_id: i64,
-    kind: &str,
-    before_id: Option<i32>,
-    limit: usize,
-) -> Result<Vec<MessageRow>, UiError> {
+
+fn media_filter(kind: &str) -> Result<tl::enums::MessagesFilter, UiError> {
     use tl::enums::MessagesFilter as F;
-    let filter = match kind {
+    Ok(match kind {
         "media" => F::InputMessagesFilterPhotoVideo,
         "photo" => F::InputMessagesFilterPhotos,
         "video" => F::InputMessagesFilterVideo,
@@ -284,10 +275,96 @@ pub async fn shared_media(
         "audio" => F::InputMessagesFilterMusic,
         "pinned" => F::InputMessagesFilterPinned,
         _ => return Err(UiError::new("BAD_REQUEST", "unknown media kind")),
-    };
+    })
+}
+
+/// One page of a chat's shared media of one kind ("media" = photos and
+/// videos, "file", "link", "voice", "round" = round video notes, "audio"),
+/// newest first, older than `before_id`. Not cached: the profile panel asks
+/// for it on demand.
+pub async fn shared_media(
+    tg: &Telegram,
+    peer_id: i64,
+    kind: &str,
+    before_id: Option<i32>,
+    limit: usize,
+) -> Result<Vec<MessageRow>, UiError> {
+    shared_media_page(tg, peer_id, kind, MediaPage::Before(before_id), limit).await
+}
+
+/// Where a page of shared media starts. Every page is newest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaPage {
+    /// Older than this id; the newest page for `None`.
+    Before(Option<i32>),
+    /// The items right above this id, with no gap down to it.
+    After(i32),
+    /// The newest items sent before this Unix time.
+    Date(i64),
+}
+
+pub async fn shared_media_page(
+    tg: &Telegram,
+    peer_id: i64,
+    kind: &str,
+    page: MediaPage,
+    limit: usize,
+) -> Result<Vec<MessageRow>, UiError> {
+    let filter = media_filter(kind)?;
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
-    let limit = limit.clamp(1, MAX_HISTORY_PAGE);
+    let mut limit = limit.clamp(1, MAX_HISTORY_PAGE);
+    let before_id = match page {
+        MediaPage::Before(before_id) => before_id,
+        MediaPage::Date(date) => {
+            // `messages.search` ignores `max_date` when only a filter is set,
+            // so the history turns the date into an id.
+            let date = i32::try_from(date).unwrap_or(i32::MAX);
+            let mut iter = handles.client.iter_messages(peer).offset_date(date).limit(1);
+            match iter.next().await? {
+                Some(message) => Some(message.id().saturating_add(1)),
+                None => return Ok(Vec::new()),
+            }
+        }
+        MediaPage::After(after) => {
+            // A negative `add_offset` slides the page above the offset, as in
+            // tdesktop. grammers' search iterator cannot, so this finds which
+            // ids come next and the iterator below fetches them.
+            use tl::enums::messages::Messages;
+            let found = handles
+                .client
+                .invoke(&tl::functions::messages::Search {
+                    peer: (&peer).into(),
+                    q: String::new(),
+                    from_id: None,
+                    saved_peer_id: None,
+                    saved_reaction: None,
+                    top_msg_id: None,
+                    filter: filter.clone(),
+                    min_date: 0,
+                    max_date: 0,
+                    offset_id: after,
+                    add_offset: -(limit as i32),
+                    limit: limit as i32,
+                    max_id: 0,
+                    min_id: 0,
+                    hash: 0,
+                })
+                .await?;
+            let messages = match found {
+                Messages::Messages(page) => page.messages,
+                Messages::Slice(page) => page.messages,
+                Messages::ChannelMessages(page) => page.messages,
+                Messages::NotModified(_) => Vec::new(),
+            };
+            let newer: Vec<_> = messages.iter().map(|message| message.id()).filter(|id| *id > after).collect();
+            let Some(top) = newer.iter().max() else {
+                return Ok(Vec::new());
+            };
+            limit = newer.len();
+            Some(top.saturating_add(1))
+        }
+    };
     let mut iter = handles
         .client
         .search_messages(peer)
@@ -298,10 +375,120 @@ pub async fn shared_media(
     }
     let mut rows = Vec::with_capacity(limit);
     while let Some(message) = iter.next().await? {
+        if matches!(page, MediaPage::After(after) if message.id() <= after) {
+            break;
+        }
         remember_message(tg, peer_id, &message);
         rows.push(message_row(&message, peer_id));
     }
     Ok(rows)
+}
+
+/// One UTC day of a chat's media calendar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaDay {
+    /// Oldest matching message of the day; the next page's `offset_id`.
+    pub min_id: i32,
+    pub count: i32,
+    /// Send times known for the day's first and last items, never empty.
+    pub dates: Vec<i64>,
+}
+
+/// One page of `messages.getSearchResultsCalendar`, newest day first, older
+/// than `offset_id` (0 for the newest). The last day may continue on the next
+/// page; an empty page ends the calendar. `split_day` tells whether the UTC
+/// day starting at a time crosses a month in the caller's time zone: only
+/// then are the exact times of both of its ends looked up.
+pub async fn media_calendar(
+    tg: &Telegram,
+    peer_id: i64,
+    kind: &str,
+    offset_id: i32,
+    split_day: fn(i64) -> bool,
+) -> Result<Vec<MediaDay>, UiError> {
+    let filter = media_filter(kind)?;
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let tl::enums::messages::SearchResultsCalendar::Calendar(page) = handles
+        .client
+        .invoke(&tl::functions::messages::GetSearchResultsCalendar {
+            peer: (&peer).into(),
+            saved_peer_id: None,
+            filter,
+            offset_id,
+            offset_date: 0,
+        })
+        .await?;
+    let mut dates: std::collections::HashMap<i32, i64> = page
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            tl::enums::Message::Message(message) => Some((message.id, i64::from(message.date))),
+            _ => None,
+        })
+        .collect();
+    let periods: Vec<tl::types::SearchResultsCalendarPeriod> = page
+        .periods
+        .into_iter()
+        .map(|tl::enums::SearchResultsCalendarPeriod::Period(period)| period)
+        .collect();
+    let mut missing: Vec<i32> = periods
+        .iter()
+        .filter(|period| split_day(i64::from(period.date)))
+        .flat_map(|period| [period.min_msg_id, period.max_msg_id])
+        .filter(|id| !dates.contains_key(id))
+        .collect();
+    missing.dedup();
+    for ids in missing.chunks(MAX_HISTORY_PAGE) {
+        let found = handles.client.get_messages_by_id(peer, ids).await?;
+        dates.extend(found.iter().flatten().map(|message| (message.id(), message.date().as_second())));
+    }
+    Ok(media_days(&periods, &dates))
+}
+
+fn media_days(
+    periods: &[tl::types::SearchResultsCalendarPeriod],
+    dates: &std::collections::HashMap<i32, i64>,
+) -> Vec<MediaDay> {
+    periods
+        .iter()
+        .map(|period| {
+            let mut known: Vec<i64> =
+                [period.min_msg_id, period.max_msg_id].iter().filter_map(|id| dates.get(id).copied()).collect();
+            if known.is_empty() {
+                // Midday keeps the day in its month for most time zones.
+                known.push(i64::from(period.date) + 43_200);
+            }
+            MediaDay { min_id: period.min_msg_id, count: period.count, dates: known }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod media_calendar_tests {
+    use super::*;
+
+    #[test]
+    fn days_keep_known_times_and_fall_back_to_midday() {
+        let period = |date, min_msg_id, max_msg_id, count| tl::types::SearchResultsCalendarPeriod {
+            date, min_msg_id, max_msg_id, count,
+        };
+        let dates = [(20, 1_000), (25, 2_000), (9, 500)].into_iter().collect();
+        let days = media_days(&[period(864_000, 20, 25, 4), period(86_400, 9, 12, 2), period(0, 3, 3, 1)], &dates);
+        assert_eq!(days, [
+            MediaDay { min_id: 20, count: 4, dates: vec![1_000, 2_000] },
+            MediaDay { min_id: 9, count: 2, dates: vec![500] },
+            MediaDay { min_id: 3, count: 1, dates: vec![43_200] },
+        ]);
+    }
+
+    #[test]
+    fn every_gallery_tab_has_a_filter() {
+        for kind in ["photo", "video", "gif", "file", "link", "voice", "audio", "pinned"] {
+            assert!(media_filter(kind).is_ok(), "{kind}");
+        }
+        assert!(media_filter("poll").is_err());
+    }
 }
 
 /// A chat's pending scheduled messages, soonest first. Not cached: they leave

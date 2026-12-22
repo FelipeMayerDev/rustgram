@@ -2537,20 +2537,145 @@ enum ChatListFilter {
     Channels,
 }
 
-/// Month shortcuts only refer to rows already fetched from Telegram.
-fn gallery_month_menu(ui: &mut Ui, layout: &media_grid::GridLayout) -> Option<usize> {
-    let mut jump = None;
-    ui.menu_button("Ir para mês…", |ui| {
-        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-            for (index, section) in layout.sections.iter().enumerate() {
-                if ui.button(media_grid::month_title(section.key)).clicked() {
-                    jump = Some(index);
-                    ui.close();
+/// What the user did in the month menu.
+#[derive(Default)]
+struct MonthMenu {
+    open: bool,
+    picked: Option<media_grid::MonthKey>,
+    retry: bool,
+}
+
+/// Every month of the calendar plus the loaded ones, newest first, one block
+/// per year. `online` is false where the calendar cannot be asked for.
+fn gallery_month_menu(
+    ui: &mut Ui,
+    layout: &media_grid::GridLayout,
+    calendar: Option<&MediaCalendar>,
+    online: bool,
+) -> MonthMenu {
+    use egui::containers::menu::{MenuButton, MenuConfig};
+    let mut menu = MonthMenu::default();
+    // Scrolling and retrying must not close the menu.
+    let config = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    MenuButton::new("Ir para mês…").config(config).ui(ui, |ui| {
+        menu.open = true;
+        let mut months: Vec<_> = layout.sections.iter().map(|section| section.key).collect();
+        if let Some(calendar) = calendar {
+            months.extend(calendar.months.keys());
+        }
+        months.sort_unstable_by(|a, b| b.cmp(a));
+        months.dedup();
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for year in months.chunk_by(|a, b| a.year == b.year) {
+                ui.strong(year[0].year.to_string());
+                for line in year.chunks(3) {
+                    ui.horizontal(|ui| {
+                        for key in line {
+                            let button = egui::Button::new(media_grid::month_name(key.month));
+                            if ui.add_sized([78.0, 24.0], button).clicked() {
+                                menu.picked = Some(*key);
+                                ui.close();
+                            }
+                        }
+                    });
                 }
             }
         });
+        if let Some(error) = calendar.and_then(|calendar| calendar.error.as_ref()) {
+            ui.label(format!("Não foi possível listar todos os meses: {}", error.text));
+            menu.retry = error.retry_button(ui);
+        } else if online && calendar.is_none_or(|calendar| !calendar.done) {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Carregando meses…");
+            });
+        }
     });
-    jump
+    menu
+}
+
+/// A failed gallery request, with the wait Telegram asked for, if any.
+#[derive(Clone, Debug)]
+struct MediaError {
+    text: String,
+    retry_at: Option<Instant>,
+}
+
+impl From<&str> for MediaError {
+    fn from(text: &str) -> Self {
+        Self { text: text.to_owned(), retry_at: None }
+    }
+}
+
+impl From<rustgram_core::error::UiError> for MediaError {
+    fn from(error: rustgram_core::error::UiError) -> Self {
+        let retry_at = error.wait_seconds.map(|wait| Instant::now() + Duration::from_secs(wait.into()));
+        Self { text: live_error(error), retry_at }
+    }
+}
+
+impl MediaError {
+    /// "Tentar novamente", disabled until a flood wait is over.
+    fn retry_button(&self, ui: &mut Ui) -> bool {
+        let wait = self.retry_at.map_or(0.0, |at| at.saturating_duration_since(Instant::now()).as_secs_f32().ceil());
+        if wait > 0.0 {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            ui.add_enabled(false, egui::Button::new(format!("Tentar novamente em {wait} s")));
+            return false;
+        }
+        ui.button("Tentar novamente").clicked()
+    }
+}
+
+/// Months with media of the open gallery, from Telegram's calendar, grown a
+/// page at a time. Only the last opened gallery's calendar is kept.
+struct MediaCalendar {
+    key: (i64, SharedMediaTab),
+    months: std::collections::BTreeMap<media_grid::MonthKey, i64>,
+    /// `offset_id` of the next page; 0 for the first.
+    offset: i32,
+    done: bool,
+    error: Option<MediaError>,
+    pending: Option<u64>,
+}
+
+impl MediaCalendar {
+    fn new(key: (i64, SharedMediaTab)) -> Self {
+        Self { key, months: Default::default(), offset: 0, done: false, error: None, pending: None }
+    }
+
+    fn apply(&mut self, page: Result<Vec<online::MediaDay>, MediaError>) {
+        self.pending = None;
+        let page = match page {
+            Ok(page) => page,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        // Only days that go further back count, so a server repeating itself
+        // cannot loop.
+        let offset = self.offset;
+        self.done = true;
+        for day in page.iter().filter(|day| offset == 0 || day.min_id < offset) {
+            self.done = false;
+            self.offset = if self.offset == 0 { day.min_id } else { self.offset.min(day.min_id) };
+            let months = day.dates.iter().map(|date| media_grid::local_month_key(*date));
+            // ponytail: a UTC day crossing a local month counts whole in the
+            // newer one; that only shifts the viewer's "Foto X" by a few.
+            if let Some(newest) = months.clone().max() {
+                for month in months {
+                    self.months.entry(month).or_default();
+                }
+                *self.months.entry(newest).or_default() += i64::from(day.count);
+            }
+        }
+    }
+
+    fn newer_than(&self, month: media_grid::MonthKey) -> usize {
+        let count: i64 = self.months.iter().filter(|(key, _)| **key > month).map(|(_, count)| count).sum();
+        usize::try_from(count).unwrap_or(0)
+    }
 }
 
 /// Paging footer under a loaded, unfinished gallery. The next page is asked
@@ -2561,11 +2686,11 @@ fn shared_media_footer(
     ui: &mut Ui,
     colors: crate::theme::Palette,
     pending: bool,
-    error: Option<String>,
+    error: Option<MediaError>,
 ) -> Option<PageAction> {
     if let Some(error) = error {
-        ui.colored_label(colors.dialogs_text_fg, format!("Não foi possível carregar mais: {error}"));
-        return ui.button("Tentar novamente").clicked().then_some(PageAction::Retry);
+        ui.colored_label(colors.dialogs_text_fg, format!("Não foi possível carregar mais: {}", error.text));
+        return error.retry_button(ui).then_some(PageAction::Retry);
     }
     let footer = ui.horizontal(|ui| {
         if pending {
@@ -2590,8 +2715,19 @@ enum PageAction {
 /// Galleries kept across chats; the least recently opened go first.
 const SHARED_MEDIA_KEEP: usize = 8;
 
+/// What a gallery's last request asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MediaAsk {
+    #[default]
+    Older,
+    Newer,
+    /// Replace the rows with the page that starts at this month.
+    Month(media_grid::MonthKey),
+}
+
 /// One remote shared-media gallery, newest first, grown a page at a time via
-/// `before_id` until Telegram has nothing older. No date limit.
+/// `before_id` until Telegram has nothing older. No date limit. After a jump
+/// to a month it is a gapless window that also grows upwards.
 #[derive(Default)]
 struct SharedMediaList {
     grid: Option<media_grid::GridLayout>,
@@ -2602,20 +2738,35 @@ struct SharedMediaList {
     /// A page brought nothing new: the start of the chat was reached.
     done: bool,
     /// Last page failed; rows stay, paging waits for a manual retry.
-    error: Option<String>,
+    error: Option<MediaError>,
+    /// Telegram has rows newer than the first one: a month was jumped to.
+    newer: bool,
+    /// About how many those are, for "Foto X de Y".
+    newer_count: usize,
+    asked: MediaAsk,
+    /// A failed jump or newer page.
+    top_error: Option<(MediaAsk, MediaError)>,
+    /// Height added above the viewport, to scroll by on the next paint.
+    shift: f32,
     /// Sequence of the last open or request, for eviction.
     touched: u64,
 }
 
 impl SharedMediaList {
-    /// Drops deleted messages; the grid is rebuilt on the next paint.
-    fn remove_ids(&mut self, ids: &[i32]) {
+    /// Drops deleted messages; the grid is rebuilt on the next paint. A list
+    /// emptied with more on the server starts over and returns true.
+    fn remove_ids(&mut self, ids: &[i32]) -> bool {
         let before = self.rows.len();
         self.rows.retain(|row| !ids.contains(&row.id));
         if self.rows.len() != before {
             self.ids.retain(|id| !ids.contains(id));
             self.grid = None;
+            if self.rows.is_empty() && (self.newer || !self.done) {
+                *self = Self { touched: self.touched, ..Self::default() };
+                return true;
+            }
         }
+        false
     }
 
     fn next_before(&self) -> Option<i32> {
@@ -2626,10 +2777,60 @@ impl SharedMediaList {
         !self.done && self.error.is_none() && (!self.loaded || more)
     }
 
+    fn wants_newer(&self) -> bool {
+        self.newer && !matches!(self.top_error, Some((MediaAsk::Newer, _)))
+    }
+
+    /// Takes the reply to `asked`. True when the rows were replaced by the
+    /// asked month's.
+    fn receive(&mut self, page: Result<Vec<MessageRow>, MediaError>) -> bool {
+        match (self.asked, page) {
+            (MediaAsk::Older, page) => {
+                if page.is_ok() {
+                    self.top_error = None;
+                }
+                self.apply(page);
+            }
+            (asked, Err(error)) => self.top_error = Some((asked, error)),
+            (MediaAsk::Newer, Ok(page)) => self.prepend(page),
+            (asked, Ok(page)) if page.is_empty() => {
+                self.top_error = Some((asked, "nenhum item encontrado".into()));
+            }
+            (MediaAsk::Month(_), Ok(page)) => {
+                *self = Self { touched: self.touched, newer: true, ..Self::default() };
+                self.apply(Ok(page));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Merges the page right above the window. One that adds nothing means
+    /// the newest item was reached.
+    fn prepend(&mut self, page: Vec<MessageRow>) {
+        self.top_error = None;
+        let before = self.rows.len();
+        self.rows.extend(page.into_iter().filter(|row| self.ids.insert(row.id)));
+        let added = self.rows.len() - before;
+        if added == 0 {
+            self.newer = false;
+            self.newer_count = 0;
+            return;
+        }
+        self.newer_count = self.newer_count.saturating_sub(added);
+        self.rows.sort_by(|a, b| b.id.cmp(&a.id));
+        if let Some(old) = self.grid.take() {
+            let keys: Vec<_> = self.rows.iter().map(|row| media_grid::local_month_key(row.date)).collect();
+            let grid = media_grid::build_layout(&keys, media_grid::width_of(old.tile));
+            self.shift += grid.height - old.height;
+            self.grid = Some(grid);
+        }
+    }
+
     /// Merges a page: drops ids already held, keeps newest first, and ends
     /// paging when a page adds nothing (empty, or all duplicates), so a
     /// server repeating itself cannot loop.
-    fn apply(&mut self, page: Result<Vec<MessageRow>, String>) {
+    fn apply(&mut self, page: Result<Vec<MessageRow>, MediaError>) {
         let page = match page {
             Ok(page) => page,
             Err(error) => {
@@ -2759,6 +2960,55 @@ mod shared_media_paging_tests {
         let mut list = SharedMediaList::default();
         list.apply(Ok(Vec::new()));
         assert!(list.loaded && list.done && list.rows.is_empty());
+    }
+
+    #[test]
+    fn calendar_pages_become_every_month_once_newest_first() {
+        use super::media_grid::MonthKey;
+        let day = |id: i32, year, month, day| online::MediaDay {
+            min_id: id,
+            count: 10,
+            dates: vec![Local.with_ymd_and_hms(year, month, day, 12, 0, 0).unwrap().timestamp()],
+        };
+        let mut calendar = MediaCalendar::new((7, SharedMediaTab::Photos));
+        calendar.apply(Ok(vec![day(900, 2026, 3, 9), day(800, 2026, 3, 2), day(700, 2025, 12, 31)]));
+        assert_eq!((calendar.offset, calendar.done), (700, false));
+        // The last day continues on the next page; an error keeps the months.
+        calendar.apply(Err("FLOOD_WAIT".into()));
+        assert!(calendar.error.is_some() && !calendar.done);
+        calendar.error = None;
+        calendar.apply(Ok(vec![day(690, 2025, 12, 31), day(300, 2019, 7, 1), day(5, 2016, 1, 20)]));
+        let months: Vec<_> = calendar.months.iter().rev().map(|(key, count)| (key.year, key.month, *count)).collect();
+        assert_eq!(months, [(2026, 3, 20), (2025, 12, 20), (2019, 7, 10), (2016, 1, 10)]);
+        assert_eq!(calendar.newer_than(MonthKey { year: 2019, month: 7 }), 40);
+        // A server repeating itself, or an empty page, ends it.
+        calendar.apply(Ok(vec![day(5, 2016, 1, 20)]));
+        assert!(calendar.done);
+        assert_eq!(calendar.offset, 5);
+        let mut empty = MediaCalendar::new((7, SharedMediaTab::Gifs));
+        empty.apply(Ok(Vec::new()));
+        assert!(empty.done && empty.months.is_empty());
+    }
+
+    #[test]
+    fn day_across_two_months_lists_both() {
+        let end = media_grid::local_month_end(media_grid::MonthKey { year: 2024, month: 2 });
+        let mut calendar = MediaCalendar::new((7, SharedMediaTab::Photos));
+        calendar.apply(Ok(vec![online::MediaDay { min_id: 9, count: 3, dates: vec![end - 1, end] }]));
+        let months: Vec<_> = calendar.months.keys().map(|key| (key.year, key.month)).collect();
+        assert_eq!(months, [(2024, 2), (2024, 3)]);
+    }
+
+    #[test]
+    fn deleting_a_whole_window_starts_over() {
+        let all = history();
+        let mut list = SharedMediaList { asked: MediaAsk::Month(media_grid::local_month_key(all[500].date)), ..Default::default() };
+        assert!(list.receive(Ok(server(&all, Some(500)))));
+        assert!(list.newer && list.loaded);
+        let ids: Vec<i32> = list.rows.iter().map(|row| row.id).collect();
+        assert!(!list.remove_ids(&ids[1..]));
+        assert!(list.remove_ids(&ids[..1]));
+        assert!(!list.loaded && !list.newer && list.next_before().is_none());
     }
 
     #[test]
@@ -3393,9 +3643,14 @@ pub(crate) enum Request {
     SharedMedia {
         peer: i64,
         tab: SharedMediaTab,
-        /// Telegram `offset_id`: the oldest id already shown, None for the
-        /// newest page.
-        before_id: Option<i32>,
+        page: online::MediaPage,
+        sequence: u64,
+    },
+    /// One page of the months that have media, older than `offset_id`.
+    MediaCalendar {
+        peer: i64,
+        tab: SharedMediaTab,
+        offset_id: i32,
         sequence: u64,
     },
     MediaCounts {
@@ -4437,7 +4692,11 @@ pub(crate) enum Update {
         peer: i64,
         tab: SharedMediaTab,
         sequence: u64,
-        rows: Result<Vec<MessageRow>, String>,
+        rows: Result<Vec<MessageRow>, MediaError>,
+    },
+    MediaCalendar {
+        sequence: u64,
+        days: Result<Vec<online::MediaDay>, MediaError>,
     },
     MediaCounts {
         peer: i64,
@@ -7897,6 +8156,7 @@ fn worker(
                 | Request::DeleteScheduled { .. }
                 | Request::SendScheduledNow { .. }
                 | Request::SharedMedia { .. }
+                | Request::MediaCalendar { .. }
                 | Request::Attach { .. }
                 | Request::CancelAttachments { .. }
                 | Request::PickerMedia(_)
@@ -10066,27 +10326,40 @@ fn online_worker(
             Request::SharedMedia {
                 peer,
                 tab,
-                before_id,
+                page,
                 sequence,
             } => {
                 let sink = sink.clone();
                 let telegram = telegram.clone();
                 runtime.spawn(async move {
-                    let rows = online::shared_media(
+                    let rows = online::shared_media_page(
                         &telegram,
                         peer,
                         tab.api_kind(),
-                        before_id,
+                        page,
                         PAGE_SIZE,
                     )
                     .await
-                    .map_err(live_error);
+                    .map_err(MediaError::from);
                     sink.publish(Update::SharedMedia {
                         peer,
                         tab,
                         sequence,
                         rows,
                     });
+                });
+            }
+            Request::MediaCalendar { peer, tab, offset_id, sequence } => {
+                let sink = sink.clone();
+                let telegram = telegram.clone();
+                runtime.spawn(async move {
+                    let split = |day: i64| {
+                        media_grid::local_month_key(day) != media_grid::local_month_key(day + 86_399)
+                    };
+                    let days = online::media_calendar(&telegram, peer, tab.api_kind(), offset_id, split)
+                        .await
+                        .map_err(MediaError::from);
+                    sink.publish(Update::MediaCalendar { sequence, days });
                 });
             }
             Request::MediaCounts { peer, sequence } => {
@@ -14728,6 +15001,7 @@ pub struct CacheChat {
     /// Remote galleries, at most `SHARED_MEDIA_KEEP`, kept apart from `history`.
     shared_media: HashMap<(i64, SharedMediaTab), SharedMediaList>,
     shared_media_sequence: u64,
+    media_calendar: Option<MediaCalendar>,
     media_counts: HashMap<i64, Vec<(String, i64)>>,
     media_counts_pending: HashMap<i64, u64>,
     media_counts_sequence: u64,
@@ -16059,6 +16333,7 @@ impl CacheChat {
             shared_media_pending: HashMap::new(),
             shared_media: HashMap::new(),
             shared_media_sequence: 0,
+            media_calendar: None,
             media_counts: HashMap::new(),
             media_counts_pending: HashMap::new(),
             media_counts_sequence: 0,
@@ -19074,22 +19349,88 @@ impl CacheChat {
         if !list.wants_page(more) {
             return;
         }
-        let before_id = list.next_before();
+        self.ask_shared_media(key, MediaAsk::Older);
+    }
+
+    /// Sends one gallery request. It replaces the pending one, whose late
+    /// reply is then ignored.
+    fn ask_shared_media(&mut self, key: (i64, SharedMediaTab), asked: MediaAsk) {
+        use online::MediaPage;
+        let Some(list) = self.shared_media.get_mut(&key) else {
+            return;
+        };
+        let page = match (asked, list.rows.first()) {
+            (MediaAsk::Newer, Some(first)) => MediaPage::After(first.id),
+            (MediaAsk::Month(month), _) => MediaPage::Date(media_grid::local_month_end(month)),
+            _ => MediaPage::Before(list.next_before()),
+        };
+        self.shared_media_sequence = self.shared_media_sequence.wrapping_add(1);
+        let sequence = self.shared_media_sequence;
+        list.asked = asked;
+        list.touched = sequence;
+        if matches!(asked, MediaAsk::Month(_)) {
+            list.top_error = None;
+        }
         self.shared_media_pending.insert(key, sequence);
-        if self
-            .request
-            .send(Request::SharedMedia {
-                peer,
-                tab,
-                before_id,
-                sequence,
-            })
-            .is_err()
-        {
+        let (peer, tab) = key;
+        if self.request.send(Request::SharedMedia { peer, tab, page, sequence }).is_err() {
             self.shared_media_pending.remove(&key);
             if let Some(list) = self.shared_media.get_mut(&key) {
-                list.apply(Err("Não foi possível iniciar a busca de mídia.".into()));
+                list.receive(Err("Não foi possível iniciar a busca de mídia.".into()));
             }
+        }
+    }
+
+    /// Requests the page above a gallery window, if there is one.
+    fn load_newer_shared_media(&mut self, key: (i64, SharedMediaTab)) {
+        if self.connected
+            && !self.shared_media_pending.contains_key(&key)
+            && self.shared_media.get(&key).is_some_and(SharedMediaList::wants_newer)
+        {
+            self.ask_shared_media(key, MediaAsk::Newer);
+        }
+    }
+
+    /// Requests the open gallery's next calendar page, one at a time.
+    fn load_media_calendar(&mut self, key: (i64, SharedMediaTab)) {
+        if !self.connected {
+            return;
+        }
+        if self.media_calendar.as_ref().is_none_or(|calendar| calendar.key != key) {
+            self.media_calendar = Some(MediaCalendar::new(key));
+        }
+        let Some(calendar) = self.media_calendar.as_mut() else {
+            return;
+        };
+        if calendar.done || calendar.error.is_some() || calendar.pending.is_some() {
+            return;
+        }
+        self.shared_media_sequence = self.shared_media_sequence.wrapping_add(1);
+        let sequence = self.shared_media_sequence;
+        calendar.pending = Some(sequence);
+        let request = Request::MediaCalendar { peer: key.0, tab: key.1, offset_id: calendar.offset, sequence };
+        if self.request.send(request).is_err() {
+            calendar.apply(Err("Não foi possível iniciar a busca.".into()));
+        }
+    }
+
+    /// Scrolls to a loaded month, or fetches the gallery from that month on.
+    fn go_to_media_month(&mut self, ctx: &egui::Context, key: (i64, SharedMediaTab), month: media_grid::MonthKey) {
+        let Some(list) = self.shared_media.get(&key) else {
+            return;
+        };
+        // The first month of a window may lack its newest rows.
+        let loaded = list
+            .grid
+            .as_ref()
+            .and_then(|grid| grid.sections.iter().position(|section| section.key == month))
+            .filter(|index| *index > 0 || !list.newer);
+        if let Some(index) = loaded {
+            // A reply to an earlier choice must not move the gallery now.
+            self.shared_media_pending.remove(&key);
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new(("gallery-month", key.0, key.1)), index));
+        } else {
+            self.ask_shared_media(key, MediaAsk::Month(month));
         }
     }
 
@@ -20820,6 +21161,7 @@ impl CacheChat {
         self.my_account_edit = None;
         self.shared_media_pending.clear();
         self.shared_media.clear();
+        self.media_calendar = None;
         self.group_members.clear();
         self.manage_chat = None;
         self.manage_admins.clear();
@@ -22279,9 +22621,30 @@ impl CacheChat {
                     rows,
                 } if self.shared_media_pending.get(&(peer, tab)) == Some(&sequence) => {
                     self.shared_media_pending.remove(&(peer, tab));
-                    // A list evicted meanwhile is dropped with its page.
-                    if let Some(list) = self.shared_media.get_mut(&(peer, tab)) {
-                        list.apply(rows);
+                    let open = self.peer == Some(peer)
+                        && self.info_media_page == Some(tab)
+                        && self.media_viewer.is_none();
+                    // A list evicted meanwhile is dropped with its page, and a
+                    // jump whose gallery was left or covered is forgotten.
+                    if let Some(list) = self.shared_media.get_mut(&(peer, tab))
+                        && (open || !matches!(list.asked, MediaAsk::Month(_)))
+                    {
+                        let asked = list.asked;
+                        if list.receive(rows)
+                            && let MediaAsk::Month(month) = asked
+                        {
+                            list.newer_count = self
+                                .media_calendar
+                                .as_ref()
+                                .filter(|calendar| calendar.key == (peer, tab))
+                                .map_or(0, |calendar| calendar.newer_than(month));
+                            ctx.data_mut(|data| data.insert_temp(egui::Id::new(("gallery-land", peer, tab)), month));
+                        }
+                    }
+                }
+                Update::MediaCalendar { sequence, days } => {
+                    if let Some(calendar) = self.media_calendar.as_mut().filter(|calendar| calendar.pending == Some(sequence)) {
+                        calendar.apply(days);
                     }
                 }
                 Update::MediaCounts {
@@ -23815,9 +24178,9 @@ impl CacheChat {
                 self.pictures.stripped.retain(|key, _| keep(key));
                 self.pictures.pending.retain(keep);
                 self.pictures.order.retain(keep);
-                for ((peer, _), list) in &mut self.shared_media {
-                    if applies(*peer) {
-                        list.remove_ids(&ids);
+                for (key, list) in &mut self.shared_media {
+                    if applies(key.0) && list.remove_ids(&ids) {
+                        self.shared_media_pending.remove(key);
                     }
                 }
                 if let Some(peer) = self.peer.filter(|p| applies(*p)) {
@@ -30429,10 +30792,11 @@ impl CacheChat {
             .map(|row| (row.peer_id, row.id))
             .collect();
         let row = source.iter().find(|row| (row.peer_id, row.id) == key).map(|row| (*row).clone());
-        // "Foto X de Y" counts the server total, older pages included.
+        // "Foto X de Y" counts the server total, older and newer pages included.
+        let label_newer = gallery.map_or(0, |(_, list)| list.newer_count);
         let label_offset = gallery
             .and_then(|(source, _)| self.media_count_for(source.0, source.1))
-            .map_or(0, |total| usize::try_from(total).unwrap_or(0).saturating_sub(media.len()));
+            .map_or(0, |total| usize::try_from(total).unwrap_or(0).saturating_sub(media.len() + label_newer));
         let gallery_source = gallery.map(|(source, _)| source);
         // The photo on screen first, then the ones a step away.
         let nearby: Vec<MediaKey> = media
@@ -30455,6 +30819,12 @@ impl CacheChat {
             && position < 3
         {
             self.load_shared_media(peer, tab, true);
+        }
+        // And near the newest one of a window, the page above it.
+        if let Some(source) = gallery_source
+            && position + 3 >= media.len()
+        {
+            self.load_newer_shared_media(source);
         }
         let Some(row) = row
         else {
@@ -31102,7 +31472,7 @@ impl CacheChat {
                     viewer_position_label(
                         &row.kind,
                         position + 1 + label_offset,
-                        media.len() + label_offset,
+                        media.len() + label_offset + label_newer,
                     ),
                     info_font.clone(),
                     viewer_fg,
@@ -40714,9 +41084,15 @@ impl CacheChat {
             _ => (&cached_rows, &mut fallback_grid),
         };
         let pending = self.shared_media_pending.contains_key(&key);
+        let top = ui.cursor().top();
         let action = self.shared_media_rows(ui, peer, tab, rows, grid, colors, loaded, pending, error, done);
         if let Some(list) = remote {
             self.shared_media.insert(key, list);
+        }
+        // Like the footer: the page above is asked for within a screen of it.
+        let clip = ui.clip_rect();
+        if action.is_none() && clip.top() - top <= clip.height().max(200.0) && ui.is_visible() {
+            self.load_newer_shared_media(key);
         }
         match action {
             Some(PageAction::Retry) => {
@@ -40743,7 +41119,7 @@ impl CacheChat {
         colors: crate::theme::Palette,
         loaded: bool,
         pending: bool,
-        error: Option<String>,
+        error: Option<MediaError>,
         done: bool,
     ) -> Option<PageAction> {
         if pending && !loaded && !rows.is_empty() {
@@ -40755,12 +41131,12 @@ impl CacheChat {
         // First-page failure; later failures show in the footer, under rows.
         if let Some(error) = error.as_ref().filter(|_| !loaded) {
             let message = if rows.is_empty() {
-                format!("Mídia indisponível: {error}")
+                format!("Mídia indisponível: {}", error.text)
             } else {
                 "Não foi possível atualizar. Exibindo o histórico carregado.".to_owned()
             };
             ui.colored_label(colors.dialogs_text_fg, message);
-            if ui.button("Tentar novamente").clicked() {
+            if error.retry_button(ui) {
                 return Some(PageAction::Retry);
             }
         }
@@ -40923,7 +41299,8 @@ impl CacheChat {
         let mut jump = ui.data_mut(|data| data.remove_temp::<usize>(jump_id));
         // Inline galleries and offline history have no fixed gallery header.
         if layout.sections.len() > 1 && (self.info_media_page.is_none() || !self.connected) {
-            jump = gallery_month_menu(ui, layout);
+            let picked = gallery_month_menu(ui, layout, None, false).picked;
+            jump = picked.and_then(|month| layout.sections.iter().position(|section| section.key == month));
         }
 
         let (area, _) = ui.allocate_exact_size(
@@ -40936,6 +41313,19 @@ impl CacheChat {
                 vec2(area.width(), media_grid::HEADER_HEIGHT),
             );
             ui.scroll_to_rect(target, Some(egui::Align::TOP));
+        }
+        // A fetched month is shown at once, without a frame at the old offset.
+        // If its media is gone, the next older month takes its place.
+        let land_id = egui::Id::new(("gallery-land", peer, tab));
+        if let Some(month) = ui.data_mut(|data| data.remove_temp::<media_grid::MonthKey>(land_id)) {
+            let index = layout.sections.partition_point(|section| section.key > month);
+            let top = layout.sections.get(index).map_or(0.0, |section| section.header_top);
+            ui.scroll_to_rect_animation(
+                Rect::from_min_size(area.min + vec2(0.0, top), vec2(area.width(), media_grid::HEADER_HEIGHT)),
+                Some(egui::Align::TOP),
+                egui::style::ScrollAnimation::none(),
+            );
+            ui.ctx().request_discard("gallery month jump");
         }
 
         let clip = ui.clip_rect();
@@ -41116,19 +41506,51 @@ impl CacheChat {
             );
         }
         // Keep month navigation available even thousands of photos down.
+        let key = (peer, tab);
+        let mut menu = MonthMenu::default();
         if self.connected
-            && let Some(grid) = self.shared_media.get(&(peer, tab)).and_then(|list| list.grid.as_ref())
-            && grid.sections.len() > 1
+            && let Some(list) = self.shared_media.get(&key)
+            && let Some(grid) = list.grid.as_ref().filter(|grid| !grid.sections.is_empty())
         {
-            let menu_rect = Rect::from_center_size(
-                header.right_center() - vec2(60.0, 0.0), vec2(112.0, 32.0),
+            let menu_rect = Rect::from_min_max(
+                header.right_center() - vec2(144.0, 16.0), header.right_center() + vec2(-4.0, 16.0),
             );
+            let calendar = self.media_calendar.as_ref().filter(|calendar| calendar.key == key);
+            let busy = list.asked != MediaAsk::Older && self.shared_media_pending.contains_key(&key);
             ui.scope_builder(egui::UiBuilder::new().max_rect(menu_rect)
                 .layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-                if let Some(index) = gallery_month_menu(ui, grid) {
-                    ui.data_mut(|data| data.insert_temp(egui::Id::new(("gallery-month", peer, tab)), index));
+                menu = gallery_month_menu(ui, grid, calendar, true);
+                if busy {
+                    ui.spinner();
                 }
             });
+        }
+        if menu.retry && let Some(calendar) = self.media_calendar.as_mut() {
+            calendar.error = None;
+        }
+        // Once asked for, the calendar is completed even with the menu closed.
+        if menu.open || self.media_calendar.as_ref().is_some_and(|calendar| calendar.key == key) {
+            self.load_media_calendar(key);
+        }
+        if let Some(month) = menu.picked {
+            self.go_to_media_month(ui.ctx(), key, month);
+        }
+        let mut retry = None;
+        if let Some((asked, error)) = self.shared_media.get(&key).and_then(|list| list.top_error.as_ref()) {
+            ui.horizontal_wrapped(|ui| {
+                let what = match asked {
+                    MediaAsk::Month(month) => format!("ir para {}", media_grid::month_title(*month)),
+                    _ => "carregar itens mais recentes".to_owned(),
+                };
+                ui.colored_label(colors.dialogs_text_fg, format!("Não foi possível {what}: {}", error.text));
+                retry = error.retry_button(ui).then_some(*asked);
+            });
+        }
+        if let Some(asked) = retry && self.connected {
+            if let Some(list) = self.shared_media.get_mut(&key) {
+                list.top_error = None;
+            }
+            self.ask_shared_media(key, asked);
         }
         let ctx = ui.ctx().clone();
         let layer = ui.layer_id();
@@ -41139,10 +41561,21 @@ impl CacheChat {
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if back.clicked() || escape {
             self.info_media_page = None;
+            // Cached only while the gallery is open.
+            self.media_calendar = None;
         }
         self.info_media_tab = tab;
-        menu_scroll_area(ui)
-            .id_salt(("info-media-page", peer, tab))
+        let salt = ("info-media-page", peer, tab);
+        let mut area = menu_scroll_area(ui);
+        // Rows added above push the content down; follow them.
+        let shift = self.shared_media.get_mut(&key).map_or(0.0, |list| std::mem::take(&mut list.shift));
+        if shift != 0.0
+            && let Some(state) = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(salt)))
+        {
+            area = area.vertical_scroll_offset(state.unclamped_offset().y + shift);
+        }
+        area
+            .id_salt(salt)
             .auto_shrink(false)
             .show(ui, |ui| {
                 if v2 {
@@ -54887,8 +55320,8 @@ mod info_media_page_tests {
         let (updates, rx) = mpsc::channel();
         app.updates = rx;
         let pages = || requests.try_iter().filter_map(|r| match r {
-            Request::SharedMedia { peer: p, tab: t, sequence, before_id } if (p, t) == (peer, tab) =>
-                Some((sequence, before_id)),
+            Request::SharedMedia { peer: p, tab: t, sequence, page } if (p, t) == (peer, tab) =>
+                Some((sequence, page)),
             _ => None,
         }).collect::<Vec<_>>();
         let mut time = 0.0;
@@ -54913,7 +55346,7 @@ mod info_media_page_tests {
         frames(&mut app, 3);
         let initial = pages();
         assert_eq!(initial.len(), 1);
-        assert_eq!(initial[0].1, None);
+        assert_eq!(initial[0].1, online::MediaPage::Before(None));
         page(initial[0].0, 81..=160);
         app.receive(&ctx);
         frames(&mut app, 3);
@@ -54925,7 +55358,7 @@ mod info_media_page_tests {
         frames(&mut app, 20);
         let older = pages();
         assert_eq!(older.len(), 1);
-        assert_eq!(older[0].1, Some(81));
+        assert_eq!(older[0].1, online::MediaPage::Before(Some(81)));
         page(older[0].0, 1..=80);
         app.receive(&ctx);
         frames(&mut app, 3);
@@ -54935,6 +55368,287 @@ mod info_media_page_tests {
         assert_eq!(sections[0].key, first_month);
         assert!(sections.last().unwrap().key.year < first_month.year);
         assert!(pages().is_empty(), "appending must not pull the viewport down");
+    }
+
+    /// A stand-in for Telegram: 1000 photos, ids 1..=1000, over ten years.
+    struct GalleryServer {
+        all: Vec<MessageRow>,
+        requests: mpsc::Receiver<Request>,
+        updates: mpsc::Sender<Update>,
+    }
+
+    impl GalleryServer {
+        fn open(v2: bool) -> (egui::Context, CacheChat, Self, (i64, SharedMediaTab)) {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut app = make_visual_v2_test_app(&ctx, v2, true);
+            let key = (app.peer.unwrap(), SharedMediaTab::Photos);
+            app.info_media_page = Some(key.1);
+            app.connected = true;
+            let (tx, requests) = mpsc::channel();
+            app.request = tx;
+            let (updates, rx) = mpsc::channel();
+            app.updates = rx;
+            app.media_counts.insert(key.0, vec![("photo".to_owned(), 1000)]);
+            let all = (1..=1000)
+                .rev()
+                .map(|id| {
+                    let mut row = fixture_message(key.0, id, "", 1_450_000_000 + i64::from(id) * 315_000);
+                    row.kind = "photo".into();
+                    row
+                })
+                .collect();
+            (ctx, app, Self { all, requests, updates }, key)
+        }
+
+        fn pages(&self) -> Vec<(u64, online::MediaPage)> {
+            self.requests.try_iter().filter_map(|request| match request {
+                Request::SharedMedia { page, sequence, .. } => Some((sequence, page)),
+                _ => None,
+            }).collect()
+        }
+
+        fn rows(&self, page: online::MediaPage) -> Vec<MessageRow> {
+            use online::MediaPage as P;
+            let older = |fits: &dyn Fn(&MessageRow) -> bool| -> Vec<_> {
+                self.all.iter().filter(|row| fits(row)).take(PAGE_SIZE).cloned().collect()
+            };
+            match page {
+                P::Before(id) => older(&|row| id.is_none_or(|id| row.id < id)),
+                P::Date(date) => older(&|row| row.date < date),
+                P::After(id) => {
+                    let end = self.all.iter().take_while(|row| row.id > id).count();
+                    self.all[end.saturating_sub(PAGE_SIZE)..end].to_vec()
+                }
+            }
+        }
+
+        fn reply(&self, ctx: &egui::Context, app: &mut CacheChat, key: (i64, SharedMediaTab), sequence: u64, rows: Result<Vec<MessageRow>, MediaError>) {
+            self.updates.send(Update::SharedMedia { peer: key.0, tab: key.1, sequence, rows }).unwrap();
+            app.receive(ctx);
+        }
+
+        /// Answers everything asked so far; returns the pages asked for.
+        fn serve(&self, ctx: &egui::Context, app: &mut CacheChat, key: (i64, SharedMediaTab)) -> Vec<online::MediaPage> {
+            let asked = self.pages();
+            for (sequence, page) in &asked {
+                self.reply(ctx, app, key, *sequence, Ok(self.rows(*page)));
+            }
+            asked.into_iter().map(|(_, page)| page).collect()
+        }
+    }
+
+    /// The gallery holds one gapless run of the server's rows.
+    fn assert_gapless(app: &CacheChat, server: &GalleryServer, key: (i64, SharedMediaTab)) {
+        let ids: Vec<i32> = app.shared_media[&key].rows.iter().map(|row| row.id).collect();
+        let start = server.all.iter().position(|row| row.id == ids[0]).unwrap();
+        let expected: Vec<i32> = server.all[start..start + ids.len()].iter().map(|row| row.id).collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn unloaded_month_opens_directly_and_scrolls_both_ways() {
+        for v2 in [false, true] {
+            let (ctx, mut app, server, key) = GalleryServer::open(v2);
+            let mut time = 0.0;
+            let mut frame = |app: &mut CacheChat, events| viewer_frame(&ctx, app, &mut time, key.0, key.1, events);
+            let wheel = |y: f32| vec![
+                Event::PointerMoved(pos2(180.0, 400.0)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, y),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            frame(&mut app, vec![]);
+            assert_eq!(server.serve(&ctx, &mut app, key), [online::MediaPage::Before(None)]);
+            frame(&mut app, vec![]);
+            server.serve(&ctx, &mut app, key);
+
+            let month = media_grid::local_month_key(server.all[600].date);
+            app.go_to_media_month(&ctx, key, month);
+            frame(&mut app, vec![]);
+            let end = media_grid::local_month_end(month);
+            assert_eq!(server.serve(&ctx, &mut app, key), [online::MediaPage::Date(end)], "one request, no pages between");
+            let first = server.all.iter().find(|row| row.date < end).unwrap().id;
+            assert_eq!(app.shared_media[&key].rows[0].id, first);
+
+            let title = media_grid::month_title(month);
+            let title_y = |texts: &[(String, Pos2)]| texts.iter().find(|(text, _)| *text == title).unwrap_or_else(|| panic!("v2={v2}: {title} not shown: {texts:?}")).1.y;
+            let landed = title_y(&frame(&mut app, vec![]));
+            assert!(landed < 160.0, "v2={v2}: month must be at the top, is at {landed}");
+            // The page above arrives without moving what is on screen.
+            assert_eq!(server.serve(&ctx, &mut app, key), [online::MediaPage::After(first)]);
+            for _ in 0..3 {
+                let y = title_y(&frame(&mut app, vec![]));
+                assert!((y - landed).abs() < 1.5, "v2={v2}: jumped from {landed} to {y}");
+            }
+            assert_eq!(app.shared_media[&key].rows.len(), PAGE_SIZE * 2);
+            assert_gapless(&app, &server, key);
+
+            // Down to the very first item, then back up to the newest.
+            for (step, id) in [(-4000.0, 1), (4000.0, 1000)] {
+                for _ in 0..400 {
+                    frame(&mut app, wheel(step));
+                    server.serve(&ctx, &mut app, key);
+                    assert_gapless(&app, &server, key);
+                    let list = &app.shared_media[&key];
+                    let reached = if id == 1 { list.done } else { !list.newer };
+                    if reached { break; }
+                }
+                let rows = &app.shared_media[&key].rows;
+                assert!(rows[0].id == id || rows.last().unwrap().id == id, "v2={v2}: {id} not reached");
+            }
+            let list = &app.shared_media[&key];
+            assert!(list.done && !list.newer);
+            assert_eq!(list.rows.len(), 1000);
+            assert_eq!(list.newer_count, 0);
+        }
+    }
+
+    #[test]
+    fn late_failed_and_empty_month_replies_keep_the_gallery() {
+        let (ctx, mut app, server, key) = GalleryServer::open(false);
+        let mut time = 0.0;
+        viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, vec![]);
+        server.serve(&ctx, &mut app, key);
+        viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, vec![]);
+        let month = |index: usize| media_grid::local_month_key(server.all[index].date);
+        let first = |app: &CacheChat| app.shared_media[&key].rows[0].id;
+
+        // Only the last chosen month counts.
+        app.go_to_media_month(&ctx, key, month(500));
+        app.go_to_media_month(&ctx, key, month(800));
+        let asked = server.pages();
+        assert_eq!(asked.len(), 2);
+        server.reply(&ctx, &mut app, key, asked[0].0, Ok(server.rows(asked[0].1)));
+        assert_eq!(first(&app), 1000);
+        // A loaded month cancels the jump under way.
+        app.go_to_media_month(&ctx, key, month(0));
+        server.reply(&ctx, &mut app, key, asked[1].0, Ok(server.rows(asked[1].1)));
+        assert_eq!(first(&app), 1000);
+        assert!(server.pages().is_empty(), "a loaded month needs no request");
+
+        // Another tab or chat was opened meanwhile.
+        for (peer, tab) in [(Some(key.0), Some(SharedMediaTab::Videos)), (Some(key.0 + 1), Some(key.1)), (Some(key.0), None)] {
+            app.go_to_media_month(&ctx, key, month(500));
+            let asked = server.pages();
+            (app.peer, app.info_media_page) = (peer, tab);
+            server.reply(&ctx, &mut app, key, asked[0].0, Ok(server.rows(asked[0].1)));
+            assert_eq!(first(&app), 1000);
+            (app.peer, app.info_media_page) = (Some(key.0), Some(key.1));
+        }
+
+        // Errors and empty replies keep the rows and offer a retry.
+        let wait = MediaError { text: "aguarde".into(), retry_at: Some(Instant::now() + Duration::from_secs(30)) };
+        for (reply, button) in [(Err(wait), "Tentar novamente em"), (Ok(Vec::new()), "Tentar novamente")] {
+            app.go_to_media_month(&ctx, key, month(500));
+            let asked = server.pages();
+            server.reply(&ctx, &mut app, key, asked[0].0, reply);
+            assert_eq!(first(&app), 1000);
+            let texts = viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, vec![]);
+            assert!(texts.iter().any(|(text, _)| text.starts_with("Não foi possível ir para")), "{texts:?}");
+            assert!(texts.iter().any(|(text, _)| text.starts_with(button)), "{texts:?}");
+            assert!(server.pages().is_empty(), "no automatic retry");
+        }
+    }
+
+    #[test]
+    fn viewer_walks_past_both_ends_of_a_window() {
+        let (ctx, mut app, server, key) = GalleryServer::open(false);
+        let mut time = 0.0;
+        viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, vec![]);
+        server.serve(&ctx, &mut app, key);
+        let month = media_grid::local_month_key(server.all[600].date);
+        let end = media_grid::local_month_end(month);
+        let newer = server.all.iter().filter(|row| row.date >= end).count();
+        let mut calendar = MediaCalendar::new(key);
+        calendar.apply(Ok(server.all.iter().map(|row| online::MediaDay { min_id: row.id, count: 1, dates: vec![row.date] }).collect()));
+        calendar.done = true;
+        app.media_calendar = Some(calendar);
+        app.go_to_media_month(&ctx, key, month);
+        server.serve(&ctx, &mut app, key);
+        let first = app.shared_media[&key].rows[0].id;
+        assert_eq!(app.shared_media[&key].newer_count, newer);
+        app.viewer_gallery = Some(key);
+        app.navigate_media_viewer((key.0, first));
+        viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, vec![]);
+        let texts = viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, vec![]);
+        let label = format!("Foto {first} de 1000");
+        assert!(texts.iter().any(|(text, _)| *text == label), "{label}: {texts:?}");
+        assert_eq!(server.serve(&ctx, &mut app, key), [online::MediaPage::After(first)]);
+        let right = vec![Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, right);
+        assert_eq!(app.media_viewer, Some((key.0, first + 1)));
+        let texts = viewer_frame(&ctx, &mut app, &mut time, key.0, key.1, vec![]);
+        let label = format!("Foto {} de 1000", first + 1);
+        assert!(texts.iter().any(|(text, _)| *text == label), "{label}: {texts:?}");
+    }
+
+    #[test]
+    fn month_menu_lists_every_year_and_pages_the_calendar_once_at_a_time() {
+        for v2 in [false, true] {
+            let (ctx, mut app, server, key) = GalleryServer::open(v2);
+            let mut time = 0.0;
+            let mut frame = |app: &mut CacheChat, events| viewer_frame(&ctx, app, &mut time, key.0, key.1, events);
+            frame(&mut app, vec![]);
+            server.serve(&ctx, &mut app, key);
+            frame(&mut app, vec![]);
+            let texts = frame(&mut app, vec![]);
+            let calendar_pages = |server: &GalleryServer| server.requests.try_iter().filter_map(|request| match request {
+                Request::MediaCalendar { sequence, offset_id, .. } => Some((sequence, offset_id)),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert!(calendar_pages(&server).is_empty(), "asked for only when the menu opens");
+            let click = |pos: Pos2| [true, false].map(|pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            let button = texts.iter().find(|(text, _)| text == "Ir para mês…").expect("month menu").1 + vec2(5.0, 5.0);
+            frame(&mut app, vec![Event::PointerMoved(button)]);
+            frame(&mut app, click(button).to_vec());
+            for _ in 0..3 { frame(&mut app, vec![]); }
+            let texts = frame(&mut app, vec![]);
+            assert!(texts.iter().any(|(text, _)| text == "Carregando meses…"), "v2={v2}: {texts:?}");
+
+            let day = |row: &MessageRow| online::MediaDay { min_id: row.id, count: 1, dates: vec![row.date] };
+            let mut offset = 0;
+            for chunk in server.all.chunks(400).map(<[_]>::to_vec).chain([Vec::new()]) {
+                let asked = calendar_pages(&server);
+                assert_eq!(asked.len(), 1, "one request at a time");
+                assert_eq!(asked[0].1, offset);
+                // A reply to another request is ignored.
+                server.updates.send(Update::MediaCalendar { sequence: asked[0].0 + 999, days: Ok(Vec::new()) }).unwrap();
+                offset = chunk.last().map_or(offset, |row| row.id);
+                server.updates.send(Update::MediaCalendar { sequence: asked[0].0, days: Ok(chunk.iter().map(day).collect()) }).unwrap();
+                app.receive(&ctx);
+                frame(&mut app, vec![]);
+            }
+            assert!(calendar_pages(&server).is_empty());
+            let calendar = app.media_calendar.as_ref().unwrap();
+            assert!(calendar.done);
+            let mut months: Vec<_> = server.all.iter().map(|row| media_grid::local_month_key(row.date)).collect();
+            months.dedup();
+            assert_eq!(calendar.months.keys().rev().copied().collect::<Vec<_>>(), months);
+            for _ in 0..3 { frame(&mut app, vec![]); }
+            let texts = frame(&mut app, vec![]);
+            for year in [months[0].year, months[0].year - 1] {
+                assert!(texts.iter().any(|(text, _)| *text == year.to_string()), "v2={v2}: {year} missing: {texts:?}");
+            }
+            assert!(!texts.iter().any(|(text, _)| text == "Carregando meses…"));
+
+            // An error is shown with a retry, over the months already known.
+            let calendar = app.media_calendar.as_mut().unwrap();
+            calendar.done = false;
+            calendar.error = Some("FILTER_NOT_SUPPORTED".into());
+            for _ in 0..3 { frame(&mut app, vec![]); }
+            assert!(calendar_pages(&server).is_empty(), "no automatic retry");
+            let texts = frame(&mut app, vec![]);
+            let retry = texts.iter().find(|(text, _)| text == "Tentar novamente").expect("retry").1 + vec2(5.0, 5.0);
+            frame(&mut app, vec![Event::PointerMoved(retry)]);
+            frame(&mut app, click(retry).to_vec());
+            frame(&mut app, vec![]);
+            assert_eq!(calendar_pages(&server).len(), 1);
+        }
     }
 
     /// tdesktop opens a gallery tile in the media viewer, pages through the
