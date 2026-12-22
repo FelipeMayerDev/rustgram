@@ -731,19 +731,36 @@ pub fn icon_button_active(
 }
 
 pub fn app_icon(ui: &mut eframe::egui::Ui, size: f32) {
+    let texture = app_icon_texture(ui.ctx());
+    ui.image((texture.id(), eframe::egui::Vec2::splat(size)));
+}
+
+/// Paints Rustgram's own icon where a menu row has its glyph.
+pub fn draw_app_icon(painter: &eframe::egui::Painter, center: eframe::egui::Pos2, size: f32, opacity: f32) {
+    use eframe::egui::{Color32, Rect, Vec2, pos2};
+    painter.image(
+        app_icon_texture(painter.ctx()).id(),
+        Rect::from_center_size(center, Vec2::splat(size)),
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE.gamma_multiply(opacity),
+    );
+}
+
+fn app_icon_texture(ctx: &eframe::egui::Context) -> TextureHandle {
     let id = eframe::egui::Id::new("rustgram-app-icon");
-    let ctx = ui.ctx();
-    let texture = ctx.data(|d| d.get_temp::<TextureHandle>(id)).unwrap_or_else(|| {
+    ctx.data(|d| d.get_temp::<TextureHandle>(id)).unwrap_or_else(|| {
+        // Shrunk once here: drawn far below its size, the full icon would alias.
         let rgba = image::load_from_memory(crate::APP_ICON)
             .expect("invalid Rustgram icon")
+            .thumbnail(256, 256)
             .into_rgba8();
         let image = ColorImage::from_rgba_unmultiplied(
             [rgba.width() as usize, rgba.height() as usize],
             rgba.as_raw(),
         );
-        let texture = ctx.load_texture("Rustgram", image, TextureOptions::LINEAR);
+        let options = TextureOptions { mipmap_mode: Some(eframe::egui::TextureFilter::Linear), ..TextureOptions::LINEAR };
+        let texture = ctx.load_texture("Rustgram", image, options);
         ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
         texture
-    });
-    ui.image((texture.id(), eframe::egui::Vec2::splat(size)));
+    })
 }

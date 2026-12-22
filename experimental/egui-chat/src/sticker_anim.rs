@@ -1155,7 +1155,7 @@ fn run_worker(
     #[cfg(unix)]
     {
         let fps = head_framerate(&json).unwrap_or(FPS_CAP);
-        let mut animation = match rlottie::Animation::from_data(json, "sticker", "") {
+        let mut animation = match parse_lottie(json) {
             Some(animation) => animation,
             None => return fail(&ctx, key, "rlottie could not parse the sticker"),
         };
@@ -1336,6 +1336,16 @@ fn run_webm_worker(
         let wait = next.saturating_sub(started.elapsed());
         std::thread::sleep(wait.min(Duration::from_millis(20)).max(Duration::from_millis(2)));
     }
+}
+
+/// rlottie reuses the model it parsed under the same cache key, so the key
+/// must tell the animations apart.
+#[cfg(unix)]
+fn parse_lottie(json: String) -> Option<rlottie::Animation> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    json.hash(&mut hasher);
+    rlottie::Animation::from_data(json, hasher.finish().to_string(), "")
 }
 
 /// Gunzips a `.tgs` payload into its Lottie JSON.
@@ -1558,6 +1568,18 @@ pub(crate) mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut encoder, LOTTIE.as_bytes()).unwrap();
         encoder.finish().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_animations_do_not_share_one_model() {
+        let short = gunzip(&tgs_bytes()).unwrap();
+        let long = short.replacen("\"op\": 120", "\"op\": 240", 1);
+        assert_ne!(short, long);
+        let frames = |json: &str| parse_lottie(json.to_owned()).expect("parse").totalframe();
+        let first = frames(&short);
+        assert_ne!(frames(&long), first);
+        assert_eq!(frames(&short), first);
     }
 
     #[test]

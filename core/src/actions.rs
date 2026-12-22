@@ -2737,6 +2737,33 @@ pub async fn update_profile(
     }
 }
 
+/// Sets the signed-in account's profile photo and returns the new photo's id.
+pub async fn set_profile_photo(tg: &Telegram, jpeg: Vec<u8>) -> Result<i64, UiError> {
+    let handles = tg.handles().await?;
+    let file = upload(tg, &handles, "photo.jpg", "profile-photo", jpeg).await?.raw;
+    let tl::enums::photos::Photo::Photo(result) = handles
+        .client
+        .invoke(&tl::functions::photos::UploadProfilePhoto {
+            fallback: false,
+            bot: None,
+            file: Some(file),
+            video: None,
+            video_start_ts: None,
+            video_emoji_markup: None,
+        })
+        .await?;
+    Ok(result.photo.id())
+}
+
+/// Sets the signed-in account's date of birth (day, month, year if shared);
+/// `None` removes it.
+pub async fn set_birthday(tg: &Telegram, birthday: Option<(i32, i32, Option<i32>)>) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    let birthday = birthday.map(|(day, month, year)| tl::types::Birthday { day, month, year }.into());
+    handles.client.invoke(&tl::functions::account::UpdateBirthday { birthday }).await?;
+    Ok(())
+}
+
 /// Document behind an emoji status (plain or collectible); `None` when cleared.
 pub fn emoji_status_document(status: &tl::enums::EmojiStatus) -> Option<i64> {
     match status {

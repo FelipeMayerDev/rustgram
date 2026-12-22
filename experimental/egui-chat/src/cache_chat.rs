@@ -33,6 +33,8 @@ use crate::color_image;
 use crate::composer_format::{Draft as ComposerDraft, Format as ComposerFormat};
 use crate::photo_menu;
 
+mod account_settings_ui;
+use account_settings_ui::{AccountEditField, MyAccountEdit};
 mod media_grid;
 #[cfg(test)]
 mod picker_animation_tests;
@@ -3860,6 +3862,10 @@ pub(crate) enum Request {
         bio: Option<String>,
         username: Option<String>,
     },
+    /// Lets the user pick the account's new profile photo and uploads it.
+    SetAccountPhoto,
+    /// Day, month and optional year; `None` removes the date of birth.
+    SetAccountBirthday(Option<(i32, i32, Option<i32>)>),
     EmojiStatuses,
     SetEmojiStatus { document_id: Option<i64>, previous: Option<i64> },
     /// Adds a contact by phone number and name (`contacts.importContacts`).
@@ -4799,6 +4805,9 @@ pub(crate) enum Update {
     ChannelCreated(Result<i64, String>),
     /// Result of saving profile edits in My Account.
     AccountProfileUpdated(Result<actions::UpdatedProfile, String>),
+    /// The new photo's id; `None` when the file dialog was cancelled.
+    AccountPhotoSet(Result<Option<i64>, String>),
+    AccountBirthdaySet(Result<Option<(i32, i32, Option<i32>)>, String>),
     EmojiStatuses(Result<Vec<i64>, String>),
     EmojiStatusSet { previous: Option<i64>, result: Result<(), String> },
     /// Result of importing a contact by phone and name.
@@ -4955,6 +4964,8 @@ struct AccountProfile {
     username: Option<String>,
     phone: Option<String>,
     bio: Option<String>,
+    /// "dd.mm" or "dd.mm.yyyy", as in the peer info.
+    birthday: Option<String>,
     photo_id: Option<String>,
     premium: bool,
     emoji_status: Option<i64>,
@@ -4970,6 +4981,7 @@ impl AccountProfile {
             username: Some("alex_sample_demo".into()),
             phone: Some("+1 202-555-0147".into()),
             bio: Some("Synthetic profile for the Rustgram interface preview.".into()),
+            birthday: None,
             photo_id: None,
             premium: true,
             emoji_status: None,
@@ -5010,147 +5022,6 @@ fn format_account_name(first_name: &str, last_name: &str) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AccountEditField {
-    FirstName,
-    LastName,
-    Username,
-    Bio,
-}
-
-impl AccountEditField {
-    fn label(self) -> &'static str {
-        match self {
-            Self::FirstName => "First name",
-            Self::LastName => "Last name",
-            Self::Username => "Username",
-            Self::Bio => "Bio",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct MyAccountEdit {
-    field: AccountEditField,
-    value: String,
-    waiting: bool,
-    error: Option<String>,
-}
-
-impl MyAccountEdit {
-    fn for_field(field: AccountEditField, profile: &AccountProfile) -> Self {
-        let value = match field {
-            AccountEditField::FirstName => profile.first_name.clone(),
-            AccountEditField::LastName => profile.last_name.clone(),
-            AccountEditField::Username => profile.username.clone().unwrap_or_default(),
-            AccountEditField::Bio => profile.bio.clone().unwrap_or_default(),
-        };
-        Self {
-            field,
-            value,
-            waiting: false,
-            error: None,
-        }
-    }
-
-    fn has_changes(&self, profile: &AccountProfile) -> bool {
-        match self.field {
-            AccountEditField::FirstName => self.value.trim() != profile.first_name.trim(),
-            AccountEditField::LastName => self.value.trim() != profile.last_name.trim(),
-            AccountEditField::Username => {
-                let next = normalize_username(&self.value);
-                let current = profile
-                    .username
-                    .as_deref()
-                    .map(normalize_username)
-                    .unwrap_or_default();
-                next != current
-            }
-            AccountEditField::Bio => {
-                let next = self.value.trim();
-                let current = profile.bio.as_deref().map(str::trim).unwrap_or("");
-                next != current
-            }
-        }
-    }
-
-    fn validation_error(&self) -> Option<&'static str> {
-        match self.field {
-            AccountEditField::FirstName => {
-                let trimmed = self.value.trim();
-                if trimmed.is_empty() {
-                    Some("First name cannot be empty.")
-                } else if trimmed.chars().count() > 64 {
-                    Some("First name can be at most 64 characters.")
-                } else {
-                    None
-                }
-            }
-            AccountEditField::LastName => {
-                if self.value.trim().chars().count() > 64 {
-                    Some("Last name can be at most 64 characters.")
-                } else {
-                    None
-                }
-            }
-            AccountEditField::Username => {
-                let cleaned = normalize_username(&self.value);
-                if cleaned.is_empty() {
-                    return None;
-                }
-                let ok = (5..=32).contains(&cleaned.len())
-                    && cleaned.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                    && !cleaned.ends_with('_')
-                    && !cleaned.contains("__")
-                    && cleaned
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-                if !ok {
-                    Some("Use 5–32 letters, numbers, or underscores, starting with a letter.")
-                } else {
-                    None
-                }
-            }
-            AccountEditField::Bio => {
-                if self.value.trim().chars().count() > 70 {
-                    Some("Bio can be at most 70 characters.")
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    fn to_request(&self) -> Request {
-        match self.field {
-            AccountEditField::FirstName => Request::UpdateAccountProfile {
-                first_name: Some(self.value.trim().to_owned()),
-                last_name: None,
-                bio: None,
-                username: None,
-            },
-            AccountEditField::LastName => Request::UpdateAccountProfile {
-                first_name: None,
-                last_name: Some(self.value.trim().to_owned()),
-                bio: None,
-                username: None,
-            },
-            AccountEditField::Username => Request::UpdateAccountProfile {
-                first_name: None,
-                last_name: None,
-                bio: None,
-                username: Some(normalize_username(&self.value)),
-            },
-            AccountEditField::Bio => Request::UpdateAccountProfile {
-                first_name: None,
-                last_name: None,
-                bio: Some(self.value.trim().to_owned()),
-                username: None,
-            },
-        }
-    }
 }
 
 struct AddContactDialog {
@@ -5217,54 +5088,6 @@ impl AddContactDialog {
         }
         None
     }
-}
-
-enum AccountRowAction {
-    Copy(String),
-    Edit,
-}
-
-fn account_detail_row(
-    ui: &mut Ui,
-    label: &str,
-    value: Option<&str>,
-    empty_text: &str,
-    note: Option<&str>,
-    editable: bool,
-    edit_enabled: bool,
-    muted: Color32,
-) -> Option<AccountRowAction> {
-    let mut action = None;
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            // Long bios wrap instead of running under the buttons.
-            ui.set_max_width((ui.available_width() - 150.0).max(1.0));
-            ui.label(egui::RichText::new(label).small().color(muted));
-            ui.add_space(2.0);
-            if let Some(text) = value {
-                ui.label(text);
-            } else {
-                ui.label(egui::RichText::new(empty_text).color(muted));
-            }
-            if let Some(note) = note {
-                ui.add_space(2.0);
-                ui.label(egui::RichText::new(note).small().color(muted));
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if editable
-                && ui.add_enabled(edit_enabled, egui::Button::new(settings_text("Edit", ""))).clicked()
-            {
-                action = Some(AccountRowAction::Edit);
-            }
-            if let Some(value) = value
-                && ui.button(settings_text("Copy", "")).clicked()
-            {
-                action = Some(AccountRowAction::Copy(value.to_owned()));
-            }
-        });
-    });
-    action
 }
 
 struct Report {
@@ -8263,6 +8086,8 @@ fn worker(
                 | Request::StickerSetUninstall { .. }
                 | Request::MessageStickerSet(_)
                 | Request::UpdateAccountProfile { .. }
+                | Request::SetAccountPhoto
+                | Request::SetAccountBirthday(_)
                 | Request::EmojiStatuses
                 | Request::SetEmojiStatus { .. }
                 | Request::ImportContact { .. }
@@ -9439,6 +9264,7 @@ fn online_worker(
                             username: info.username.or(me.username),
                             phone: info.phone.or(me.phone),
                             bio: (!info.about.trim().is_empty()).then_some(info.about),
+                            birthday: info.birthday,
                             photo_id: info.photo_id.or(me.photo_id),
                             premium: me.premium,
                             emoji_status: me.emoji_status,
@@ -9467,6 +9293,37 @@ fn online_worker(
                     .await
                     .map_err(account_update_error);
                     sink.publish(Update::AccountProfileUpdated(result));
+                });
+            }
+            Request::SetAccountPhoto => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let file = rfd::AsyncFileDialog::new()
+                        .set_title("Selecionar foto")
+                        .add_filter("Imagens", &["jpg", "jpeg", "png", "webp"])
+                        .pick_file()
+                        .await;
+                    let result = match file.map(|file| file.path().to_owned()) {
+                        None => Ok(None),
+                        Some(path) => match tokio::task::spawn_blocking(move || {
+                            let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+                            account_settings_ui::square_photo(&bytes)
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()))
+                        {
+                            Ok(jpeg) => actions::set_profile_photo(&telegram, jpeg).await.map(Some).map_err(live_error),
+                            Err(error) => Err(error),
+                        },
+                    };
+                    sink.publish(Update::AccountPhotoSet(result));
+                });
+            }
+            Request::SetAccountBirthday(birthday) => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::set_birthday(&telegram, birthday).await.map(|()| birthday).map_err(live_error);
+                    sink.publish(Update::AccountBirthdaySet(result));
                 });
             }
             Request::EmojiStatuses => {
@@ -12373,13 +12230,12 @@ fn main_menu_row(
     } else {
         colors.window_sub_text_fg.gamma_multiply(opacity * 0.58)
     };
-    crate::icons::draw(
-        ui.painter(),
-        pos2(rect.left() + 28.0, rect.center().y),
-        icon,
-        20.0,
-        icon_color,
-    );
+    let center = pos2(rect.left() + 28.0, rect.center().y);
+    if id == "drawer-rustgram" {
+        appearance::draw_app_icon(ui.painter(), center, 22.0, opacity);
+    } else {
+        crate::icons::draw(ui.painter(), center, icon, 20.0, icon_color);
+    }
     ui.painter().text(
         pos2(rect.left() + MAIN_MENU_TEXT_LEFT, rect.center().y),
         Align2::LEFT_CENTER,
@@ -12813,12 +12669,31 @@ fn settings_text(source: &str, language: &str) -> String {
         "Only in this conversation" => "Só nesta conversa",
         "Changes this device only. Nobody else sees it." => "Muda só neste dispositivo. Ninguém mais vê.",
         "Not set" => "Não definido",
-        "None" => "Nenhum",
-        "Add a few words about yourself" => "Escreva algo sobre você",
         "First name (required)" => "Nome (obrigatório)",
         "Last name (optional)" => "Sobrenome (opcional)",
-        "A few words about yourself" => "Algo sobre você",
-        "5–32 chars · empty to clear" => "5 a 32 caracteres · vazio para remover",
+        "Name" => "Nome",
+        "Phone number" => "Número de telefone",
+        "Add username" => "Adicionar nome de usuário",
+        "Date of Birth" => "Data de nascimento",
+        "Add" => "Adicionar",
+        "Day" => "Dia",
+        "Month" => "Mês",
+        "Year" => "Ano",
+        "Edit your name" => "Editar nome",
+        "online" => "online",
+        "connecting…" => "conectando…",
+        "Change photo" => "Alterar foto",
+        "Copy name" => "Copiar nome",
+        "Copy phone number" => "Copiar número de telefone",
+        "Copy username" => "Copiar nome de usuário",
+        "Any details such as age, occupation or city.\nExample: 23 y.o. designer from San Francisco" => "Detalhes como idade, profissão ou cidade.\nExemplo: 23 anos, designer de São Paulo",
+        "Username lets people contact you on Telegram without needing your phone number." => "Com o nome de usuário, as pessoas falam com você no Telegram sem precisar do seu número.",
+        "You can use a–z, 0–9 and underscores.\nMinimum length is 5 characters." => "Você pode usar a–z, 0–9 e sublinhado (_).\nO mínimo é de 5 caracteres.",
+        "Choose who can see your birthday in Privacy & Security." => "Escolha quem vê seu aniversário em Privacidade e segurança.",
+        "Bio is longer than your account allows." => "A bio é maior do que a sua conta permite.",
+        "This date does not exist." => "Esta data não existe.",
+        "Account profile updated." => "Perfil atualizado.",
+        "This file is not an image Rustgram can read." => "Este arquivo não é uma imagem que o Rustgram consiga ler.",
         "Saving…" => "Salvando…",
         "Save" => "Salvar",
         "Cancel" => "Cancelar",
@@ -12827,9 +12702,6 @@ fn settings_text(source: &str, language: &str) -> String {
         "Last name" => "Sobrenome",
         "Username" => "Nome de usuário",
         "Bio" => "Bio",
-        "Phone" => "Telefone",
-        "Not provided" => "Não informado",
-        "Read-only · changing phone number is not supported in this version." => "Somente leitura · esta versão não permite trocar o número.",
         "Could not load account details" => "Não foi possível carregar os dados da conta",
         "Retry" => "Tentar novamente",
         "Loading account details…" => "Carregando dados da conta…",
@@ -12839,9 +12711,6 @@ fn settings_text(source: &str, language: &str) -> String {
         "First name can be at most 64 characters." => "O nome pode ter até 64 caracteres.",
         "Last name can be at most 64 characters." => "O sobrenome pode ter até 64 caracteres.",
         "Use 5–32 letters, numbers, or underscores, starting with a letter." => "Use de 5 a 32 letras, números ou _, começando por uma letra.",
-        "Bio can be at most 70 characters." => "A bio pode ter até 70 caracteres.",
-        "Edit" => "Editar",
-        "Copy" => "Copiar",
         "Automatic Lock" => "Bloqueio automático",
         "Lock this profile after a period without keyboard, mouse, or touch input." => "Bloqueia este perfil após um período sem uso do teclado, mouse ou toque.",
         "Never" => "Nunca",
@@ -15255,6 +15124,7 @@ pub struct CacheChat {
     my_account_requested: bool,
     my_account_error: Option<String>,
     my_account_edit: Option<MyAccountEdit>,
+    my_account_photo_busy: bool,
     emoji_status_open: bool,
     emoji_statuses: Option<Vec<i64>>,
     emoji_statuses_requested: bool,
@@ -16623,8 +16493,9 @@ impl CacheChat {
                 && std::env::args().any(|arg| arg == "--fixture-my-account-edit"))
             .then(|| {
                 let synthetic = AccountProfile::synthetic();
-                MyAccountEdit::for_field(AccountEditField::Bio, &synthetic)
+                MyAccountEdit::for_field(AccountEditField::Name, &synthetic)
             }),
+            my_account_photo_busy: false,
             emoji_status_open: false,
             emoji_statuses: None,
             emoji_statuses_requested: false,
@@ -21229,6 +21100,7 @@ impl CacheChat {
         self.my_account_requested = false;
         self.my_account_error = None;
         self.my_account_edit = None;
+        self.my_account_photo_busy = false;
         self.shared_media_pending.clear();
         self.shared_media.clear();
         self.media_calendar = None;
@@ -22165,15 +22037,28 @@ impl CacheChat {
                         }
                         self.my_account_edit = None;
                         self.my_account_error = None;
-                        self.notify("Account profile updated.");
+                        self.notify(settings_text("Account profile updated.", &self.language));
                     }
-                    Err(error) => {
-                        if let Some(edit) = self.my_account_edit.as_mut() {
-                            edit.waiting = false;
-                            edit.error = Some(error.clone());
+                    Err(error) => self.account_edit_failed(error),
+                },
+                Update::AccountPhotoSet(result) => {
+                    self.my_account_photo_busy = false;
+                    match result {
+                        Ok(Some(photo)) => if let Some(profile) = self.my_account.as_mut() {
+                            profile.photo_id = Some(photo.to_string());
+                        },
+                        Ok(None) => {}
+                        Err(error) => self.notify(settings_text(&error, &self.language)),
+                    }
+                }
+                Update::AccountBirthdaySet(result) => match result {
+                    Ok(birthday) => {
+                        if let Some(profile) = self.my_account.as_mut() {
+                            profile.birthday = birthday.map(account_settings_ui::birthday_text);
                         }
-                        self.notify(error);
+                        self.my_account_edit = None;
                     }
+                    Err(error) => self.account_edit_failed(error),
                 },
                 Update::EmojiStatuses(result) => match result {
                     Ok(ids) => self.emoji_statuses = Some(ids),
@@ -22527,10 +22412,7 @@ impl CacheChat {
                         // Telegram sends most animated GIFs as MP4 documents.
                         // Preserve their looping semantics after format probing
                         // turns them into a regular video decoder source.
-                        let looped = self
-                            .history
-                            .iter()
-                            .any(|row| (row.peer_id, row.id) == key && row.kind == "gif");
+                        let looped = self.is_gif(key);
                         match result.and_then(|clip| {
                             crate::chat_playback::Playback::open_with_looping(
                                 clip,
@@ -30703,11 +30585,30 @@ impl CacheChat {
         self.viewer_last_motion = None;
     }
 
+    /// Whether `key` is a GIF of the open chat or of its shared media.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn is_gif(&self, key: MediaKey) -> bool {
+        self.history
+            .iter()
+            .chain(self.shared_media.values().flat_map(|list| &list.rows))
+            .any(|row| (row.peer_id, row.id) == key && row.kind == "gif")
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn silence_viewer_clip(&mut self, key: MediaKey) {
         if self.manual_clip == Some(key) {
             self.manual_clip = None;
             self.video_muted = true;
+        }
+        // A GIF goes on in its bubble where the lightbox left it.
+        if self.is_gif(key)
+            && let Some((_, mut player)) = self.playing.take_if(|(playing, _)| *playing == key)
+        {
+            player.set_muted(true);
+            if let Some(texture) = &player.texture {
+                self.pictures.keep(key, texture.clone());
+            }
+            self.gif_players.insert(key, player);
         }
         if let Some((playing, player)) = &mut self.playing
             && *playing == key
@@ -30970,7 +30871,28 @@ impl CacheChat {
             }
         }
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        if !video_viewer && self.manual_clip == Some(key) {
+        let gif_viewer = row.playable && row.kind == "gif" && !closing;
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if gif_viewer {
+            if self.manual_clip != Some(key) {
+                self.manual_clip = Some(key);
+                // The player of the bubble goes on in the lightbox.
+                if let Some(mut player) = self.gif_players.remove(&key) {
+                    player.set_paused(false);
+                    self.stash_playing_poster();
+                    self.wanted_clip = Some(key);
+                    self.failed_clip = None;
+                    self.playing = Some((key, player));
+                }
+            }
+            if let Some((_, player)) = self.playing.as_ref().filter(|(playing, _)| *playing == key)
+                && let Some(texture) = &player.texture
+            {
+                image = Some(texture.clone());
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if !video_viewer && !gif_viewer && self.manual_clip == Some(key) {
             // Still media should not leave a previously opened viewer video
             // playing with sound underneath it.
             self.silence_viewer_clip(key);
@@ -32552,7 +32474,7 @@ impl CacheChat {
         let mut back_clicked = false;
         let mut notification_preferences_changed = false;
         let description = if self.settings_account {
-            "View and edit your profile name, username, and bio. Phone number is read-only."
+            ""
         } else if self.settings_general {
             "Choose how Rustgram starts on this device."
         } else if self.settings_security {
@@ -32753,452 +32675,7 @@ impl CacheChat {
                 }
                 if self.settings_home { return; }
                 if self.settings_account {
-                    let mut start_edit: Option<AccountEditField> = None;
-                    let mut cancel_edit = false;
-                    let mut submit_edit = false;
-                    let mut copied_value: Option<String> = None;
-                    let edit_busy = self
-                        .my_account_edit
-                        .as_ref()
-                        .is_some_and(|edit| edit.waiting);
-                    let live = self.live;
-                    let connected = self.connected;
-                    let fixture = self.my_account_fixture;
-                    menu_scroll_area(ui)
-                        .id_salt("settings-account-scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Frame::new()
-                                .fill(theme.colors.filter_input_inactive_bg)
-                                .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                                .corner_radius(10)
-                                .inner_margin(egui::Margin::symmetric(14, 10))
-                                .show(ui, |ui| {
-                                    if fixture {
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "SYNTHETIC PREVIEW · all profile values are fictional",
-                                            )
-                                            .small()
-                                            .strong()
-                                            .color(theme.colors.window_active_text_fg),
-                                        );
-                                        ui.add_space(4.0);
-                                    }
-                                    if let Some(profile) = account_profile.as_ref() {
-                                        ui.horizontal(|ui| {
-                                            if let Some(avatar) = account_avatar.as_ref() {
-                                                ui.add(
-                                                    egui::Image::new((
-                                                        avatar.id(),
-                                                        vec2(48.0, 48.0),
-                                                    ))
-                                                    .corner_radius(24),
-                                                );
-                                            } else {
-                                                let (rect, _) = ui.allocate_exact_size(
-                                                    vec2(48.0, 48.0),
-                                                    egui::Sense::hover(),
-                                                );
-                                                appearance::draw_initials_avatar(
-                                                    ui.painter(),
-                                                    rect.center(),
-                                                    24.0,
-                                                    profile.id,
-                                                    &profile.name,
-                                                );
-                                            }
-                                            ui.add_space(10.0);
-                                            ui.vertical(|ui| {
-                                                ui.add_space(3.0);
-                                                ui.heading(&profile.name);
-                                                if let Some(username) = profile.username.as_deref() {
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "@{username}"
-                                                        ))
-                                                        .color(theme.colors.dialogs_text_fg),
-                                                    );
-                                                }
-                                            });
-                                        });
-                                        ui.add_space(4.0);
-                                        ui.separator();
-                                        ui.add_space(4.0);
-
-                                        let username_display = profile
-                                            .username
-                                            .as_deref()
-                                            .map(|username| format!("@{username}"));
-                                        let first_display = (!profile.first_name.trim().is_empty())
-                                            .then_some(profile.first_name.as_str());
-                                        let last_display = (!profile.last_name.trim().is_empty())
-                                            .then_some(profile.last_name.as_str());
-                                        let bio_display = profile
-                                            .bio
-                                            .as_deref()
-                                            .filter(|bio| !bio.trim().is_empty());
-                                        let phone_display = profile
-                                            .phone
-                                            .as_deref()
-                                            .filter(|phone| !phone.trim().is_empty());
-
-                                        let editable_fields = [
-                                            (
-                                                AccountEditField::FirstName,
-                                                first_display,
-                                                settings_text("Not set", &self.language),
-                                            ),
-                                            (
-                                                AccountEditField::LastName,
-                                                last_display,
-                                                settings_text("Not set", &self.language),
-                                            ),
-                                            (
-                                                AccountEditField::Username,
-                                                username_display.as_deref(),
-                                                settings_text("None", &self.language),
-                                            ),
-                                            (
-                                                AccountEditField::Bio,
-                                                bio_display,
-                                                settings_text("Add a few words about yourself", &self.language),
-                                            ),
-                                        ];
-
-                                        for (field, display_value, empty_text) in editable_fields {
-                                            let editing_this = self
-                                                .my_account_edit
-                                                .as_ref()
-                                                .is_some_and(|edit| edit.field == field);
-                                            if editing_this
-                                                && let Some(edit) = self.my_account_edit.as_mut()
-                                            {
-                                                let validation_error = edit.validation_error();
-                                                let has_changes = edit.has_changes(profile);
-                                                let can_save = !fixture
-                                                    && live
-                                                    && connected
-                                                    && !edit.waiting
-                                                    && validation_error.is_none()
-                                                    && has_changes;
-
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(settings_text(field.label(), &self.language))
-                                                            .small()
-                                                            .strong()
-                                                            .color(
-                                                                theme.colors.window_active_text_fg,
-                                                            ),
-                                                    );
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            let counter = match field {
-                                                                AccountEditField::FirstName
-                                                                | AccountEditField::LastName => {
-                                                                    format!(
-                                                                        "{}/64",
-                                                                        edit.value.chars().count()
-                                                                    )
-                                                                }
-                                                                AccountEditField::Username => {
-                                                                    settings_text("5–32 chars · empty to clear", &self.language)
-                                                                        .to_owned()
-                                                                }
-                                                                AccountEditField::Bio => format!(
-                                                                    "{}/70",
-                                                                    edit.value.chars().count()
-                                                                ),
-                                                            };
-                                                            ui.label(
-                                                                egui::RichText::new(counter)
-                                                                    .small()
-                                                                    .color(
-                                                                        theme
-                                                                            .colors
-                                                                            .dialogs_text_fg,
-                                                                    ),
-                                                            );
-                                                        },
-                                                    );
-                                                });
-                                                ui.add_space(4.0);
-
-                                                let mut enter_pressed = false;
-                                                let mut escape_pressed = false;
-                                                ui.add_enabled_ui(!edit.waiting, |ui| match field {
-                                                    AccountEditField::FirstName => {
-                                                        let resp = ui.add(
-                                                            egui::TextEdit::singleline(
-                                                                &mut edit.value,
-                                                            )
-                                                            .background_color(theme.colors.window_bg)
-                                                            .margin(egui::Margin::symmetric(8, 6))
-                                                            .hint_text(settings_text("First name (required)", &self.language))
-                                                            .char_limit(64)
-                                                            .desired_width(f32::INFINITY),
-                                                        );
-                                                        if resp.changed() {
-                                                            edit.error = None;
-                                                        }
-                                                        if resp.has_focus() {
-                                                            enter_pressed = ui.input(|i| {
-                                                                i.key_pressed(egui::Key::Enter)
-                                                            });
-                                                            escape_pressed = ui.input_mut(|i| {
-                                                                i.consume_key(
-                                                                    egui::Modifiers::NONE,
-                                                                    egui::Key::Escape,
-                                                                )
-                                                            });
-                                                        }
-                                                    }
-                                                    AccountEditField::LastName => {
-                                                        let resp = ui.add(
-                                                            egui::TextEdit::singleline(
-                                                                &mut edit.value,
-                                                            )
-                                                            .background_color(theme.colors.window_bg)
-                                                            .margin(egui::Margin::symmetric(8, 6))
-                                                            .hint_text(settings_text("Last name (optional)", &self.language))
-                                                            .char_limit(64)
-                                                            .desired_width(f32::INFINITY),
-                                                        );
-                                                        if resp.changed() {
-                                                            edit.error = None;
-                                                        }
-                                                        if resp.has_focus() {
-                                                            enter_pressed = ui.input(|i| {
-                                                                i.key_pressed(egui::Key::Enter)
-                                                            });
-                                                            escape_pressed = ui.input_mut(|i| {
-                                                                i.consume_key(
-                                                                    egui::Modifiers::NONE,
-                                                                    egui::Key::Escape,
-                                                                )
-                                                            });
-                                                        }
-                                                    }
-                                                    AccountEditField::Username => {
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(
-                                                                egui::RichText::new("@").color(
-                                                                    theme.colors.dialogs_text_fg,
-                                                                ),
-                                                            );
-                                                            let resp = ui.add(
-                                                                egui::TextEdit::singleline(
-                                                                    &mut edit.value,
-                                                                )
-                                                                .background_color(
-                                                                    theme.colors.window_bg,
-                                                                )
-                                                                .margin(egui::Margin::symmetric(
-                                                                    8, 6,
-                                                                ))
-                                                                .hint_text("username")
-                                                                .char_limit(32)
-                                                                .desired_width(f32::INFINITY),
-                                                            );
-                                                            if resp.changed() {
-                                                                edit.error = None;
-                                                            }
-                                                            if resp.has_focus() {
-                                                                enter_pressed = ui.input(|i| {
-                                                                    i.key_pressed(egui::Key::Enter)
-                                                                });
-                                                                escape_pressed = ui.input_mut(|i| {
-                                                                    i.consume_key(
-                                                                        egui::Modifiers::NONE,
-                                                                        egui::Key::Escape,
-                                                                    )
-                                                                });
-                                                            }
-                                                        });
-                                                    }
-                                                    AccountEditField::Bio => {
-                                                        let resp = ui.add(
-                                                            egui::TextEdit::multiline(
-                                                                &mut edit.value,
-                                                            )
-                                                            .background_color(theme.colors.window_bg)
-                                                            .margin(egui::Margin::symmetric(8, 6))
-                                                            .hint_text(
-                                                                settings_text("A few words about yourself", &self.language),
-                                                            )
-                                                            .desired_rows(2)
-                                                            .char_limit(70)
-                                                            .desired_width(f32::INFINITY),
-                                                        );
-                                                        if resp.changed() {
-                                                            edit.error = None;
-                                                        }
-                                                        if resp.has_focus() {
-                                                            escape_pressed = ui.input_mut(|i| {
-                                                                i.consume_key(
-                                                                    egui::Modifiers::NONE,
-                                                                    egui::Key::Escape,
-                                                                )
-                                                            });
-                                                        }
-                                                    }
-                                                });
-
-                                                if let Some(err) = validation_error {
-                                                    ui.add_space(4.0);
-                                                    ui.colored_label(
-                                                        theme.colors.attention_button_fg,
-                                                        err,
-                                                    );
-                                                }
-                                                if let Some(err) = &edit.error {
-                                                    ui.add_space(4.0);
-                                                    ui.colored_label(
-                                                        theme.colors.attention_button_fg,
-                                                        err,
-                                                    );
-                                                }
-                                                ui.add_space(4.0);
-                                                ui.horizontal(|ui| {
-                                                    let save_label = if edit.waiting {
-                                                        settings_text("Saving…", &self.language)
-                                                    } else {
-                                                        settings_text("Save", &self.language)
-                                                    };
-                                                    let save_btn = if can_save {
-                                                        egui::Button::new(
-                                                            egui::RichText::new(save_label).color(
-                                                                theme.colors.active_button_fg,
-                                                            ),
-                                                        )
-                                                        .fill(theme.colors.active_button_bg)
-                                                    } else {
-                                                        egui::Button::new(save_label)
-                                                    };
-                                                    if ui.add_enabled(can_save, save_btn).clicked()
-                                                        || (enter_pressed && can_save)
-                                                    {
-                                                        submit_edit = true;
-                                                    }
-                                                    if ui
-                                                        .add_enabled(
-                                                            !edit.waiting,
-                                                            egui::Button::new(settings_text("Cancel", &self.language)),
-                                                        )
-                                                        .clicked()
-                                                        || (escape_pressed && !edit.waiting)
-                                                    {
-                                                        cancel_edit = true;
-                                                    }
-                                                    if edit.waiting {
-                                                        ui.spinner();
-                                                    }
-                                                    if fixture {
-                                                        ui.add_space(6.0);
-                                                        ui.weak(
-                                                            "Synthetic preview · saving is disabled.",
-                                                        );
-                                                    } else if !live || !connected {
-                                                        ui.add_space(6.0);
-                                                        ui.weak(
-                                                            settings_text("Connect to Telegram to save changes.", &self.language),
-                                                        );
-                                                    }
-                                                });
-                                            } else if let Some(action) = account_detail_row(
-                                                ui,
-                                                &settings_text(field.label(), &self.language),
-                                                display_value,
-                                                &empty_text,
-                                                None,
-                                                true,
-                                                !edit_busy,
-                                                theme.colors.dialogs_text_fg,
-                                            ) {
-                                                match action {
-                                                    AccountRowAction::Copy(value) => {
-                                                        copied_value = Some(value);
-                                                    }
-                                                    AccountRowAction::Edit => {
-                                                        start_edit = Some(field);
-                                                    }
-                                                }
-                                            }
-                                            ui.separator();
-                                        }
-
-                                        if let Some(AccountRowAction::Copy(value)) =
-                                            account_detail_row(
-                                                ui,
-                                                &settings_text("Phone", &self.language),
-                                                phone_display,
-                                                &settings_text("Not provided", &self.language),
-                                                Some(&settings_text("Read-only · changing phone number is not supported in this version.", &self.language)),
-                                                false,
-                                                false,
-                                                theme.colors.dialogs_text_fg,
-                                            )
-                                        {
-                                            copied_value = Some(value);
-                                        }
-                                    } else if let Some(error) = self.my_account_error.clone() {
-                                        ui.label(
-                                            egui::RichText::new(settings_text("Could not load account details", &self.language))
-                                                .strong(),
-                                        );
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            egui::RichText::new(error)
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        ui.add_space(12.0);
-                                        if ui.button(settings_text("Retry", &self.language)).clicked() {
-                                            self.my_account_requested = false;
-                                            self.my_account_error = None;
-                                        }
-                                    } else if self.connected {
-                                        ui.horizontal(|ui| {
-                                            ui.spinner();
-                                            ui.label(settings_text("Loading account details…", &self.language));
-                                        });
-                                    } else {
-                                        ui.label(
-                                            egui::RichText::new(
-                                                settings_text("Sign in to view your account details.", &self.language),
-                                            )
-                                            .color(theme.colors.dialogs_text_fg),
-                                        );
-                                    }
-                                });
-                        });
-                    if let Some(value) = copied_value {
-                        ui.ctx().copy_text(value);
-                        self.notify(settings_text("Copied to clipboard.", &self.language));
-                    }
-                    if cancel_edit {
-                        self.my_account_edit = None;
-                    } else if let Some(field) = start_edit
-                        && let Some(profile) = account_profile.as_ref()
-                    {
-                        self.my_account_edit = Some(MyAccountEdit::for_field(field, profile));
-                    } else if submit_edit
-                        && let Some(edit) = self.my_account_edit.as_mut()
-                    {
-                        let request = edit.to_request();
-                        match self.request.send(request) {
-                            Ok(()) => {
-                                edit.waiting = true;
-                                edit.error = None;
-                            }
-                            Err(error) => {
-                                edit.error = Some(format!("Could not save changes: {error}"));
-                            }
-                        }
-                    }
+                    self.account_page(ui, account_profile.as_ref(), account_avatar.as_ref());
                 } else if self.settings_general {
                             self.autostart_card(ui, &theme);
                         } else if self.settings_security {
@@ -33716,6 +33193,9 @@ impl CacheChat {
             }
         }
         self.cache_confirmation_window(ctx);
+        if self.settings_open && self.settings_account {
+            self.account_edit_box(ctx);
+        }
     }
 
     fn open_data_storage(&mut self) {
@@ -33907,6 +33387,10 @@ impl CacheChat {
         self.settings_shortcuts = false;
         self.privacy_pane = None;
         self.shortcut_capture = None;
+        // The bio has no button: leaving the page saves it, as Enter does.
+        if self.my_account_edit.as_ref().is_some_and(|edit| edit.field == AccountEditField::Bio) {
+            self.submit_account_edit();
+        }
         if self.my_account_edit.as_ref().is_some_and(|edit| !edit.waiting) {
             self.my_account_edit = None;
         }
@@ -35149,13 +34633,12 @@ impl CacheChat {
             } else {
                 colors.menu_icon_fg
             };
-            crate::icons::draw(
-                painter,
-                pos2(rect.left() + 18.0, rect.center().y),
-                icon,
-                16.0,
-                icon_color,
-            );
+            let center = pos2(rect.left() + 18.0, rect.center().y);
+            if id_salt == "v2-rustgram" {
+                appearance::draw_app_icon(painter, center, 18.0, 1.0);
+            } else {
+                crate::icons::draw(painter, center, icon, 16.0, icon_color);
+            }
             painter.text(
                 pos2(rect.left() + 38.0, rect.center().y),
                 Align2::LEFT_CENTER,
@@ -47340,25 +46823,60 @@ impl eframe::App for CacheChat {
         }
         let theme = crate::theme::current(ui.ctx());
         let width = ui.available_width();
-        let info_panel_id = ui.make_persistent_id("chat-info");
-        let info_width = egui::PanelState::load(ui.ctx(), info_panel_id)
+        let visual_v2 = crate::theme::is_visual_v2(ui.ctx());
+        let v2_metrics = crate::visual_v2::WebV2Metrics::from_theme(&theme);
+        // The chat list keeps its width when a right panel opens or closes:
+        // the panel takes at most what the list and the history leave, and
+        // does not dock when that is less than its minimum.
+        let (list_name, list_default, list_max) = if visual_v2 {
+            let (default, _, max) = v2_sidebar_panel_bounds(
+                &v2_metrics,
+                (width - crate::layout::MIN_HISTORY_WIDTH * 0.85).max(crate::layout::MIN_DIALOG_WIDTH),
+            );
+            ("chat-list-v2-weba", default, max)
+        } else {
+            let max = (width - crate::layout::MIN_HISTORY_WIDTH).max(crate::layout::MIN_DIALOG_WIDTH);
+            ("chat-list", theme.metrics.sidebar_default_width, max)
+        };
+        let list_resized = (self.sidebar_window_width - width).abs() > 0.5;
+        let list_width = match self.sidebar_ratio {
+            Some(ratio) if !visual_v2 && list_resized => ratio * width,
+            _ => egui::PanelState::load(ui.ctx(), ui.make_persistent_id(list_name))
+                .map_or(list_default, |state| state.size().x),
+        }
+        .clamp(crate::layout::MIN_DIALOG_WIDTH, list_max);
+        let dock_room = width - crate::layout::MIN_HISTORY_WIDTH - list_width;
+        let info_pad = if visual_v2 { 2.0 * v2_metrics.page_padding } else { 0.0 };
+        let has_peer = self.peer.is_some();
+        let columns_for = |open: bool, pad: f32| {
+            let mut columns =
+                crate::layout::Columns::for_width(width, open, crate::layout::MIN_INFO_WIDTH, has_peer);
+            // Half a point: the list's own width is rounded to pixels.
+            if columns.info && dock_room + 0.5 < crate::layout::MIN_INFO_WIDTH + pad {
+                columns.info = false;
+                columns.mode = crate::layout::ColumnMode::Medium;
+            }
+            columns
+        };
+        let dock_max = |pad: f32| (dock_room - pad).clamp(crate::layout::MIN_INFO_WIDTH, 392.0);
+        // Dragging the list wider stops where a docked panel would not fit.
+        let list_cap = |docked: bool, pad: f32| if docked {
+            list_max
+                .min(width - crate::layout::MIN_HISTORY_WIDTH - crate::layout::MIN_INFO_WIDTH - pad)
+                .max(list_width)
+        } else {
+            list_max
+        };
+        let info_width = egui::PanelState::load(ui.ctx(), ui.make_persistent_id("chat-info"))
             .map(|state| state.size().x)
             .unwrap_or(theme.metrics.info_panel_width)
-            .clamp(crate::layout::MIN_INFO_WIDTH, 392.0);
-        let can_open_info = crate::layout::Columns::for_width(
-            width,
-            true,
-            info_width,
-            self.peer.is_some(),
-        )
-        .info;
+            .clamp(crate::layout::MIN_INFO_WIDTH, dock_max(info_pad));
+        let can_open_info = columns_for(true, info_pad).info;
         let toggle_info = can_use_global_shortcut
             && self.consume_shortcut(ui.ctx(), crate::shortcuts::ShortcutAction::ToggleInfo);
         if toggle_info && !self.contacts_open && self.peer.is_some() {
             self.show_peer_info(can_open_info, true);
         }
-        let visual_v2 = crate::theme::is_visual_v2(ui.ctx());
-        let v2_metrics = crate::visual_v2::WebV2Metrics::from_theme(&theme);
         if visual_v2 {
             self.draw_v2_shell_wallpaper(ui);
         }
@@ -47374,12 +46892,14 @@ impl eframe::App for CacheChat {
         let leaving = !side_on && side > 0.0;
         let show_contacts = self.contacts_open || (leaving && self.side_contacts);
         let show_info = info_on || (leaving && !self.side_contacts);
-        // Extends `ui` past the window's right edge, so that a right panel of
-        // this width lands partly outside and the history follows its edge.
+        // The space right of the chat list, extended past the window's right
+        // edge so that a right panel of this width lands partly outside and
+        // the history follows its edge. A child, because `set_max_width` would
+        // take the list's space back and paint the history over it.
         let slide_out = |ui: &mut Ui, panel_width: f32| {
-            if side < 1.0 {
-                ui.set_max_width(ui.available_width() + ((1.0 - side) * panel_width).round());
-            }
+            let mut rect = ui.available_rect_before_wrap();
+            rect.max.x += ((1.0 - side) * panel_width).round();
+            ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id()).max_rect(rect))
         };
         // A sliding panel is measured at fractional positions, which rounds its
         // width up; its own width is put back so it does not grow each time.
@@ -47392,9 +46912,8 @@ impl eframe::App for CacheChat {
         let contacts_width = egui::PanelState::load(ui.ctx(), ui.make_persistent_id("contacts-window"))
             .map(|state| state.size().x)
             .unwrap_or(info_width)
-            .clamp(crate::layout::MIN_INFO_WIDTH, 392.0);
-        let contacts_columns =
-            crate::layout::Columns::for_width(width, true, contacts_width, self.peer.is_some());
+            .clamp(crate::layout::MIN_INFO_WIDTH, dock_max(0.0));
+        let contacts_columns = columns_for(true, 0.0);
         // Without room for a third column Contacts replaces the chat: while it
         // moves, the chat stays drawn below at its own width.
         let contacts_cover = show_contacts && side < 1.0 && !contacts_columns.info;
@@ -47417,16 +46936,7 @@ impl eframe::App for CacheChat {
             if columns.mode == crate::layout::ColumnMode::Small {
                 self.contacts_section(ui, true, false, width, width..=width, leaving);
             } else {
-                let section_max =
-                    (width - crate::layout::MIN_DIALOG_WIDTH).max(crate::layout::MIN_INFO_WIDTH);
-                // With no room for a third column the section takes the
-                // space right of the chat list, like tdesktop's sections do.
-                let (default_w, widths) = if columns.info {
-                    (contacts_width, crate::layout::MIN_INFO_WIDTH..=392.0)
-                } else {
-                    (section_max, section_max..=section_max)
-                };
-                let list_cap = width - default_w * side;
+                let list_cap = list_cap(columns.info, 0.0);
                 let mut list_rect = None;
                 if !self.global_search_open {
                     if visual_v2 {
@@ -47434,7 +46944,7 @@ impl eframe::App for CacheChat {
                             ui,
                             &theme,
                             &v2_metrics,
-                            list_cap,
+                            list_cap + crate::layout::MIN_HISTORY_WIDTH,
                             false,
                         ));
                     } else {
@@ -47443,7 +46953,7 @@ impl eframe::App for CacheChat {
                                 theme.metrics.sidebar_default_width.min(list_cap),
                             )
                             .size_range(
-                                crate::layout::MIN_DIALOG_WIDTH..=list_cap.max(crate::layout::MIN_DIALOG_WIDTH),
+                                crate::layout::MIN_DIALOG_WIDTH..=list_cap,
                             )
                             .resizable(true)
                             .frame(egui::Frame::new().fill(theme.colors.window_bg))
@@ -47454,7 +46964,15 @@ impl eframe::App for CacheChat {
                         list_rect = Some(list.response.rect);
                     }
                 }
-                slide_out(ui, default_w);
+                // With no room for a third column the section takes the
+                // space right of the chat list, like tdesktop's sections do.
+                let (default_w, widths) = if columns.info {
+                    (contacts_width, crate::layout::MIN_INFO_WIDTH..=dock_max(0.0))
+                } else {
+                    let rest = (width - list_rect.map_or(0.0, |rect| rect.width())).max(crate::layout::MIN_INFO_WIDTH);
+                    (rest, rest..=rest)
+                };
+                let ui = &mut slide_out(ui, default_w);
                 let section_rect = self.contacts_section(
                     ui, false, columns.info && side >= 1.0, default_w, widths, leaving,
                 );
@@ -47497,12 +47015,7 @@ impl eframe::App for CacheChat {
                     info: false,
                 }
             } else {
-                crate::layout::Columns::for_width(
-                    width,
-                    show_info,
-                    info_width,
-                    self.peer.is_some(),
-                )
+                columns_for(show_info, info_pad)
             };
             // The header's bottom edge inside the history column, pushed down
             // by the connection bar while the connection is busy.
@@ -47579,31 +47092,16 @@ impl eframe::App for CacheChat {
                 }
                 crate::layout::ColumnMode::Medium | crate::layout::ColumnMode::Big => {
                     let show_info = columns.info;
-                    // The list gives up its excess width in step with the panel.
-                    let cap_for = |cap: f32| if contacts_cover {
-                        egui::lerp(cap..=crate::layout::MIN_DIALOG_WIDTH, side)
-                    } else {
-                        cap
-                    };
-                    let sidebar_cap =
-                        cap_for(columns.dialog_width_limit(width, show_info, info_width * side));
+                    let sidebar_cap = list_cap(show_info, info_pad);
                     let mut list_rect = None;
                     let mut info_rect = None;
                     if columns.dialogs {
                         if visual_v2 {
-                            let reserved = crate::layout::MIN_HISTORY_WIDTH * 0.85
-                                + if show_info {
-                                    (info_width + 2.0 * v2_metrics.page_padding) * side
-                                } else {
-                                    0.0
-                                };
-                            let available_for_sidebar =
-                                cap_for((width - reserved).max(crate::layout::MIN_DIALOG_WIDTH));
                             list_rect = Some(self.show_v2_sidebar_panel(
                                 ui,
                                 &theme,
                                 &v2_metrics,
-                                available_for_sidebar,
+                                sidebar_cap + crate::layout::MIN_HISTORY_WIDTH,
                                 self.global_search_open,
                             ));
                         } else {
@@ -47620,9 +47118,8 @@ impl eframe::App for CacheChat {
                                         sidebar_cap.max(crate::layout::MIN_DIALOG_WIDTH),
                                     )
                                 };
-                                let resized = (self.sidebar_window_width - width).abs() > 0.5;
                                 match self.sidebar_ratio {
-                                    Some(ratio) if resized => {
+                                    Some(ratio) if list_resized => {
                                         let wanted = target(ratio);
                                         if (wanted - current).abs() > 0.5 {
                                             let outer_rect = Rect::from_min_size(
@@ -47637,8 +47134,6 @@ impl eframe::App for CacheChat {
                                             });
                                         }
                                     }
-                                    // A moving cap is not a width the user chose.
-                                    Some(_) if 0.0 < side && side < 1.0 => {}
                                     Some(ratio) if (target(ratio) - current).abs() <= 1.0 => {}
                                     _ => self.sidebar_ratio = Some(current / width.max(1.0)),
                                 }
@@ -47663,21 +47158,32 @@ impl eframe::App for CacheChat {
                     if let Some(rect) = list_rect {
                         cover_left = rect.right();
                     }
+                    let mut slid;
+                    let ui = if show_info {
+                        let panel_width = if visual_v2 {
+                            egui::PanelState::load(ui.ctx(), ui.make_persistent_id("chat-info-v2"))
+                                .map_or(info_width + info_pad, |state| state.size().x)
+                                .clamp(crate::layout::MIN_INFO_WIDTH + info_pad, dock_max(info_pad) + info_pad)
+                        } else {
+                            info_width
+                        };
+                        slid = slide_out(ui, panel_width);
+                        &mut slid
+                    } else {
+                        &mut *ui
+                    };
                     if show_info {
                         if visual_v2 {
-                            let outer_pad = 2.0 * v2_metrics.page_padding;
+                            let outer_pad = info_pad;
                             let margin = v2_metrics.page_padding.round() as i8;
                             let radius = v2_metrics.column_radius.round() as u8;
                             let min_info = crate::layout::MIN_INFO_WIDTH + outer_pad;
-                            let max_info = (392.0 + outer_pad).max(min_info);
+                            let max_info = dock_max(outer_pad) + outer_pad;
                             let default_info = (info_width + outer_pad).clamp(min_info, max_info);
                             let prev_hovered = ui.visuals().widgets.hovered.fg_stroke;
                             let prev_active = ui.visuals().widgets.active.fg_stroke;
                             ui.visuals_mut().widgets.hovered.fg_stroke = egui::Stroke::NONE;
                             ui.visuals_mut().widgets.active.fg_stroke = egui::Stroke::NONE;
-                            let panel_width = egui::PanelState::load(ui.ctx(), ui.make_persistent_id("chat-info-v2"))
-                                .map_or(default_info, |state| state.size().x.clamp(min_info, max_info));
-                            slide_out(ui, panel_width);
                             let info = egui::Panel::right("chat-info-v2")
                                 .default_size(default_info)
                                 .size_range(min_info..=max_info)
@@ -47707,10 +47213,9 @@ impl eframe::App for CacheChat {
                             ui.visuals_mut().widgets.active.fg_stroke = prev_active;
                             info_rect = Some(info.response.rect);
                         } else {
-                            slide_out(ui, info_width);
                             let info = egui::Panel::right("chat-info")
                                 .default_size(info_width)
-                                .size_range(crate::layout::MIN_INFO_WIDTH..=392.0)
+                                .size_range(crate::layout::MIN_INFO_WIDTH..=dock_max(0.0))
                                 .resizable(side >= 1.0)
                                 .frame(egui::Frame::new().fill(theme.colors.window_bg))
                                 .show(ui, |ui| self.side_info(ui, leaving));
@@ -49097,6 +48602,44 @@ mod tests {
         app.animate(&ctx, 0..1);
         assert!(!app.gif_players.contains_key(&(1, 1)));
         assert!(app.pictures.cached((1, 1)).is_some());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn a_gif_opened_in_the_viewer_keeps_playing_and_returns_to_its_bubble() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (request_tx, requests) = mpsc::channel();
+        app.request = request_tx;
+        app.window_focused = true;
+        app.history = visible_test_gifs(2);
+        app.gif_players.insert((1, 1), crate::chat_playback::Playback::open_inline_gif(one_frame_gif()).unwrap());
+        app.animate(&ctx, 0..2);
+        app.media_viewer = Some((1, 1));
+        let show = |app: &mut CacheChat| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.media_viewer(ui.ctx());
+                app.animate(ui.ctx(), 0..2);
+            });
+            out.textures_delta.clear();
+        };
+        show(&mut app);
+        show(&mut app);
+        let (key, player) = app.playing.as_ref().expect("the viewer plays the gif");
+        assert_eq!(*key, (1, 1));
+        assert!(!player.is_paused());
+
+        // One the chat was not playing is fetched and loops.
+        app.navigate_media_viewer((1, 2));
+        assert!(app.playing.is_none() && app.gif_players.contains_key(&(1, 1)));
+        show(&mut app);
+        assert!(requests.try_iter().any(|request| matches!(request, super::Request::Clip((1, 2)))));
+
+        app.navigate_media_viewer((1, 1));
+        show(&mut app);
+        app.close_media_viewer();
+        assert!(app.playing.is_none() && app.gif_players.contains_key(&(1, 1)));
+        assert!(app.manual_clip.is_none());
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -51135,47 +50678,6 @@ mod tests {
         assert_eq!(profile.name, "Clara");
         assert_eq!(profile.username, None);
         assert_eq!(profile.bio, None);
-    }
-
-    #[test]
-    fn my_account_edit_validates_fields_and_tracks_changes() {
-        let profile = AccountProfile::synthetic();
-
-        let mut first = MyAccountEdit::for_field(AccountEditField::FirstName, &profile);
-        assert!(!first.has_changes(&profile));
-        first.value = "   ".into();
-        assert!(first.validation_error().is_some());
-        first.value = " Jordan ".into();
-        assert!(first.validation_error().is_none());
-        assert!(first.has_changes(&profile));
-        assert!(matches!(
-            first.to_request(),
-            Request::UpdateAccountProfile {
-                first_name: Some(ref name),
-                last_name: None,
-                bio: None,
-                username: None,
-            } if name == "Jordan"
-        ));
-
-        let mut username = MyAccountEdit::for_field(AccountEditField::Username, &profile);
-        username.value = "@alex_sample_demo".into();
-        assert!(!username.has_changes(&profile));
-        username.value = "123".into();
-        assert!(username.validation_error().is_some());
-        username.value = "new_handle".into();
-        assert!(username.validation_error().is_none());
-        assert!(username.has_changes(&profile));
-        username.value.clear();
-        assert!(username.validation_error().is_none());
-        assert!(username.has_changes(&profile));
-
-        let mut bio = MyAccountEdit::for_field(AccountEditField::Bio, &profile);
-        bio.value = "a".repeat(71);
-        assert!(bio.validation_error().is_some());
-        bio.value = "Updated bio".into();
-        assert!(bio.validation_error().is_none());
-        assert!(bio.has_changes(&profile));
     }
 
     #[test]
@@ -57258,6 +56760,52 @@ mod main_menu_drawer_tests {
     }
 
     #[test]
+    fn account_page_edits_in_boxes_and_saves_the_bio_in_place() {
+        let mut d = Driver::new();
+        d.app.my_account_fixture = false;
+        d.app.my_account_requested = true;
+        (d.app.live, d.app.connected) = (true, true);
+        d.size = Some(vec2(1200.0, 900.0));
+        d.app.open_settings_menu(false);
+        d.app.settings_home = false;
+        d.app.settings_account = true;
+        let texts = d.settle();
+        for wanted in ["Alex Sample", "@alex_sample_demo", "+1 202-555-0147", "Data de nascimento", "Adicionar"] {
+            at(&texts, wanted);
+        }
+        assert!(texts.iter().all(|(text, _)| text != "Copiar" && text != "Editar"), "{texts:?}");
+
+        d.click(at(&texts, "Nome"));
+        let texts = d.settle();
+        at(&texts, "Editar nome");
+        d.frame(vec![Event::Text("X".into())]);
+        d.click(at(&texts, "Salvar"));
+        assert!(d.requests.try_iter().any(|request| matches!(request, Request::UpdateAccountProfile {
+            first_name: Some(first), last_name: Some(last), bio: None, username: None,
+        } if first.contains('X') && last == "Sample")));
+        d.app.my_account_edit = None;
+        d.settle();
+
+        // Escape closes only the box.
+        d.click(at(&texts, "Nome de usuário"));
+        d.settle();
+        assert_eq!(d.app.my_account_edit.as_ref().map(|edit| edit.field), Some(AccountEditField::Username));
+        d.escape();
+        d.settle();
+        assert!(d.app.my_account_edit.is_none() && d.app.settings_account && d.app.settings_open);
+
+        // Leaving the bio saves it.
+        let texts = d.settle();
+        d.click(at(&texts, "Synthetic profile for the Rustgram interface preview."));
+        d.frame(vec![Event::Text("Y".into())]);
+        d.click(at(&texts, "Alex Sample") - vec2(0.0, 200.0));
+        d.settle();
+        assert!(d.requests.try_iter().any(|request| matches!(request, Request::UpdateAccountProfile {
+            first_name: None, last_name: None, bio: Some(bio), username: None,
+        } if bio.contains('Y'))));
+    }
+
+    #[test]
     fn rustgram_row_opens_box_with_mcp_and_without_visual_v2() {
         let absent = |texts: &[(String, Pos2)]| assert!(texts.iter().all(|(text, _)| text != "Visual v2"), "{texts:?}");
         let mut d = Driver::new();
@@ -58531,6 +58079,28 @@ mod side_panel_slide_tests {
     }
 
     #[test]
+    fn the_chat_list_keeps_still_while_a_panel_slides() {
+        for (v2, contacts) in cases() {
+            for width in [700.0, 900.0, 1060.0, 1200.0, 1400.0, 1568.0] {
+                let label = format!("v2={v2} contacts={contacts} width={width}");
+                let mut d = Driver::new(v2, width, 60);
+                // The leftmost chat title and the edge that cuts it.
+                let list = |texts: &[Text]| {
+                    texts.iter().filter(|text| text.text == "Grupo").min_by(|a, b| a.pos.x.total_cmp(&b.pos.x))
+                        .map(|text| (text.pos.x.round() as i32, text.clip.right().round() as i32))
+                };
+                let still = list(&d.settle());
+                assert!(still.is_some_and(|(_, right)| right >= 200), "{label}: {still:?}");
+                for open in [true, false] {
+                    let mut seen = vec![list(&d.toggle(contacts, open))];
+                    for _ in 0..24 { seen.push(list(&d.frame(DT, vec![]))); }
+                    assert!(seen.iter().all(|now| *now == still), "{label} open={open}: {still:?} -> {seen:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_leaving_column_keeps_its_peer_and_takes_no_input() {
         for v2 in [false, true] {
             let mut d = Driver::new(v2, 1400.0, 60);
@@ -58670,7 +58240,7 @@ mod side_panel_slide_tests {
         for (v2, contacts) in cases() {
             for scrolled in [false, true] {
                 let label = format!("v2={v2} contacts={contacts} scrolled={scrolled}");
-                let mut d = Driver::new(v2, 1060.0, 300);
+                let mut d = Driver::new(v2, 1200.0, 300);
                 let before = d.settle();
                 let wide = d.app.layout_width;
                 if scrolled {
@@ -58716,7 +58286,7 @@ mod side_panel_slide_tests {
     fn measure_slide_frame_time() {
         for rows in [300, 2000] {
             for v2 in [false, true] {
-                let mut d = Driver::new(v2, 1060.0, rows);
+                let mut d = Driver::new(v2, 1200.0, rows);
                 d.settle();
                 for open in [true, false] {
                     let mut times = Vec::new();
