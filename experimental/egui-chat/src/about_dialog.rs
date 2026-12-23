@@ -19,7 +19,13 @@ const LINKS: [(&str, &str, &str); 3] = [
     ),
 ];
 
-pub fn show(ctx: &Context, fixture: bool) -> bool {
+/// Whether it was closed, and whether an update preference changed.
+pub fn show(
+    ctx: &Context,
+    fixture: bool,
+    updater: &mut crate::updater::Updater,
+    proxy: rustgram_core::proxy::ProxyConfig,
+) -> (bool, bool) {
     let theme = crate::theme::current(ctx);
     let frame = egui::Frame::popup(&ctx.global_style())
         .fill(theme.colors.window_bg)
@@ -27,6 +33,7 @@ pub fn show(ctx: &Context, fixture: bool) -> bool {
         .corner_radius(10)
         .stroke(Stroke::new(1.0, theme.colors.border));
     let mut close = false;
+    let mut changed = false;
     let modal = egui::Modal::new(egui::Id::unique("rustgram-about-dialog"))
         .frame(frame)
         .backdrop_color(Color32::from_black_alpha(176))
@@ -65,6 +72,11 @@ pub fn show(ctx: &Context, fixture: bool) -> bool {
                         .color(theme.colors.dialogs_text_fg),
                 );
             });
+
+            if updater.supported() || fixture {
+                ui.add_space(14.0);
+                changed = updater.about_rows(ui, || proxy);
+            }
 
             ui.add_space(18.0);
             ui.separator();
@@ -120,5 +132,5 @@ pub fn show(ctx: &Context, fixture: bool) -> bool {
                 );
             });
         });
-    close || modal.should_close()
+    (close || modal.should_close(), changed)
 }

@@ -15564,6 +15564,7 @@ pub struct CacheChat {
     /// Rustgram's own settings box, opened from the main menu drawer.
     rustgram_open: bool,
     about_open: bool,
+    pub(crate) updater: crate::updater::Updater,
     about_fixture: bool,
     settings_open: bool,
     settings_search: String,
@@ -16934,6 +16935,7 @@ impl CacheChat {
             drawer_focus_index: 0,
             rustgram_open: false,
             about_open: about_fixture,
+            updater: crate::updater::Updater::new(live, preferences.check_updates, preferences.dismissed_update.clone()),
             about_fixture,
             settings_open: settings_fixture
                 || blocked_users_fixture
@@ -35119,13 +35121,20 @@ impl CacheChat {
                                 ui.painter().text(
                                     pos2(ver_rect.left() + 16.0, ver_rect.center().y - 1.0),
                                     Align2::LEFT_CENTER,
-                                    format!("Rustgram · v{}", env!("CARGO_PKG_VERSION")),
+                                    match self.updater.available() {
+                                        Some(new) => format!("Atualizar para a v{new}"),
+                                        None => format!("Rustgram · v{}", env!("CARGO_PKG_VERSION")),
+                                    },
                                     appearance::themed_font(ui.ctx(), appearance::STYLE_TINY),
                                     colors.window_sub_text_fg.gamma_multiply(opacity * 0.8),
                                 );
                                 if can_interact && ver_resp.clicked() {
                                     self.drawer_open = false;
-                                    self.about_open = true;
+                                    if self.updater.available().is_some() {
+                                        self.updater.open();
+                                    } else {
+                                        self.about_open = true;
+                                    }
                                 }
                             });
                     });
@@ -35738,9 +35747,28 @@ impl CacheChat {
     }
 
     fn about_dialog(&mut self, ctx: &egui::Context) {
-        if self.about_open && crate::about_dialog::show(ctx, self.about_fixture) {
-            self.about_open = false;
+        if self.about_open {
+            let proxy = self.current_proxy();
+            let (close, changed) = crate::about_dialog::show(ctx, self.about_fixture, &mut self.updater, proxy);
+            self.about_open = !close;
+            self.save_now |= changed;
         }
+    }
+
+    fn current_proxy(&self) -> ProxyConfig {
+        self.active_proxy
+            .and_then(|index| self.proxy_entries.get(index))
+            .map(|proxy| ProxyConfig { enabled: true, ..proxy.clone() })
+            .unwrap_or_default()
+    }
+
+    /// What a restart would cut short.
+    fn sending_or_calling(&self) -> bool {
+        self.voice_call.is_some()
+            || self.voice.is_some()
+            || self.sending.is_some()
+            || self.text_sends.iter().any(|send| !send.failed())
+            || self.attachment_jobs.iter().any(|job| !matches!(job.state, AttachmentJobState::Failed(_)))
     }
 
     fn logout_confirmation(&mut self, ctx: &egui::Context) {
@@ -46845,6 +46873,12 @@ impl eframe::App for CacheChat {
             self.applied_chat_theme_peer = self.peer;
         }
         if let Some(wait) = self.sync_draft(Instant::now()) { ctx.request_repaint_after(wait); }
+        let (busy, proxy) = (self.sending_or_calling(), self.current_proxy());
+        if self.updater.tick(ctx, || proxy, busy) && !self.quit_requested {
+            crate::updater::request_restart();
+            self.quit_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if let Some(wait) = self.sync_composer_link(Instant::now()) { ctx.request_repaint_after(wait); }
         if let Some((peer, at, landed)) = self.open_probe
             && at.elapsed() > Duration::from_millis(50)
@@ -47068,6 +47102,9 @@ impl eframe::App for CacheChat {
             self.update_window_title(ui.ctx());
             return;
         }
+        // On the login screens too: an old version may be why they fail.
+        let (busy, proxy) = (self.sending_or_calling(), self.current_proxy());
+        self.save_now |= self.updater.show(ui.ctx(), busy, || proxy);
         self.tick_qr_login(ui.ctx());
         if self.qr_login_visible {
             self.qr_login_screen(ui);
@@ -48026,6 +48063,8 @@ impl eframe::App for CacheChat {
                 auto_download: self.auto_download,
                 power_saving: self.power_saving.normalized(),
                 mcp_policy: self.mcp_policy.clone(),
+                check_updates: self.updater.auto,
+                dismissed_update: self.updater.dismissed.clone(),
             };
         if self.live {
             crate::layout::save_preferences_backup(&preferences);

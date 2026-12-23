@@ -1,6 +1,6 @@
 //! Update check: one request to GitHub's "latest release" (published, not
 //! drafts or pre-releases), and, when asked, the download of this system's
-//! installer, checked against the release's SHA256SUMS.txt.
+//! installer, checked against the release's SHA256SUMS.
 //!
 //! Nothing else is sent: no telemetry, no identifiers, the User-Agent is
 //! "Rustgram/<version>". The request goes through the user's proxy when one
@@ -22,7 +22,9 @@ use crate::proxy::ProxyConfig;
 
 // The fork's releases until the repository itself is renamed.
 const LATEST: &str = "https://api.github.com/repos/FelipeMayerDev/rustgram/releases/latest";
-const SUMS: &str = "SHA256SUMS.txt";
+const SUMS: [&str; 2] = ["SHA256SUMS", "SHA256SUMS.txt"];
+/// (prefix, suffix) of the AppImage `install_appimage` puts in place.
+const APPIMAGE: (&str, &str) = ("Rustgram-", "-x86_64.AppImage");
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// GitHub sends assets through one or two redirects.
 const MAX_REDIRECTS: usize = 5;
@@ -36,6 +38,8 @@ pub struct Release {
     pub version: String,
     /// The release page ("Что нового").
     pub page: String,
+    /// The release text, in Markdown.
+    pub notes: String,
     /// This system's installer, when the release has one.
     pub asset: Option<Asset>,
     /// The URL of SHA256SUMS.txt, when the release has it.
@@ -49,10 +53,12 @@ pub struct Asset {
     pub size: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RawRelease {
     tag_name: String,
     html_url: String,
+    #[serde(default)]
+    body: Option<String>,
     #[serde(default)]
     draft: bool,
     #[serde(default)]
@@ -61,7 +67,7 @@ struct RawRelease {
     assets: Vec<RawAsset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RawAsset {
     name: String,
     browser_download_url: String,
@@ -132,10 +138,11 @@ fn release_from(raw: RawRelease, platform: Option<(&str, &str)>) -> Option<Relea
         let found = raw.assets.iter().find(|a| a.name == name)?;
         Some(Asset { name: found.name.clone(), url: found.browser_download_url.clone(), size: found.size })
     });
-    let sums = raw.assets.iter().find(|a| a.name == SUMS).map(|a| a.browser_download_url.clone());
+    let sums = raw.assets.iter().find(|a| SUMS.contains(&a.name.as_str())).map(|a| a.browser_download_url.clone());
     Some(Release {
         version: format!("{}.{}.{}", version.0, version.1, version.2),
         page: raw.html_url,
+        notes: raw.body.unwrap_or_default(),
         asset,
         sums,
     })
@@ -143,11 +150,20 @@ fn release_from(raw: RawRelease, platform: Option<(&str, &str)>) -> Option<Relea
 
 /// The latest published release when it is newer than `current`.
 pub async fn check(proxy: &ProxyConfig, current: &str) -> Result<Option<Release>, UiError> {
+    check_for(proxy, current, platform()).await
+}
+
+/// As [`check`], for a running AppImage that `install_appimage` can replace.
+pub async fn check_appimage(proxy: &ProxyConfig, current: &str) -> Result<Option<Release>, UiError> {
+    check_for(proxy, current, Some(APPIMAGE)).await
+}
+
+async fn check_for(proxy: &ProxyConfig, current: &str, platform: Option<(&str, &str)>) -> Result<Option<Release>, UiError> {
     let body = tokio::time::timeout(TIMEOUT, get_small(proxy, LATEST))
         .await
-        .map_err(|_| UiError::new("UPDATE_TIMEOUT", "GitHub did not answer in time"))??;
+        .map_err(|_| timed_out())??;
     let raw: RawRelease = serde_json::from_slice(&body).map_err(|e| UiError::new("UPDATE_FAILED", e.to_string()))?;
-    Ok(release_from(raw, platform()).filter(|r| is_newer(&r.version, current)))
+    Ok(release_from(raw, platform).filter(|r| is_newer(&r.version, current)))
 }
 
 /// Downloads the release's installer into `dir`, reporting bytes so far,
@@ -185,6 +201,34 @@ pub async fn download(
     if result.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
+    result
+}
+
+/// Downloads the release's AppImage and puts it in the place of `target`. The
+/// running one keeps its open file; a failure leaves `target` as it was.
+pub async fn install_appimage(
+    proxy: &ProxyConfig,
+    release: &Release,
+    target: &Path,
+    progress: impl Fn(u64),
+) -> Result<(), UiError> {
+    let folder = target.parent().ok_or_else(|| UiError::new("UPDATE_FAILED", "no folder"))?;
+    // Beside the target, so that the final rename is atomic. An interrupted
+    // download leaves only this folder, which the next one reuses.
+    let staging = folder.join(".rustgram-update");
+    let result = async {
+        let new = download(proxy, release, &staging, progress).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(target).map_or(0o755, |meta| meta.permissions().mode());
+            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(mode | 0o100))?;
+        }
+        Ok(std::fs::rename(&new, target)?)
+    }
+    .await;
+    // Only ever removes the folder once it is empty.
+    let _ = std::fs::remove_dir(&staging);
     result
 }
 
@@ -290,6 +334,15 @@ async fn open(proxy: &ProxyConfig, url: &str) -> Result<(Box<dyn Stream>, Option
     Err(UiError::new("UPDATE_FAILED", "too many redirects"))
 }
 
+fn timed_out() -> UiError {
+    UiError::new("UPDATE_TIMEOUT", "GitHub did not answer in time")
+}
+
+/// One read that gives up when the connection stalls.
+async fn read_some(stream: &mut Box<dyn Stream>, buf: &mut [u8]) -> io::Result<usize> {
+    tokio::time::timeout(TIMEOUT, stream.read(buf)).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
 async fn read_header(stream: &mut (impl AsyncRead + Unpin)) -> Result<String, UiError> {
     let mut header = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
@@ -329,7 +382,7 @@ async fn read_body(
             let mut left = size;
             while left > 0 {
                 let want = left.min(buf.len() as u64) as usize;
-                let n = stream.read(&mut buf[..want]).await?;
+                let n = read_some(&mut stream, &mut buf[..want]).await?;
                 if n == 0 {
                     return Err(UiError::new("UPDATE_FAILED", "the answer ended early"));
                 }
@@ -342,7 +395,7 @@ async fn read_body(
     }
     let mut got = 0u64;
     loop {
-        let n = match stream.read(&mut buf).await {
+        let n = match read_some(&mut stream, &mut buf).await {
             Ok(n) => n,
             // Servers often close TLS without a close_notify after the body.
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && length.is_none_or(|l| got >= l) => 0,
@@ -381,7 +434,7 @@ async fn get_small(proxy: &ProxyConfig, url: &str) -> Result<Vec<u8>, UiError> {
 /// A file to disk; returns its SHA-256.
 async fn get_to(proxy: &ProxyConfig, url: &str, path: &Path, progress: &impl Fn(u64)) -> Result<Vec<u8>, UiError> {
     use std::io::Write;
-    let (stream, length, chunked) = open(proxy, url).await?;
+    let (stream, length, chunked) = tokio::time::timeout(TIMEOUT, open(proxy, url)).await.map_err(|_| timed_out())??;
     let mut file = std::fs::File::create(path)?;
     let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     let mut total = 0u64;
@@ -393,7 +446,7 @@ async fn get_to(proxy: &ProxyConfig, url: &str, path: &Path, progress: &impl Fn(
         Ok(())
     })
     .await?;
-    file.flush()?;
+    file.sync_all()?;
     Ok(hasher.finish().as_ref().to_vec())
 }
 
@@ -416,14 +469,18 @@ mod tests {
         let raw = RawRelease {
             tag_name: "v0.3.1".into(),
             html_url: "https://github.com/x/releases/tag/v0.3.1".into(),
+            body: Some("### Novidades".into()),
             draft: false,
             prerelease: false,
             assets: vec![
+                RawAsset { name: "Rustgram-0.3.1-x86_64.AppImage".into(), browser_download_url: "https://a/appimage".into(), size: 4 },
                 RawAsset { name: "rustgram-windows-x86-0.3.1-setup.exe".into(), browser_download_url: "https://a/x86".into(), size: 1 },
                 RawAsset { name: "rustgram-windows-x64-0.3.1-setup.exe".into(), browser_download_url: "https://a/x64".into(), size: 2 },
                 RawAsset { name: "SHA256SUMS.txt".into(), browser_download_url: "https://a/sums".into(), size: 3 },
             ],
         };
+        let release = release_from(raw.clone(), Some(APPIMAGE)).unwrap();
+        assert_eq!((release.asset.unwrap().url.as_str(), release.notes.as_str()), ("https://a/appimage", "### Novidades"));
         let release = release_from(raw, Some(("rustgram-windows-x64-", "-setup.exe"))).unwrap();
         assert_eq!(release.version, "0.3.1");
         assert_eq!(release.asset.unwrap().url, "https://a/x64");
@@ -432,7 +489,7 @@ mod tests {
 
     #[test]
     fn prereleases_are_not_offered() {
-        let raw = RawRelease { tag_name: "v9.0.0".into(), html_url: String::new(), draft: false, prerelease: true, assets: vec![] };
+        let raw = RawRelease { tag_name: "v9.0.0".into(), html_url: String::new(), body: None, draft: false, prerelease: true, assets: vec![] };
         assert_eq!(release_from(raw, None), None);
     }
 
@@ -449,6 +506,37 @@ mod tests {
         assert_eq!(split_url("https://api.github.com/repos/a"), Some(("api.github.com".into(), "/repos/a".into())));
         assert_eq!(split_url("http://x/y"), None);
         assert_eq!(split_url("https://user@x/y"), None);
+    }
+
+    /// Replaces a stand-in with the published AppImage (needs the network).
+    #[tokio::test]
+    #[ignore]
+    async fn installs_the_published_appimage() {
+        let proxy = ProxyConfig::default();
+        let mut release = check_appimage(&proxy, "0.0.1").await.unwrap().expect("a release");
+        let dir = std::env::temp_dir().join(format!("rustgram-update-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("Rustgram.AppImage");
+        std::fs::write(&target, "old").unwrap();
+        let entries = || std::fs::read_dir(&dir).unwrap().count();
+
+        // A checksum of another file: refused, and nothing changes.
+        let asset = release.asset.clone().unwrap();
+        release.asset.as_mut().unwrap().url = release.sums.clone().unwrap();
+        let error = install_appimage(&proxy, &release, &target, |_| ()).await.unwrap_err();
+        assert_eq!(error.code, "UPDATE_CHECKSUM");
+        assert_eq!((std::fs::read(&target).unwrap().as_slice(), entries()), (&b"old"[..], 1));
+
+        release.asset = Some(asset.clone());
+        let last = std::cell::Cell::new(0);
+        install_appimage(&proxy, &release, &target, |bytes| last.set(bytes)).await.unwrap();
+        assert_eq!((last.get(), std::fs::metadata(&target).unwrap().len(), entries()), (asset.size, asset.size, 1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o100, 0);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Asks GitHub for real (needs the network).

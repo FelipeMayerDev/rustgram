@@ -46,6 +46,7 @@ mod voice_recording;
 mod autostart;
 mod shortcuts;
 mod tray;
+mod updater;
 const APP_ICON: &[u8] = include_bytes!("../../../native/icons/128x128@2x.png");
 #[allow(dead_code, unexpected_cfgs)]
 #[path = "../../../native/src/countries.rs"]
@@ -543,7 +544,7 @@ fn main() -> eframe::Result {
     } else {
         "app.rustgram.egui"
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         title,
         eframe::NativeOptions {
             renderer: eframe::Renderer::Glow,
@@ -736,6 +737,9 @@ fn main() -> eframe::Result {
                     visual_v2_fixture,
                 );
                 app.attach_instance(primary.map(|p| p.serve(ctx.clone())), link.clone());
+                if !live && std::env::args().any(|arg| arg == "--fixture-update") {
+                    app.updater.fixture();
+                }
                 if emoji_status_fixture {
                     app.open_emoji_status_fixture();
                 } else if main_menu_fixture {
@@ -746,7 +750,9 @@ fn main() -> eframe::Result {
                 Ok(Box::new(Chat::new(ctx, auto_bench)))
             }
         }),
-    )
+    );
+    updater::restart_if_requested();
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

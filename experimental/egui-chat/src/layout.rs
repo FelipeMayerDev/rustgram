@@ -350,6 +350,9 @@ pub struct Preferences {
     pub power_saving: crate::power::PowerSavingSettings,
     #[serde(default)]
     pub mcp_policy: crate::cache_chat::mcp::McpPolicy,
+    pub check_updates: bool,
+    /// The version whose update card was closed.
+    pub dismissed_update: String,
 }
 
 impl Default for Preferences {
@@ -394,6 +397,8 @@ impl Default for Preferences {
             auto_download: AutoDownloadSettings::default(),
             power_saving: crate::power::PowerSavingSettings::default(),
             mcp_policy: crate::cache_chat::mcp::McpPolicy::default(),
+            check_updates: true,
+            dismissed_update: String::new(),
         }
     }
 }
