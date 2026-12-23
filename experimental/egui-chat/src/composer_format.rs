@@ -117,6 +117,33 @@ impl Draft {
         }
     }
 
+    /// Turns the selection into one code block of `language`, empty for none;
+    /// `None` takes the block away. Code drops the other formatting; "md" is
+    /// sent as formatted text, so it keeps what Markdown can write.
+    pub fn set_code_block(&mut self, language: Option<&str>) {
+        let (start, end) = sorted(self.selection);
+        let (start, end) = char_range_to_utf16(&self.text, start, end);
+        if start == end {
+            return;
+        }
+        let markdown = matches!(language, None | Some("md"));
+        let mut kinds: Vec<String> = self.entities.iter().map(|entity| entity.kind.clone()).collect();
+        kinds.retain(|kind| !(markdown && matches!(kind.as_str(), "bold" | "strike" | "code" | "textUrl" | "mentionName")));
+        kinds.retain(|kind| language.is_some() || kind == "pre");
+        for kind in kinds {
+            subtract_entity_range(&mut self.entities, &kind, start, end);
+        }
+        if let Some(language) = language {
+            self.entities.push(Entity {
+                kind: "pre".to_owned(),
+                offset: start,
+                length: end - start,
+                target: (!language.is_empty()).then(|| language.to_owned()),
+            });
+        }
+        normalize_entities(&mut self.entities);
+    }
+
     /// The characters covered by the current selection.
     pub fn selected_text(&self) -> String {
         let (start, end) = sorted(self.selection);
@@ -404,7 +431,9 @@ impl Draft {
             while run_start > 0 && !stops(chars[run_start - 1]) {
                 run_start -= 1;
             }
-            if run_start < closing_start {
+            // Backticks alone are a fence being typed, not a word.
+            let fence = chars[run_start..closing_start].iter().all(|ch| marker.contains(*ch));
+            if run_start < closing_start && !fence {
                 self.remove_range(closing_start, at);
                 let (u_start, u_end) =
                     char_range_to_utf16(&self.text, run_start, closing_start);
@@ -877,6 +906,30 @@ mod tests {
         assert!(draft.consume_input_markers());
         assert_eq!(draft.text, "valor");
         assert_eq!(draft.entities, [entity("code", 0, 5)]);
+    }
+
+    #[test]
+    fn a_fence_can_be_typed_one_backtick_at_a_time() {
+        let mut draft = typed("oi\n", 3);
+        for ch in "```rust\nlet a;\n```".chars() {
+            draft.text.push(ch);
+            let end = draft.text.chars().count();
+            draft.selection = (end, end);
+            assert!(!draft.consume_input_markers(), "{:?}", draft.text);
+        }
+        assert_eq!(draft.text, "oi\n```rust\nlet a;\n```");
+    }
+
+    #[test]
+    fn a_code_block_drops_formatting_and_markdown_keeps_what_it_can_write() {
+        for (language, kept) in [("rust", vec!["pre"]), ("md", vec!["bold", "pre"])] {
+            let mut draft = typed("abc def", 0);
+            draft.entities = vec![entity("bold", 0, 3), entity("italic", 4, 3)];
+            draft.selection = (0, 7);
+            draft.set_code_block(Some(language));
+            let kinds: Vec<&str> = draft.entities.iter().map(|entity| entity.kind.as_str()).collect();
+            assert_eq!(kinds, kept);
+        }
     }
 
     #[test]

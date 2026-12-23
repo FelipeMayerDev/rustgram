@@ -1,7 +1,10 @@
 //! The profile photo viewer (every photo of a user, with delete and "set as
 //! main" on the own account) and the round crop box for a new photo.
 
-use super::{CacheChat, Request, draw_menu_glyph, MenuGlyph, settings_text};
+use super::{
+    CacheChat, MenuGlyph, Request, draw_menu_glyph, settings_text, viewer_fit_scale, viewer_photo_size, viewer_zoom_keys,
+    viewer_zoom_pointer, zoom_viewer,
+};
 use crate::{appearance, icons::Icon, photo_menu};
 use eframe::egui::{self, Align2, Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 use rustgram_core::profile_photos::ProfilePhoto;
@@ -22,6 +25,8 @@ pub(super) struct ProfileViewer {
     /// By photo id and size; `None` while asked for or when it failed.
     textures: HashMap<(i64, bool), Option<TextureHandle>>,
     rotation: u8,
+    zoom: f32,
+    pan: Vec2,
     menu_open: bool,
     confirm_delete: bool,
     /// A delete or "set as main" is on its way.
@@ -234,6 +239,8 @@ impl CacheChat {
             loading,
             textures: HashMap::new(),
             rotation: 0,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
             menu_open: false,
             confirm_delete: false,
             changing: false,
@@ -328,6 +335,9 @@ impl CacheChat {
                 step -= isize::from(input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
             });
         }
+        if !viewer.confirm_delete && let Some(factor) = viewer_zoom_keys(ctx) {
+            zoom_viewer(&mut viewer.zoom, &mut viewer.pan, factor, Vec2::ZERO);
+        }
         let request = &self.request;
         let ask = |textures: &mut HashMap<(i64, bool), Option<TextureHandle>>, photo: &Arc<ProfilePhoto>, full: bool| {
             textures
@@ -367,11 +377,24 @@ impl CacheChat {
                         let (width, height) = photo.size();
                         vec2(width.max(1) as f32, height.max(1) as f32)
                     });
+                    let natural = viewer_photo_size(natural, natural, ctx.zoom_factor());
                     let turned = if viewer.rotation % 2 == 1 { natural.yx() } else { natural };
-                    let scale = (area.width() / turned.x).min(area.height() / turned.y).min(1.0);
-                    let shown = Rect::from_center_size(area.center(), turned * scale);
+                    let fit = viewer_fit_scale(turned, area.size());
+                    let shown = Rect::from_center_size(area.center() + viewer.pan, turned * fit * viewer.zoom);
                     // Clicks on the photo do not close the viewer.
-                    ui.interact(shown, ui.scope_id().with("photo"), egui::Sense::click());
+                    let response = ui.interact(shown, ui.scope_id().with("photo"), egui::Sense::click_and_drag());
+                    if response.dragged() {
+                        viewer.pan += response.drag_delta();
+                    }
+                    if !viewer.menu_open && ui.rect_contains_pointer(screen) {
+                        let factor = viewer_zoom_pointer(ctx, response.double_clicked(), viewer.zoom);
+                        let anchor = ctx.input(|input| input.pointer.hover_pos()).map_or(Vec2::ZERO, |pos| pos - area.center());
+                        zoom_viewer(&mut viewer.zoom, &mut viewer.pan, factor, anchor);
+                    }
+                    let scale = fit * viewer.zoom;
+                    let overflow = ((turned * scale - area.size()) * 0.5).max(Vec2::ZERO);
+                    viewer.pan = viewer.pan.clamp(-overflow, overflow);
+                    let shown = Rect::from_center_size(area.center() + viewer.pan, turned * scale);
                     paint_turned(ui.painter(), texture, shown.center(), natural * scale, viewer.rotation);
                 }
                 if waiting && (viewer.loading || photo.is_some()) || viewer.changing {
@@ -558,6 +581,7 @@ impl CacheChat {
         {
             viewer.index = index;
             viewer.rotation = 0;
+            viewer.zoom = 1.0;
             viewer.menu_open = false;
         }
         // The next page, before the strip reaches the end.

@@ -196,6 +196,8 @@ pub fn describe(message: &Message) -> MediaInfo {
         Some(Media::Photo(photo)) => MediaInfo {
             file_ext: photo.raw.ttl_seconds.is_none().then_some("jpg"),
             image: photo_image(&photo.raw),
+            // The full photo's, not the thumbnail's: the viewer opens that size.
+            dimensions: full_photo(message).map(|full| (full.width, full.height)),
             ..MediaInfo::plain("photo")
         },
         Some(Media::Document(document)) => document_info(&document.raw),

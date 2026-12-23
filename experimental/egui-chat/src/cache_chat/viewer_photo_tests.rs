@@ -18,8 +18,8 @@ type Painted = Vec<(String, [usize; 2], Color32, Rect)>;
 fn photo(id: i32) -> MessageRow {
     let mut row = fixture_message(PEER, id, "", 1_700_000_000 + i64::from(id));
     row.kind = "photo".into();
-    // As stored by the core: the size of the thumbnail, not of the original.
-    (row.image_w, row.image_h) = (800, 600);
+    // As stored by the core: the size of the full photo, not of the thumbnail.
+    (row.image_w, row.image_h) = (2560, 1920);
     row
 }
 

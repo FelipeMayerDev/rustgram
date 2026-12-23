@@ -628,9 +628,55 @@ fn attachment_kind_icon(path: &Path) -> Icon {
     }
 }
 
+/// The "code block" button of both format bars, with the languages under it.
+/// Returns true when the selection was changed.
+fn code_block_button(ui: &mut Ui, draft: &mut ComposerDraft, height: f32, active_fill: Color32) -> bool {
+    const LANGUAGES: [(&str, &str); 15] = [
+        ("Sem linguagem", ""),
+        ("Markdown (vira texto formatado)", "md"),
+        ("Bash", "bash"),
+        ("C / C++", "cpp"),
+        ("C#", "csharp"),
+        ("CSS", "css"),
+        ("Go", "go"),
+        ("HTML", "html"),
+        ("Java", "java"),
+        ("JavaScript", "javascript"),
+        ("JSON", "json"),
+        ("Python", "python"),
+        ("Rust", "rust"),
+        ("SQL", "sql"),
+        ("TypeScript", "typescript"),
+    ];
+    let active = draft.is_active(ComposerFormat::Pre);
+    // The link button still has to fit after it.
+    let label = if ui.available_width() < 190.0 { "Bloco ⌄" } else { "Bloco de código ⌄" };
+    let button = ui.add(
+        egui::Button::new(label)
+            .fill(if active { active_fill } else { Color32::TRANSPARENT })
+            .corner_radius(6.0)
+            .min_size(vec2(0.0, height)),
+    )
+    .on_hover_text("Bloco de código");
+    let mut picked = None;
+    egui::Popup::menu(&button).show(|ui| {
+        if active && ui.button("Remover bloco").clicked() {
+            picked = Some(None);
+        }
+        for (label, language) in LANGUAGES {
+            if ui.button(label).clicked() {
+                picked = Some(Some(language));
+            }
+        }
+    });
+    if let Some(language) = picked {
+        draft.set_code_block(language);
+    }
+    picked.is_some()
+}
+
 /// Composer formatting glyphs with no upstream asset in the bundled icon
-/// set, drawn in `icons::draw` metrics: tdesktop's spoiler eye and the
-/// pre-block braces.
+/// set, drawn in `icons::draw` metrics: tdesktop's spoiler eye.
 fn draw_composer_glyph(ui: &Ui, center: Pos2, format: ComposerFormat, size: f32, color: Color32) {
     let painter = ui.painter();
     let s = size / 20.0;
@@ -649,32 +695,6 @@ fn draw_composer_glyph(ui: &Ui, center: Pos2, format: ComposerFormat, size: f32,
                 .collect();
             painter.add(egui::Shape::line(points, stroke));
             painter.circle_filled(center, 2.6 * s, color);
-        }
-        ComposerFormat::Pre => {
-            // The block: curly braces around the text it will wrap.
-            let brace = |mirror: f32| {
-                let pts = [
-                    (2.6 * mirror, -6.4),
-                    (0.6 * mirror, -6.4),
-                    (0.6 * mirror, -1.8),
-                    (-1.2 * mirror, 0.0),
-                    (0.6 * mirror, 1.8),
-                    (0.6 * mirror, 6.4),
-                    (2.6 * mirror, 6.4),
-                ];
-                pts.iter()
-                    .map(|&(x, y)| pos2(center.x + x * s, center.y + y * s))
-                    .collect::<Vec<Pos2>>()
-            };
-            painter.add(egui::Shape::line(brace(-1.0), stroke));
-            painter.add(egui::Shape::line(brace(1.0), stroke));
-            painter.add(egui::Shape::line(
-                vec![
-                    pos2(center.x - 0.4 * s, center.y),
-                    pos2(center.x + 0.4 * s, center.y),
-                ],
-                stroke,
-            ));
         }
         _ => {}
     }
@@ -1267,6 +1287,8 @@ type MediaKey = (i64, i32);
 enum MenuGlyph {
     Rotate,
     Flip,
+    ZoomIn,
+    ZoomOut,
 }
 
 fn draw_menu_glyph(painter: &egui::Painter, center: Pos2, glyph: MenuGlyph, color: Color32) {
@@ -1284,6 +1306,16 @@ fn draw_menu_glyph(painter: &egui::Painter, center: Pos2, glyph: MenuGlyph, colo
                 color,
                 egui::Stroke::NONE,
             ));
+        }
+        MenuGlyph::ZoomIn | MenuGlyph::ZoomOut => {
+            // A magnifier with + or − in the lens.
+            let lens = center - vec2(1.5, 1.5);
+            painter.circle_stroke(lens, 6.5, stroke);
+            painter.line_segment([lens + vec2(4.8, 4.8), lens + vec2(9.5, 9.5)], stroke);
+            painter.line_segment([lens - vec2(3.0, 0.0), lens + vec2(3.0, 0.0)], stroke);
+            if matches!(glyph, MenuGlyph::ZoomIn) {
+                painter.line_segment([lens - vec2(0.0, 3.0), lens + vec2(0.0, 3.0)], stroke);
+            }
         }
         MenuGlyph::Flip => {
             // Two triangles mirrored on the vertical axis.
@@ -15875,6 +15907,40 @@ impl MediaViewerTransform {
     }
 }
 
+/// Zooms a viewer's picture by `factor`, 1 being fitted to the window, and
+/// keeps what is `anchor` away from its centre in place.
+fn zoom_viewer(zoom: &mut f32, offset: &mut egui::Vec2, factor: f32, anchor: egui::Vec2) {
+    let new = (*zoom * factor).clamp(1.0, 6.0);
+    *offset = anchor - (anchor - *offset) * (new / *zoom);
+    *zoom = new;
+}
+
+/// The zoom factor asked for with + and − (0 resets), with or without Ctrl.
+fn viewer_zoom_keys(ctx: &egui::Context) -> Option<f32> {
+    use egui::{Key, Modifiers};
+    ctx.input_mut(|input| {
+        [(Key::Plus, 1.25), (Key::Equals, 1.25), (Key::Minus, 0.8), (Key::Num0, 0.0)]
+            .into_iter()
+            .find(|(key, _)| input.consume_key(Modifiers::NONE, *key) || input.consume_key(Modifiers::CTRL, *key))
+            .map(|(_, factor)| factor)
+    })
+}
+
+/// What the wheel, Ctrl+wheel and a double click on the photo ask for.
+fn viewer_zoom_pointer(ctx: &egui::Context, double_clicked: bool, zoom: f32) -> f32 {
+    if double_clicked {
+        return if zoom > 1.0 { 0.0 } else { 2.5 };
+    }
+    ctx.input(|input| (input.smooth_scroll_delta.y * 0.004).exp() * input.zoom_delta())
+}
+
+/// A photo's size in the viewer: `known` comes from the message and may be
+/// the thumbnail's, `texture` is what is loaded. Like tdesktop, a small
+/// interface scale does not make the photo small.
+fn viewer_photo_size(known: egui::Vec2, texture: egui::Vec2, interface_zoom: f32) -> egui::Vec2 {
+    known * (texture.x / known.x).max(1.0) / interface_zoom.min(1.0)
+}
+
 /// tdesktop's lightbox scale: media keeps its natural size and is only
 /// shrunk to fit `area`, never enlarged.
 fn viewer_fit_scale(natural: egui::Vec2, area: egui::Vec2) -> f32 {
@@ -26521,12 +26587,10 @@ impl CacheChat {
                         refocus_editor = true;
                     }
                 }
-                // Spoiler and Pre have no upstream glyph in the bundled icon
-                // set, so they draw tdesktop's shapes directly.
-                for (format, hint) in [
-                    (ComposerFormat::Spoiler, "Spoiler"),
-                    (ComposerFormat::Pre, "Bloco de código · ```"),
-                ] {
+                // The spoiler has no upstream glyph in the bundled icon set, so
+                // it draws tdesktop's shape directly.
+                {
+                    let (format, hint) = (ComposerFormat::Spoiler, "Spoiler");
                     let (rect, response) = ui.allocate_exact_size(
                         vec2(32.0, 27.0),
                         egui::Sense::click(),
@@ -26560,6 +26624,7 @@ impl CacheChat {
                         refocus_editor = true;
                     }
                 }
+                refocus_editor |= code_block_button(ui, draft, 27.0, theme.colors.dialogs_bg_active);
                 ui.separator();
                 let (link_rect, _) =
                     ui.allocate_exact_size(vec2(32.0, 27.0), egui::Sense::hover());
@@ -27846,10 +27911,8 @@ impl CacheChat {
                             refocus_editor = true;
                         }
                     }
-                    for (format, hint) in [
-                        (ComposerFormat::Spoiler, "Spoiler"),
-                        (ComposerFormat::Pre, "Bloco de código · ```"),
-                    ] {
+                    {
+                        let (format, hint) = (ComposerFormat::Spoiler, "Spoiler");
                         let (rect, response) =
                             ui.allocate_exact_size(vec2(30.0, 26.0), egui::Sense::click());
                         let response = response.on_hover_text(hint);
@@ -27873,6 +27936,7 @@ impl CacheChat {
                             refocus_editor = true;
                         }
                     }
+                    refocus_editor |= code_block_button(ui, draft, 26.0, colors.dialogs_bg_active);
                     let (link_rect, _) =
                         ui.allocate_exact_size(vec2(30.0, 26.0), egui::Sense::hover());
                     if draft.is_active(ComposerFormat::Link) {
@@ -31379,19 +31443,18 @@ impl CacheChat {
             self.navigate_media_viewer(next);
             return;
         }
+        let mut step_zoom = |factor| zoom_viewer(&mut zoom, &mut offset, factor, egui::Vec2::ZERO);
         if self.consume_shortcut(ctx, crate::shortcuts::ShortcutAction::ZoomIn) {
-            let new_zoom = (zoom * 1.25).min(6.0);
-            offset *= new_zoom / zoom;
-            zoom = new_zoom;
+            step_zoom(1.25);
         }
         if self.consume_shortcut(ctx, crate::shortcuts::ShortcutAction::ZoomOut) {
-            let new_zoom = (zoom / 1.25).max(1.0);
-            offset *= new_zoom / zoom;
-            zoom = new_zoom;
+            step_zoom(0.8);
         }
         if self.consume_shortcut(ctx, crate::shortcuts::ShortcutAction::ZoomReset) {
-            zoom = 1.0;
-            offset = egui::Vec2::ZERO;
+            step_zoom(0.0);
+        }
+        if let Some(factor) = viewer_zoom_keys(ctx) {
+            step_zoom(factor);
         }
         if self.consume_shortcut(ctx, crate::shortcuts::ShortcutAction::MediaViewerRotate) {
             rotation = (rotation + 1) % 4;
@@ -31574,7 +31637,7 @@ impl CacheChat {
             ));
         }
 
-        // Bottom-right buttons, right to left like tdesktop's: ⋮, rotate,
+        // Bottom-right buttons, right to left like tdesktop's: ⋮, rotate, zoom,
         // save, forward. Shared by the overlay and the ⋮ menu anchoring.
         let viewer_fg = Color32::WHITE;
         let viewer_sub_fg = Color32::from_white_alpha(150);
@@ -31587,6 +31650,8 @@ impl CacheChat {
         };
         let more_rect = next_button();
         let rotate_rect = image.is_some().then(&mut next_button);
+        let zoom_in_rect = image.is_some().then(&mut next_button);
+        let zoom_out_rect = image.is_some().then(&mut next_button);
         let save_rect = (connected && exportable && !exporting).then(&mut next_button);
         let forward_rect = (connected && !row.protected).then(&mut next_button);
 
@@ -31611,7 +31676,7 @@ impl CacheChat {
                 // spans included; spoiler runs stay masked until the same
                 // click that reveals them in bubbles. It sits in a dark pill,
                 // so it is laid out with light text whatever the theme.
-                let caption_width = (screen.width() - 560.0).clamp(200.0, 640.0);
+                let caption_width = (screen.width() - 660.0).clamp(200.0, 640.0);
                 let revealed_spoiler = self.revealed_spoilers.contains(&key);
                 let (caption, caption_links, caption_has_spoiler) = if !row.text.trim().is_empty()
                 {
@@ -31672,7 +31737,7 @@ impl CacheChat {
                     let texture = image.size_vec2().max(vec2(1.0, 1.0));
                     let natural = if row.kind == "photo" && known_size {
                         // The same for the thumbnail and the full photo.
-                        vec2(row.image_w as f32, row.image_h as f32)
+                        viewer_photo_size(vec2(row.image_w as f32, row.image_h as f32), texture, ui.ctx().zoom_factor())
                     } else if row.image_w > 0 {
                         texture * (row.image_w as f32 / texture.x)
                     } else {
@@ -31705,20 +31770,14 @@ impl CacheChat {
                 if response.dragged() {
                     offset += response.drag_delta();
                 }
-                // Wheel and ctrl+wheel (egui's pinch/zoom delta) zoom around
-                // the pointer.
+                // Wheel, ctrl+wheel and double click zoom around the pointer.
                 if !menu_open && !self.viewer_info_open && ui.rect_contains_pointer(screen) {
-                    let factor = ctx.input(|input| {
-                        (input.smooth_scroll_delta.y * 0.004).exp() * input.zoom_delta()
-                    });
-                    if (factor - 1.0).abs() > f32::EPSILON {
-                        let new_zoom = (zoom * factor).clamp(1.0, 6.0);
-                        if let Some(pointer) = ctx.input(|input| input.pointer.hover_pos()) {
-                            let anchor = pointer - area.center();
-                            offset = anchor - (anchor - offset) * (new_zoom / zoom);
-                        }
-                        zoom = new_zoom;
-                    }
+                    // The second click of the one that opened the viewer is
+                    // not for the photo.
+                    let settled = self.viewer_transition_at.is_some_and(|at| at.elapsed() > Duration::from_millis(400));
+                    let factor = viewer_zoom_pointer(ui.ctx(), settled && !video_viewer && response.double_clicked(), zoom);
+                    let anchor = ctx.input(|input| input.pointer.hover_pos()).map_or(egui::Vec2::ZERO, |pos| pos - area.center());
+                    zoom_viewer(&mut zoom, &mut offset, factor, anchor);
                 }
 
                 let painter = ui.painter().with_clip_rect(area);
@@ -31957,6 +32016,17 @@ impl CacheChat {
                         rotation = (rotation + 1) % 4;
                     }
                 }
+                for (rect, id, hint, glyph, factor) in [
+                    (zoom_in_rect, "zoom-in", "Aumentar zoom", MenuGlyph::ZoomIn, 1.25),
+                    (zoom_out_rect, "zoom-out", "Diminuir zoom", MenuGlyph::ZoomOut, 0.8),
+                ] {
+                    let Some(rect) = rect else { continue };
+                    let response = button(&band, rect, id, hint);
+                    draw_menu_glyph(band.painter(), rect.center(), glyph, viewer_fg);
+                    if response.clicked() {
+                        zoom_viewer(&mut zoom, &mut offset, factor, egui::Vec2::ZERO);
+                    }
+                }
                 let more_response = button(&band, more_rect, "more", "Mais");
                 crate::icons::draw(band.painter(), more_rect.center(), Icon::More, 18.0, viewer_fg);
                 if more_response.clicked() {
@@ -32026,7 +32096,8 @@ impl CacheChat {
                         let rect = rows
                             .iter()
                             .filter(|row| {
-                                row.top() >= first.min.y - 1.0
+                                last.min.y > first.min.y
+                                    && row.top() >= first.min.y - 1.0
                                     && row.bottom() <= last.max.y + 1.0
                             })
                             .fold(
@@ -32034,7 +32105,7 @@ impl CacheChat {
                                     caption_rect.min + first.min.to_vec2(),
                                     caption_rect.min + last.max.to_vec2(),
                                 ),
-                                |acc, row| acc.union(*row),
+                                |acc, row| acc.union(row.translate(caption_rect.min.to_vec2())),
                             );
                         if !rect.is_positive() {
                             continue;
@@ -54105,6 +54176,31 @@ mod tests {
             self.ctx.memory(|memory| memory.focused())
         }
 
+        /// Clicks the middle of the text painted as exactly `label`.
+        fn click_text(&mut self, label: &str) {
+            let at = self
+                .frame_output(vec![])
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.rect.center().to_vec2())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no {label:?} on screen"));
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            self.frames(2);
+        }
+
         fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
             self.frame(vec![
                 egui::Event::ModifiersChanged(modifiers),
@@ -54164,6 +54260,29 @@ mod tests {
             assert_eq!(d.focused(), editor, "focus stays after send, v2={visual_v2}");
             d.type_text("dois");
             assert_eq!(d.draft(), "dois", "v2={visual_v2}");
+        }
+    }
+
+    #[test]
+    fn selected_text_becomes_a_code_block_from_the_format_bar() {
+        for v2 in [false, true] {
+            let mut d = ComposerDriver::ready(v2);
+            d.focus_editor();
+            d.type_text("let a = 1;");
+            d.key(egui::Key::A, egui::Modifiers::COMMAND);
+            for (item, sent) in [
+                ("Rust", "```rust\nlet a = 1;```"),
+                ("Sem linguagem", "```\nlet a = 1;```"),
+                ("Markdown (vira texto formatado)", "```md\nlet a = 1;```"),
+                ("Remover bloco", "let a = 1;"),
+            ] {
+                d.click_text("Bloco de código ⌄");
+                d.click_text(item);
+                d.frames(3);
+                let draft = &d.app.drafts[&d.peer];
+                assert_eq!(draft.markdown_text(), sent, "v2={v2} {item}");
+                assert_eq!(draft.selected_text(), "let a = 1;", "v2={v2} {item}");
+            }
         }
     }
 
@@ -54821,6 +54940,10 @@ mod tests {
         assert_eq!(viewer_fit_scale(vec2(640.0, 299.0), screen), 1.0);
         assert_eq!(viewer_fit_scale(vec2(3840.0, 1200.0), screen), 0.5);
         assert_eq!(viewer_fit_scale(vec2(960.0, 2400.0), screen), 0.5);
+        // A row that only knows its thumbnail grows with the full photo.
+        assert_eq!(viewer_photo_size(vec2(800.0, 600.0), vec2(2560.0, 1920.0), 1.0), vec2(2560.0, 1920.0));
+        assert_eq!(viewer_photo_size(vec2(2560.0, 1920.0), vec2(800.0, 600.0), 1.0), vec2(2560.0, 1920.0));
+        assert_eq!(viewer_photo_size(vec2(800.0, 600.0), vec2(800.0, 600.0), 0.5), vec2(1600.0, 1200.0));
         assert_eq!(viewer_position_label("photo", 45004, 45004), "Foto 45004 de 45004");
         assert_eq!(viewer_position_label("video", 2, 9), "Vídeo 2 de 9");
     }
@@ -56193,6 +56316,57 @@ mod info_media_page_tests {
         viewer_frame(&ctx, &mut app, &mut time, peer, tab, vec![]);
         assert!(app.media_viewer.is_none(), "Esc closes the viewer");
         assert_eq!(app.info_media_page, Some(tab), "and only the viewer");
+    }
+
+    #[test]
+    fn the_wheel_zooms_the_open_photo() {
+        let (ctx, mut app, _requests, updates, peer, tab, mut time) = open_gallery_viewer();
+        let photo = egui::ColorImage::filled([200, 150], Color32::RED);
+        // A link in the caption is only clickable where it is written.
+        for row in app.shared_media.values_mut().flat_map(|list| &mut list.rows) {
+            row.text = "Mapa".into();
+            row.entities = vec![chats::Entity { kind: "textUrl".into(), offset: 0, length: 4, target: Some("https://example.invalid/".into()) }];
+        }
+        app.viewer_full.clear();
+        viewer_frame(&ctx, &mut app, &mut time, peer, tab, vec![]);
+        updates.send(Update::FullImage { key: (peer, 5020), cached_only: false, image: Some(photo) }).unwrap();
+        app.receive(&ctx);
+        let center = pos2(180.0, 300.0);
+        viewer_frame(&ctx, &mut app, &mut time, peer, tab, vec![Event::PointerMoved(center)]);
+        let wheel = |delta: f32, unit, modifiers| vec![Event::MouseWheel {
+            unit, delta: vec2(0.0, delta), modifiers, phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        }];
+        for (unit, delta) in [(egui::MouseWheelUnit::Line, 1.0), (egui::MouseWheelUnit::Point, 60.0)] {
+            for modifiers in [Modifiers::NONE, Modifiers::CTRL] {
+                app.media_viewer_transform.zoom = 1.0;
+                viewer_frame(&ctx, &mut app, &mut time, peer, tab, wheel(delta, unit, modifiers));
+                for _ in 0..6 { viewer_frame(&ctx, &mut app, &mut time, peer, tab, vec![]); }
+                assert!(app.media_viewer_transform.zoom > 1.05, "{unit:?} {modifiers:?}");
+            }
+        }
+        let key = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        viewer_frame(&ctx, &mut app, &mut time, peer, tab, key(egui::Key::Num0));
+        assert_eq!(app.media_viewer_transform.zoom, 1.0);
+        viewer_frame(&ctx, &mut app, &mut time, peer, tab, key(egui::Key::Plus));
+        assert_eq!(app.media_viewer_transform.zoom, 1.25);
+        viewer_frame(&ctx, &mut app, &mut time, peer, tab, key(egui::Key::Num0));
+        // A double click zooms in and the next one back out, but not right
+        // after opening: that is the second click on the bubble.
+        let double_click = |app: &mut CacheChat, time: &mut f64| {
+            *time += 1.0;
+            for pressed in [true, false, true, false] {
+                viewer_frame(&ctx, app, time, peer, tab, vec![Event::PointerButton {
+                    pos: center, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+            app.media_viewer_transform.zoom
+        };
+        app.viewer_transition_at = Some(Instant::now());
+        assert_eq!(double_click(&mut app, &mut time), 1.0);
+        app.viewer_transition_at = Instant::now().checked_sub(Duration::from_secs(2));
+        assert_eq!(double_click(&mut app, &mut time), 2.5);
+        assert_eq!(double_click(&mut app, &mut time), 1.0);
     }
 
     #[test]
