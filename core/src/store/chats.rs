@@ -710,10 +710,15 @@ pub fn set_read_outbox(conn: &Connection, peer_id: i64, max_id: i32) -> rusqlite
 /// A live message becomes the chat's last one, so the cached list is not
 /// stale after a restart (only chats of the first page are refetched).
 pub fn set_last_message(conn: &Connection, row: &MessageRow) -> rusqlite::Result<()> {
+    // Same "[kind]" marker as the network preview: the list stores no kind.
+    let mut text = mask_spoilers(&row.text, &row.entities).into_owned();
+    if text.trim().is_empty() && row.kind != "text" {
+        text = format!("[{}]", row.kind);
+    }
     conn.execute(
         "UPDATE dialogs SET last_text = enc(?2), last_date = ?3, last_outgoing = ?4, last_id = ?5
          WHERE peer_id = ?1 AND last_id <= ?5",
-        params![row.peer_id, row.text, row.date, row.outgoing, row.id],
+        params![row.peer_id, text, row.date, row.outgoing, row.id],
     )?;
     Ok(())
 }
@@ -877,28 +882,40 @@ pub fn sync_history_page(
 const CHANNEL_ID_CEILING: i64 = -1_000_000_000_000;
 
 /// Removes messages Telegram reported as deleted. Deletions outside channels
-/// arrive without a chat, only with account-wide message IDs.
+/// arrive without a chat, only with account-wide message IDs. A chat that lost
+/// its last message shows the newest one still cached.
 pub fn delete_messages(
     conn: &mut Connection,
     channel_peer_id: Option<i64>,
     ids: &[i32],
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    let mut cleared: Vec<i64> = Vec::new();
     {
         let mut clear_preview = tx.prepare(
             "UPDATE dialogs SET last_text = enc(''), last_id = 0, last_outgoing = 0
-             WHERE last_id = ?1 AND (peer_id = ?2 OR (?2 IS NULL AND peer_id > ?3))",
+             WHERE last_id = ?1 AND (peer_id = ?2 OR (?2 IS NULL AND peer_id > ?3))
+             RETURNING peer_id",
         )?;
         let mut in_channel =
             tx.prepare("DELETE FROM messages WHERE peer_id = ?1 AND id = ?2")?;
         let mut elsewhere =
             tx.prepare("DELETE FROM messages WHERE id = ?1 AND peer_id > ?2")?;
         for id in ids {
-            clear_preview.execute(params![id, channel_peer_id, CHANNEL_ID_CEILING])?;
+            for peer in clear_preview
+                .query_map(params![id, channel_peer_id, CHANNEL_ID_CEILING], |row| row.get(0))?
+            {
+                cleared.push(peer?);
+            }
             match channel_peer_id {
                 Some(peer_id) => in_channel.execute(params![peer_id, id])?,
                 None => elsewhere.execute(params![id, CHANNEL_ID_CEILING])?,
             };
+        }
+    }
+    for peer in cleared {
+        if let Some(previous) = load_messages(&tx, peer, None, 1)?.first() {
+            set_last_message(&tx, previous)?;
         }
     }
     tx.commit()
@@ -1251,6 +1268,27 @@ mod tests {
         let rows = load_dialogs(&conn).unwrap();
         assert!(rows.iter().any(|d| d.id == 7 && d.last_text.is_empty() && d.last_id == 0));
         assert!(rows.iter().any(|d| d.id == channel && d.last_text == "hi" && d.last_id == 5));
+    }
+
+    #[test]
+    fn deleting_the_last_message_restores_the_previous_cached_preview() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[DialogRow { last_id: 6, ..dialog(7, "chat") }]).unwrap();
+        let text = MessageRow { text: "antes".into(), ..message(3) };
+        let photo = MessageRow { text: String::new(), kind: "photo".into(), ..message(4) };
+        save_messages(&mut conn, &[text, photo, message(5), message(6)]).unwrap();
+        let last = |conn: &Connection| {
+            let row = load_dialogs(conn).unwrap().remove(0);
+            (row.last_id, row.last_text)
+        };
+        // The newest survivor wins even when several go at once.
+        delete_messages(&mut conn, None, &[6, 5]).unwrap();
+        assert_eq!(last(&conn), (4, "[photo]".into()));
+        delete_messages(&mut conn, Some(7), &[4]).unwrap();
+        assert_eq!(last(&conn), (3, "antes".into()));
+        delete_messages(&mut conn, Some(7), &[3]).unwrap();
+        assert_eq!(last(&conn), (0, String::new()));
     }
 
     #[test]
