@@ -740,6 +740,9 @@ fn main() -> eframe::Result {
                 if !live && std::env::args().any(|arg| arg == "--fixture-update") {
                     app.updater.fixture();
                 }
+                if !live && let Some(name) = std::env::args().find_map(|arg| arg.strip_prefix("--fixture-attach=").map(str::to_owned)) {
+                    app.attach_fixture(&name);
+                }
                 if emoji_status_fixture {
                     app.open_emoji_status_fixture();
                 } else if main_menu_fixture {

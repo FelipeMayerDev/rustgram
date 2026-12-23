@@ -2,6 +2,7 @@
 //! native entities, so every Telegram app shows it formatted.
 
 use grammers_client::tl::{enums::MessageEntity, types as t};
+use crate::store::chats::Entity;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 #[derive(Default)]
@@ -193,6 +194,34 @@ pub(crate) fn convert(source: &str) -> (String, Vec<MessageEntity>) {
     (w.out, w.entities)
 }
 
+/// Where the formatting of `source` lies, for an editor that shows it while
+/// the marks stay in the text. Kinds as in `Entity`, plus "heading1".."heading6".
+pub fn spans(source: &str) -> Vec<Entity> {
+    let units = |byte: usize| source[..byte].encode_utf16().count() as i32;
+    Parser::new_ext(source, Options::ENABLE_STRIKETHROUGH)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            let mut target = None;
+            let kind = match event {
+                Event::Start(Tag::Heading { level, .. }) => format!("heading{}", level as u8),
+                Event::Start(Tag::Strong) => "bold".to_owned(),
+                Event::Start(Tag::Emphasis) => "italic".to_owned(),
+                Event::Start(Tag::Strikethrough) => "strike".to_owned(),
+                Event::Start(Tag::BlockQuote(_)) => "quote".to_owned(),
+                Event::Start(Tag::CodeBlock(_)) => "pre".to_owned(),
+                Event::Code(_) => "code".to_owned(),
+                Event::Start(Tag::Link { dest_url, .. }) => {
+                    target = Some(dest_url.into_string());
+                    "textUrl".to_owned()
+                }
+                _ => return None,
+            };
+            let offset = units(range.start);
+            Some(Entity { kind, offset, length: units(range.end) - offset, target })
+        })
+        .collect()
+}
+
 fn columns(rows: &[Vec<String>]) -> String {
     let count = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths: Vec<usize> = (0..count)
@@ -206,4 +235,27 @@ fn columns(rows: &[Vec<String>]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_article_is_markdown_as_a_whole_and_shows_its_marks() {
+        let source = "# Ação\n\nUm **forte** e `x`.\n\n```\ncode\n```\n\nfim";
+        let (text, entities) = crate::markup::parse(&format!("{}{source}", crate::markup::ARTICLE));
+        assert_eq!(text, "Ação\n\nUm forte e x.\n\ncode\n\nfim");
+        assert_eq!(entities.len(), 4, "{entities:?}");
+        let units: Vec<u16> = source.encode_utf16().collect();
+        let shown: Vec<_> = spans(source)
+            .into_iter()
+            .map(|span| {
+                let range = span.offset as usize..(span.offset + span.length) as usize;
+                (span.kind, String::from_utf16(&units[range]).unwrap().trim_end().to_owned())
+            })
+            .collect();
+        let shown: Vec<_> = shown.iter().map(|(kind, text)| (kind.as_str(), text.as_str())).collect();
+        assert_eq!(shown, [("heading1", "# Ação"), ("bold", "**forte**"), ("code", "`x`"), ("pre", "```\ncode\n```")]);
+    }
 }

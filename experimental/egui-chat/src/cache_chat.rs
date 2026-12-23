@@ -35,6 +35,7 @@ use crate::composer_format::{Draft as ComposerDraft, Format as ComposerFormat};
 use crate::photo_menu;
 
 mod account_settings_ui;
+mod attach_menu;
 use account_settings_ui::{AccountEditField, MyAccountEdit};
 mod media_grid;
 #[cfg(test)]
@@ -3630,6 +3631,14 @@ pub(crate) enum Request {
         peer: i64,
         media_only: bool,
     },
+    /// Audio files, for the send-files box.
+    PickMusic(i64),
+    /// Audio files in every chat; an empty query lists the newest.
+    MusicSearch { query: String, sequence: u64 },
+    SendMusic { peer: i64, reply: Option<i32>, items: Vec<(i64, i32)>, send_as_id: Option<i64>, silent: bool },
+    MapTile { proxy: ProxyConfig, key: attach_menu::TileKey },
+    MapSearch { proxy: ProxyConfig, query: String, language: &'static str },
+    SendLocation { peer: i64, reply: Option<i32>, point: (f64, f64), send_as_id: Option<i64>, silent: bool },
     PickerMedia(PickerTab),
     PickerStickerSets,
     PickerThumbnail(Arc<actions::ComposerMedia>, bool),
@@ -4765,6 +4774,9 @@ pub(crate) enum Update {
         peer: i64,
         paths: Vec<PathBuf>,
     },
+    MusicFound { sequence: u64, result: Result<Vec<MessageRow>, String> },
+    MapTile(attach_menu::TileKey, Option<ColorImage>),
+    MapPlaces(Result<Vec<rustgram_core::map::Place>, String>),
     PickerMedia(PickerTab, Result<Vec<Arc<actions::ComposerMedia>>, String>),
     PickerStickerSets(Result<Vec<PickerStickerSet>, String>),
     PickerThumbnail(i64, Option<ColorImage>),
@@ -8162,6 +8174,12 @@ fn worker(
                 | Request::LinkPreview(_)
                 | Request::Mcp(_)
                 | Request::SendPoll { .. }
+                | Request::PickMusic(_)
+                | Request::MusicSearch { .. }
+                | Request::SendMusic { .. }
+                | Request::MapTile { .. }
+                | Request::MapSearch { .. }
+                | Request::SendLocation { .. }
                 | Request::PrepareVoice { .. }
                 | Request::SendVoice { .. }
                 | Request::Edit { .. }
@@ -9818,6 +9836,69 @@ fn online_worker(
                         .map(|files| files.into_iter().map(|file| file.path().to_owned()).collect())
                         .unwrap_or_default();
                     sink.publish(Update::PickedAttachment { peer, paths });
+                });
+            }
+            Request::PickMusic(peer) => {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Selecionar música")
+                    .add_filter("Áudio", &["mp3", "m4a", "ogg", "opus", "flac", "wav", "aac"]);
+                let sink = sink.clone();
+                runtime.spawn(async move {
+                    let files = dialog.pick_files().await.unwrap_or_default();
+                    let paths = files.into_iter().map(|file| file.path().to_owned()).collect();
+                    sink.publish(Update::PickedAttachment { peer, paths });
+                });
+            }
+            Request::MusicSearch { query, sequence } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    // ponytail: the newest 60; the search field reaches the older ones.
+                    let result = async {
+                        actions::global_search_pager(&telegram, &query, Some("audio")).await?.next_page(60).await
+                    }
+                    .await
+                    .map(|page| page.messages.into_iter().map(|found| found.message).collect())
+                    .map_err(live_error);
+                    sink.publish(Update::MusicFound { sequence, result });
+                });
+            }
+            Request::SendMusic { peer, reply, items, send_as_id, silent } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    for item in items {
+                        let result = actions::send_file_of(&telegram, peer, reply, item, send_as_id, silent)
+                            .await
+                            .map_err(live_error);
+                        let failed = result.is_err();
+                        sink.publish(Update::Sent { peer, reply, result });
+                        if failed {
+                            break;
+                        }
+                    }
+                });
+            }
+            Request::SendLocation { peer, reply, point, send_as_id, silent } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::send_location(&telegram, peer, reply, point, send_as_id, silent)
+                        .await
+                        .map_err(live_error);
+                    sink.publish(Update::Sent { peer, reply, result });
+                });
+            }
+            Request::MapTile { proxy, key } => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let tile = rustgram_core::map::tile(&proxy, &telegram.cache_dir, key).await.ok();
+                    let image = tile.and_then(|png| image::load_from_memory(&png).ok());
+                    sink.publish(Update::MapTile(key, image.map(|image| color_image(image.to_rgba8()))));
+                });
+            }
+            Request::MapSearch { proxy, query, language } => {
+                let sink = sink.clone();
+                runtime.spawn(async move {
+                    let result = rustgram_core::map::search(&proxy, &query, language).await;
+                    sink.publish(Update::MapPlaces(result.map_err(|_| "Não foi possível buscar. Tente novamente.".into())));
                 });
             }
             Request::PickerMedia(tab) => {
@@ -15728,6 +15809,7 @@ pub struct CacheChat {
     /// that still carries it is stale.
     sent_drafts: HashMap<(i64, Option<i32>), String>,
     poll_composer: Option<PollComposer>,
+    attach: attach_menu::Attach,
     /// The drawer's "Novo grupo" wizard, when open.
     group_creator: Option<GroupCreator>,
     /// The drawer's "Novo canal" wizard, when open.
@@ -17137,6 +17219,7 @@ impl CacheChat {
             text_menu: None,
             sent_drafts: HashMap::new(),
             poll_composer: None,
+            attach: attach_menu::Attach::default(),
             voice: None,
             voice_sequence: 0,
             attachments: HashMap::new(),
@@ -22892,6 +22975,9 @@ impl CacheChat {
                     }
                 }
                 Update::PickedAttachment { peer, paths } => self.queue_attachments(peer, paths),
+                Update::MusicFound { sequence, result } => self.music_found(sequence, result),
+                Update::MapTile(key, image) => self.map_tile_ready(ctx, key, image),
+                Update::MapPlaces(result) => self.map_places_found(result),
                 Update::PickerMedia(tab, result) => {
                     self.picker.pending.remove(&tab);
                     match result {
@@ -26995,75 +27081,17 @@ impl CacheChat {
                 vec2(button_size, button_size),
                 egui::Sense::hover(),
             );
-            let attach = appearance::on_hover_text(
-                composer_row_button(
+            let attach = composer_row_button(
                     ui,
                     Rect::from_center_size(attach_rect.center(), vec2(36.0, 36.0)),
                     "composer-attach",
                     Icon::Paperclip,
                     theme.colors.menu_icon_fg,
                     can_attach,
-                ),
-                "Anexar arquivo",
-            );
-            egui::Popup::menu(&attach).show(|ui| {
-                ui.set_min_width(210.0);
-                if drawer_row(
-                    ui,
-                    "at-media",
-                    Icon::Photo,
-                    "Foto ou vídeo…",
-                    true,
-                    None,
-                    false,
-                    1.0,
-                    None,
-                )
-                .clicked()
-                {
-                    let _ = self.request.send(Request::PickAttachment {
-                        peer,
-                        media_only: true,
-                    });
-                    ui.close();
-                }
-                if drawer_row(
-                    ui,
-                    "at-file",
-                    Icon::File,
-                    "Arquivo…",
-                    true,
-                    None,
-                    false,
-                    1.0,
-                    None,
-                )
-                .clicked()
-                {
-                    let _ = self.request.send(Request::PickAttachment {
-                        peer,
-                        media_only: false,
-                    });
-                    ui.close();
-                }
-                if self.dialogs.iter().any(|d| d.id == peer && can_create_poll(d))
-                    && drawer_row(
-                    ui,
-                    "at-poll",
-                    Icon::Poll,
-                    "Enquete…",
-                    self.connected && self.sending.is_none() && !matches!(self.composing, Some((_, true))),
-                    None,
-                    false,
-                    1.0,
-                    None,
-                )
-                .clicked()
-                {
-                    self.poll_composer = Some(PollComposer::new());
-                    ui.close();
-                }
-            });
+                );
+            let can_poll = self.dialogs.iter().any(|d| d.id == peer && can_create_poll(d));
+            let poll_enabled = self.connected && self.sending.is_none() && !matches!(self.composing, Some((_, true)));
+            self.attach.choice = attach_menu::menu(&attach, can_poll, poll_enabled).or(self.attach.choice.take());
             // tdesktop shows the `/` button whenever the chat (or a bot in
             // the group) has commands, just left of the emoji button.
             let has_bot_commands =
@@ -27675,6 +27703,7 @@ impl CacheChat {
         self.send_files_box(ui.ctx(), peer, send_as_id, reply_to, can_attach);
         self.cleanup_pasted_files(peer);
         self.poll_composer_window(ui.ctx(), peer, reply_to, send_as_id, send_as_ready);
+        self.attach_windows(ui.ctx(), peer, reply_to, send_as_id);
     }
 
     fn v2_composer_layout(
@@ -28295,75 +28324,17 @@ impl CacheChat {
             pos2(input_row.left() + inset, btn_top),
             vec2(btn_size, btn_size),
         );
-        let attach = appearance::on_hover_text(
-            icon_button(
+        let attach = icon_button(
                 ui,
                 attach_rect,
                 "composer-attach",
                 Icon::Paperclip,
                 colors.menu_icon_fg,
                 can_attach,
-            ),
-            "Anexar arquivo",
-        );
-        egui::Popup::menu(&attach).show(|ui| {
-            ui.set_min_width(210.0);
-            if drawer_row(
-                ui,
-                "at-media",
-                Icon::Photo,
-                "Foto ou vídeo…",
-                true,
-                None,
-                false,
-                1.0,
-                None,
-            )
-            .clicked()
-            {
-                let _ = self.request.send(Request::PickAttachment {
-                    peer,
-                    media_only: true,
-                });
-                ui.close();
-            }
-            if drawer_row(
-                ui,
-                "at-file",
-                Icon::File,
-                "Arquivo…",
-                true,
-                None,
-                false,
-                1.0,
-                None,
-            )
-            .clicked()
-            {
-                let _ = self.request.send(Request::PickAttachment {
-                    peer,
-                    media_only: false,
-                });
-                ui.close();
-            }
-            if self.dialogs.iter().any(|d| d.id == peer && can_create_poll(d))
-                && drawer_row(
-                ui,
-                "at-poll",
-                Icon::Poll,
-                "Enquete…",
-                self.connected && self.sending.is_none() && !matches!(self.composing, Some((_, true))),
-                None,
-                false,
-                1.0,
-                None,
-            )
-            .clicked()
-            {
-                self.poll_composer = Some(PollComposer::new());
-                ui.close();
-            }
-        });
+            );
+        let can_poll = self.dialogs.iter().any(|d| d.id == peer && can_create_poll(d));
+        let poll_enabled = self.connected && self.sending.is_none() && !matches!(self.composing, Some((_, true)));
+        self.attach.choice = attach_menu::menu(&attach, can_poll, poll_enabled).or(self.attach.choice.take());
         let bot_command_rect = if bot_chat {
             let rect = Rect::from_min_size(
                 pos2(attach_rect.right() + 4.0, btn_top + 4.0),
@@ -28976,6 +28947,7 @@ impl CacheChat {
         self.send_files_box(ui.ctx(), peer, send_as_id, reply_to, can_attach);
         self.cleanup_pasted_files(peer);
         self.poll_composer_window(ui.ctx(), peer, reply_to, send_as_id, send_as_ready);
+        self.attach_windows(ui.ctx(), peer, reply_to, send_as_id);
     }
 
     /// Telegram-style attachment composer over the conversation. Media uses
@@ -55127,6 +55099,54 @@ mod tests {
         d.app.receive(&d.ctx.clone());
         assert_eq!(d.app.composing, Some((12, false)));
         assert!(d.app.voice.as_ref().is_some_and(|voice| voice.reply == Some(12) && matches!(voice.state, VoiceState::Preview(_))));
+    }
+
+    #[test]
+    fn the_paperclip_menu_follows_the_pointer_and_opens_its_windows() {
+        for v2 in [false, true] {
+            let mut d = ComposerDriver::ready(v2);
+            let labels = ["Foto ou vídeo", "Documento", "Artigo", "Localização", "Música"];
+            let shown = |d: &mut ComposerDriver| {
+                let shapes = d.frame_output(vec![]).shapes;
+                let has = |label: &str| shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label));
+                labels.iter().filter(|label| has(label)).count()
+            };
+            // The paperclip is the leftmost button of the composer row.
+            let clip = |d: &mut ComposerDriver| {
+                for y in (700..800).step_by(8) {
+                    for x in (0..500).step_by(12) {
+                        d.frame(vec![egui::Event::PointerMoved(pos2(x as f32, y as f32))]);
+                        d.frames(2);
+                        if shown(d) == labels.len() {
+                            return;
+                        }
+                    }
+                }
+                panic!("no paperclip (v2: {v2})");
+            };
+            clip(&mut d);
+            d.frame(vec![egui::Event::PointerMoved(pos2(1200.0, 100.0))]);
+            d.frames(60);
+            assert_eq!(shown(&mut d), 0, "closes when the pointer leaves");
+
+            clip(&mut d);
+            d.click_text("Localização");
+            d.frames(3);
+            assert!(d.requests.try_iter().filter(|request| matches!(request, Request::MapTile { .. })).count() > 2);
+            d.click_text("Cancelar");
+            d.frames(2);
+
+            d.app.attach_fixture("article");
+            d.frames(3);
+            d.click_text("Enviar");
+            let sent = d.requests.try_iter().find_map(|request| match request {
+                Request::Send { text, .. } => Some(text),
+                _ => None,
+            });
+            assert!(sent.is_some_and(|text| text.starts_with(rustgram_core::markup::ARTICLE)));
+            let row = d.app.text_sends.last().map(|send| send.row.text.clone()).unwrap();
+            assert!(row.starts_with("Notas da versão\n\nO Rustgram") && !row.contains('*'), "{row:?}");
+        }
     }
 
     #[test]
