@@ -555,6 +555,15 @@ pub fn save_dialogs(conn: &mut Connection, start: usize, rows: &[DialogRow]) -> 
     tx.commit()
 }
 
+/// Marks the cached messages of chats that forbid sharing. Lifting it needs no
+/// counterpart: the messages lose the mark when Telegram sends them again.
+pub fn protect_messages(conn: &Connection, peers: &[i64]) -> rusqlite::Result<()> {
+    for peer in peers {
+        conn.execute("UPDATE messages SET protected = 1 WHERE peer_id = ?1 AND protected = 0", [peer])?;
+    }
+    Ok(())
+}
+
 /// Drops the list rows of chats a complete walk of the server's list did not
 /// return. `before` is what was cached (peer, last message) when the walk
 /// began: a chat that got a message meanwhile may have jumped over the cursor,
@@ -1233,6 +1242,11 @@ mod tests {
         let row = MessageRow { peer_id: 7, protected: true, ..message(5) };
         save_messages(&mut conn, &[row]).unwrap();
         assert!(load_messages(&conn, 7, None, 1).unwrap()[0].protected);
+        // A chat that forbids sharing covers what was cached before.
+        save_messages(&mut conn, &[MessageRow { peer_id: 8, ..message(5) }]).unwrap();
+        assert!(!load_messages(&conn, 8, None, 1).unwrap()[0].protected);
+        protect_messages(&conn, &[8]).unwrap();
+        assert!(load_messages(&conn, 8, None, 1).unwrap()[0].protected);
         delete_messages(&mut conn, None, &[5]).unwrap();
         let rows = load_dialogs(&conn).unwrap();
         assert!(rows.iter().any(|d| d.id == 7 && d.last_text.is_empty() && d.last_id == 0));

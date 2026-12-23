@@ -559,9 +559,7 @@ pub async fn forward_with_options(
     // Telegram immediately before either forwarding path so stale cache data
     // cannot bypass content protection.
     let originals = handles.client.get_messages_by_id(source, ids).await?;
-    if originals.iter().flatten().any(|message| {
-        matches!(&message.raw, tl::enums::Message::Message(raw) if raw.noforwards)
-    }) {
+    if originals.iter().flatten().any(chats::is_protected) {
         return Err(UiError::new(
             "PROTECTED_CONTENT",
             "Telegram does not allow forwarding protected messages",
@@ -2403,9 +2401,21 @@ pub async fn search_chat(
     query: &str,
     limit: usize,
 ) -> Result<Vec<MessageRow>, UiError> {
+    Ok(search_chat_page(tg, peer_id, query, None, limit).await?.0)
+}
+
+/// A page of [`search_chat`] older than `before`, and how many messages match
+/// in all.
+pub async fn search_chat_page(
+    tg: &Telegram,
+    peer_id: i64,
+    query: &str,
+    before: Option<i32>,
+    limit: usize,
+) -> Result<(Vec<MessageRow>, usize), UiError> {
     let query = query.trim();
     if query.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
@@ -2413,12 +2423,14 @@ pub async fn search_chat(
         .client
         .search_messages(peer)
         .query(query)
+        .offset_id(before.unwrap_or(0))
         .limit(limit.clamp(1, 100));
     let mut rows = Vec::new();
     while let Some(message) = iter.next().await? {
         rows.push(chats::message_row(&message, peer_id));
     }
-    Ok(rows)
+    let total = iter.total().await?;
+    Ok((rows, total))
 }
 
 /// A message found by the global search, with the chat it is in.

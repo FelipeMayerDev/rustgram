@@ -145,6 +145,7 @@ async fn load_dialogs_page(tg: &Telegram, reset: bool) -> Result<DialogPage, UiE
     };
 
     let mut rows = Vec::with_capacity(DIALOG_PAGE);
+    let mut protected = Vec::new();
     let mut done = false;
     while rows.len() < DIALOG_PAGE {
         match cursor.iter.next().await {
@@ -152,6 +153,9 @@ async fn load_dialogs_page(tg: &Telegram, reset: bool) -> Result<DialogPage, UiE
             Ok(Some(dialog)) if is_defunct(&dialog) => cursor.skipped += 1,
             Ok(Some(dialog)) => {
                 let mut row = dialog_row(&dialog);
+                if protects_content(dialog.peer()) {
+                    protected.push(row.id);
+                }
                 if let Some(last) = dialog.last_message.as_ref().filter(|m| m.grouped_id().is_some()) {
                     row.details.last_album = last_album(&client, dialog.peer_ref(), last).await;
                 }
@@ -173,7 +177,10 @@ async fn load_dialogs_page(tg: &Telegram, reset: bool) -> Result<DialogPage, UiE
     cursor.loaded += rows.len();
     let known = cursor.seen.len();
     cursor.seen.extend(rows.iter().map(|row| row.id));
-    with_db(&db, |conn| cache::save_dialogs(conn, start, &rows))?;
+    with_db(&db, |conn| {
+        cache::save_dialogs(conn, start, &rows)?;
+        cache::protect_messages(conn, &protected)
+    })?;
     if done {
         // Telegram may end a walk early with a short slice. Only one that
         // covered the server's own total proves the other chats are gone.
@@ -2611,7 +2618,7 @@ pub async fn save_file(
         .next()
         .flatten()
         .ok_or_else(no_file)?;
-    if matches!(&message.raw, tl::enums::Message::Message(raw) if raw.noforwards) {
+    if is_protected(&message) {
         return Err(UiError::new("PROTECTED_CONTENT", "Protected media cannot be saved"));
     }
     let media = media::media_of(&message).ok_or_else(no_file)?;
@@ -4329,6 +4336,44 @@ mod saved_origin_tests {
     }
 }
 
+/// Chats seen with "restrict saving content" on, for messages that arrive
+/// without their chat, as short updates do.
+static PROTECTED_CHATS: std::sync::Mutex<std::collections::BTreeSet<i64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether a group or channel forbids forwarding, copying and saving.
+fn protects_content(peer: &Peer) -> bool {
+    let protected = match peer {
+        Peer::Group(group) => match &group.raw {
+            tl::enums::Chat::Chat(raw) => raw.noforwards,
+            tl::enums::Chat::Channel(raw) => raw.noforwards,
+            _ => false,
+        },
+        Peer::Channel(channel) => channel.raw.noforwards,
+        _ => false,
+    };
+    let mut chats = PROTECTED_CHATS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if protected {
+        chats.insert(dialog_id(peer.id()));
+    } else {
+        chats.remove(&dialog_id(peer.id()));
+    }
+    protected
+}
+
+/// Whether Telegram forbids forwarding, copying and saving this message, by
+/// itself or because of its chat.
+pub fn is_protected(message: &Message) -> bool {
+    matches!(&message.raw, tl::enums::Message::Message(raw) if raw.noforwards)
+        || message.peer().map_or_else(
+            || {
+                let chats = PROTECTED_CHATS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                chats.contains(&dialog_id(message.peer_id()))
+            },
+            protects_content,
+        )
+}
+
 pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
     let is_saved_chat = message
         .peer()
@@ -4366,7 +4411,7 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         sticker_emoji: media::sticker_emoji(message),
         special_media: special_media_details(message),
         outgoing: message.outgoing(),
-        protected: matches!(&message.raw, tl::enums::Message::Message(raw) if raw.noforwards),
+        protected: is_protected(message),
         // Telegram also stamps an edit date for changes it marks hidden
         // (reactions, for one); official clients do not say "edited" then.
         edited: message.edit_date().is_some() && !message.edit_hide(),

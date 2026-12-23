@@ -3662,6 +3662,8 @@ pub(crate) enum Request {
     Search {
         peer: i64,
         query: String,
+        /// The oldest match already here, to read the ones before it.
+        before: Option<i32>,
         sequence: u64,
     },
     GlobalSearch {
@@ -4730,7 +4732,10 @@ pub(crate) enum Update {
     Connected(Result<(), String>),
     Search {
         sequence: u64,
-        rows: Result<Vec<MessageRow>, String>,
+        /// Adds to the matches already here instead of replacing them.
+        older: bool,
+        /// The matches and how many there are in all.
+        rows: Result<(Vec<MessageRow>, usize), String>,
     },
     GlobalSearch {
         sequence: u64,
@@ -10089,15 +10094,16 @@ fn online_worker(
             Request::Search {
                 peer,
                 query,
+                before,
                 sequence,
             } => {
                 let sink = sink.clone();
                 let telegram = telegram.clone();
                 runtime.spawn(async move {
-                    let rows = actions::search_chat(&telegram, peer, &query, 50)
+                    let rows = actions::search_chat_page(&telegram, peer, &query, before, 50)
                         .await
                         .map_err(live_error);
-                    sink.publish(Update::Search { sequence, rows });
+                    sink.publish(Update::Search { sequence, older: before.is_some(), rows });
                 });
             }
             Request::GlobalSearch {
@@ -15744,6 +15750,8 @@ pub struct CacheChat {
     /// Focus the header search field once, when it opens.
     message_search_focus: bool,
     search_results: Vec<MessageRow>,
+    /// How many messages match in all; `search_results` grows towards it.
+    search_total: usize,
     search_filter: ChatSearchFilter,
     /// The active match as (message id, occurrence in it), or none yet.
     search_active: Option<(i32, usize)>,
@@ -17105,6 +17113,7 @@ impl CacheChat {
             message_query: String::new(),
             message_search_focus: false,
             search_results: Vec::new(),
+            search_total: 0,
             search_filter: ChatSearchFilter::default(),
             search_active: None,
             search_submitted: None,
@@ -18369,6 +18378,7 @@ impl CacheChat {
                 .cloned()
                 .collect();
             app.search_results.reverse();
+            app.search_total = app.search_results.len();
             app.search_active = Some((13, 0));
             app.filter();
             app.more = false;
@@ -20059,9 +20069,25 @@ impl CacheChat {
             .send(Request::Search {
                 peer,
                 query,
+                before: None,
                 sequence: self.search_sequence,
             })
             .is_ok();
+    }
+
+    /// Asks for the matches before the oldest one here.
+    fn load_older_matches(&mut self) {
+        if self.search_pending || self.search_results.len() >= self.search_total {
+            return;
+        }
+        if let (Some(peer), Some(query), Some(oldest)) =
+            (self.peer, self.search_submitted.clone(), self.search_results.last())
+        {
+            self.search_pending = self
+                .request
+                .send(Request::Search { peer, query, before: Some(oldest.id), sequence: self.search_sequence })
+                .is_ok();
+        }
     }
 
     /// Every occurrence of the current query in the fetched results, as
@@ -20103,14 +20129,87 @@ impl CacheChat {
         let current = self
             .search_active
             .and_then(|active| matches.iter().position(|match_| *match_ == active));
-        let next = current
-            .map_or(if step < 0 { matches.len() - 1 } else { 0 }, |index| {
-                (index as isize + step).rem_euclid(matches.len() as isize) as usize
-            });
+        // Around the ends only once every match is here.
+        let complete = self.search_results.len() >= self.search_total;
+        let next = match current {
+            None if step < 0 => matches.len() - 1,
+            None => 0,
+            Some(index) => match index.checked_add_signed(step) {
+                Some(next) if next < matches.len() => next,
+                _ if complete => (index as isize + step).rem_euclid(matches.len() as isize) as usize,
+                _ => return self.load_older_matches(),
+            },
+        };
+        if next + 10 >= matches.len() {
+            self.load_older_matches();
+        }
         let (id, occurrence) = matches[next];
         self.search_active = Some((id, occurrence));
         if let Some(peer) = self.peer {
             self.navigate_to_message(peer, id, ctx);
+        }
+    }
+
+    /// Room for [`Self::search_steps`] at the right of the search field.
+    fn search_steps_width(&self) -> f32 {
+        let answered = self.search_submitted.as_deref() == Some(self.message_query.trim())
+            && !self.message_query.trim().is_empty()
+            && (!self.search_pending || !self.search_results.is_empty());
+        if !answered {
+            0.0
+        } else if self.search_results.is_empty() {
+            110.0
+        } else {
+            126.0
+        }
+    }
+
+    /// "3 de 12" with the arrows to the older (up) and newer (down) match,
+    /// like tdesktop's; the arrow keys do the same while the field has focus.
+    fn search_steps(&mut self, ui: &mut Ui, right_center: Pos2, focused: bool) {
+        let width = self.search_steps_width();
+        if width == 0.0 {
+            return;
+        }
+        let colors = crate::theme::current(ui.ctx()).colors;
+        let font = appearance::themed_font(ui.ctx(), appearance::STYLE_CAPTION);
+        if self.search_results.is_empty() {
+            ui.painter().text(right_center, Align2::RIGHT_CENTER, "Sem resultados", font, colors.dialogs_text_fg);
+            return;
+        }
+        let at = self
+            .search_active
+            .and_then(|(id, _)| self.search_results.iter().position(|row| row.id == id))
+            .map_or(0, |index| index + 1);
+        let total = self.search_total.max(self.search_results.len());
+        ui.painter().text(
+            right_center - vec2(60.0, 0.0),
+            Align2::RIGHT_CENTER,
+            format!("{at} de {total}"),
+            font,
+            colors.dialogs_text_fg,
+        );
+        let mut step = 0;
+        for (x, up, label) in [(42.0, true, "Resultado anterior (mais antigo)"), (14.0, false, "Próximo resultado (mais novo)")] {
+            let rect = Rect::from_center_size(right_center - vec2(x, 0.0), vec2(28.0, 28.0));
+            let response = ui.interact(rect, ui.scope_id().with(("chat-search-step", up)), egui::Sense::click()).on_hover_text(label);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            if response.hovered() {
+                ui.painter().circle_filled(rect.center(), 14.0, colors.dialogs_bg_over);
+            }
+            let tip = if up { -3.0 } else { 3.0 };
+            ui.painter().add(egui::Shape::line(
+                [vec2(-6.0, -tip), vec2(0.0, tip), vec2(6.0, -tip)].map(|at| rect.center() + at).to_vec(),
+                egui::Stroke::new(1.8, colors.menu_icon_fg),
+            ));
+            let key = if up { egui::Key::ArrowUp } else { egui::Key::ArrowDown };
+            if response.clicked() || focused && ui.input(|input| input.key_pressed(key)) {
+                step = if up { 1 } else { -1 };
+                self.message_search_focus = true;
+            }
+        }
+        if step != 0 {
+            self.goto_search_match(step, ui.ctx());
         }
     }
 
@@ -22947,12 +23046,20 @@ impl CacheChat {
                         self.error = Some(format!("Não foi possível sair da conta. {error}"));
                     }
                 },
-                Update::Search { sequence, rows }
+                Update::Search { sequence, older, rows }
                     if search_response_is_current(sequence, self.search_sequence, self.search_open) =>
                 {
                     self.search_pending = false;
                     match rows {
-                        Ok(rows) => {
+                        Ok((rows, _)) if older => {
+                            // Nothing more: what is here is all there is.
+                            if rows.is_empty() {
+                                self.search_total = self.search_results.len();
+                            }
+                            self.search_results.extend(rows);
+                        }
+                        Ok((rows, total)) => {
+                            self.search_total = total;
                             // Jump to the newest match, as tdesktop does on search.
                             if let Some(row) = rows.first()
                                 && self.search_open
@@ -40877,7 +40984,7 @@ impl CacheChat {
             painter.rect_filled(pill, 18.0, colors.filter_input_inactive_bg);
             let edit_rect = Rect::from_min_max(
                 pill.left_top() + vec2(12.0, 0.0),
-                pill.right_bottom() - vec2(34.0, 0.0),
+                pill.right_bottom() - vec2(34.0 + self.search_steps_width(), 0.0),
             );
             if edit_rect.width() > 1.0 {
                 let edit = ui.place(
@@ -40895,6 +41002,7 @@ impl CacheChat {
                     edit.request_focus();
                     self.message_search_focus = false;
                 }
+                self.search_steps(ui, pill.right_center() - vec2(34.0, 0.0), edit.has_focus());
                 if edit.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                     self.cancel_message_search();
                     edit.surrender_focus();
@@ -43030,7 +43138,7 @@ impl CacheChat {
             painter.rect_filled(pill, metrics.search_radius, colors.filter_input_inactive_bg);
             let edit_rect = Rect::from_min_max(
                 pill.left_top() + vec2(12.0, 0.0),
-                pill.right_bottom() - vec2(36.0, 0.0),
+                pill.right_bottom() - vec2(36.0 + self.search_steps_width(), 0.0),
             );
             if edit_rect.width() > 1.0 {
                 let edit = ui.place(
@@ -43048,6 +43156,7 @@ impl CacheChat {
                     edit.request_focus();
                     self.message_search_focus = false;
                 }
+                self.search_steps(ui, pill.right_center() - vec2(34.0, 0.0), edit.has_focus());
                 if edit.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                     self.cancel_message_search();
                     edit.surrender_focus();
@@ -51041,6 +51150,42 @@ mod tests {
         assert!(!ChatSearchFilter::Links.matches(&text_row));
         assert!(ChatSearchFilter::Files.matches(&file_row));
         assert!(!ChatSearchFilter::Files.matches(&photo_row));
+    }
+
+    #[test]
+    fn chat_search_steps_through_every_match_and_asks_for_the_older_ones() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let peer = app.peer.unwrap();
+        let (tx, requests) = mpsc::channel();
+        app.request = tx;
+        app.search_open = true;
+        app.message_query = "oi".into();
+        app.search_submitted = Some("oi".into());
+        app.search_results = (81..=100).rev().map(|id| fixture_message(peer, id, "oi", 1_700_000_000)).collect();
+        app.search_total = 21;
+        app.search_active = Some((100, 0));
+        app.goto_search_match(-1, &ctx);
+        assert_eq!(app.search_active, Some((100, 0)), "nothing newer, and the oldest is not known yet");
+        app.search_pending = false;
+        let _ = requests.try_iter().count();
+        for id in (81..100).rev() {
+            app.goto_search_match(1, &ctx);
+            assert_eq!(app.search_active, Some((id, 0)));
+        }
+        let asked: Vec<_> = requests
+            .try_iter()
+            .filter_map(|request| match request {
+                Request::Search { before, .. } => Some(before),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, [Some(81)], "the older page, once");
+        app.search_results.push(fixture_message(peer, 7, "oi", 1_600_000_000));
+        app.goto_search_match(1, &ctx);
+        assert_eq!(app.search_active, Some((7, 0)));
+        app.goto_search_match(1, &ctx);
+        assert_eq!(app.search_active, Some((100, 0)), "around once everything is here");
     }
 
     #[test]
