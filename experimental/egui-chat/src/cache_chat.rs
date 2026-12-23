@@ -12840,7 +12840,7 @@ fn rustgram_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
         ("themes", Icon::Wallpaper, "Themes", "theme rustgram omarchy light dark system high contrast tema temas claro escuro sistema alto contraste conversa"),
         ("appearance", Icon::AllChats, "Appearance", "message alignment incoming outgoing left right private chats groups alinhamento esquerda direita mensagens conversas privadas grupos"),
         ("performance", Icon::Animations, "Performance and diagnostics", "texturas textura memória cache texture repaint diagnóstico"),
-        ("local-records", Icon::Delete, "Ghost mode and deleted messages", "ghost mode read receipts deleted messages last seen activity online modo fantasma confirmação de leitura mensagens apagadas excluídas visto por último atividade"),
+        ("local-records", Icon::Delete, "Hidden features", "hidden features recursos ocultos ghost mode read receipts deleted messages last seen activity online modo fantasma confirmação de leitura mensagens apagadas excluídas visto por último atividade"),
         ("mcp", Icon::Bot, "MCP · Telegram", "mcp integrations servidor integrações permissões escopo ferramentas"),
         ("settings-nav-about", Icon::InfoSidebar, "About", "about version help sobre versão"),
     ]
@@ -13228,7 +13228,7 @@ fn settings_text(source: &str, language: &str) -> String {
         "Messages other people delete stay visible on this device, marked as deleted. Only messages Rustgram had already received; never self-deleting ones." => "As mensagens que outras pessoas apagarem continuam visíveis neste dispositivo, marcadas como apagadas. Vale só para as que o Rustgram já recebeu, nunca para as temporárias.",
         "Estimate last activity" => "Estimar última atividade",
         "When someone hides their last seen time, show when they last wrote, typed, reacted or read your messages. It is approximate." => "Quando alguém oculta o visto por último, mostra quando a pessoa escreveu, digitou, reagiu ou leu suas mensagens pela última vez. É aproximado.",
-        "Ghost mode and deleted messages" => "Modo fantasma e mensagens apagadas",
+        "Hidden features" => "Recursos ocultos",
         TERMS_WARNING => "Estas opções podem violar os Termos de Serviço do Telegram. O Telegram pode limitar ou banir a sua conta. Use por sua conta e risco.",
         "Keep deleted messages?" => "Manter mensagens apagadas?",
         "Estimate last activity?" => "Estimar última atividade?",
@@ -58204,7 +58204,7 @@ mod main_menu_drawer_tests {
         d.app.cache_only = false;
         d.app.open_settings_menu(true);
         let texts = d.settle();
-        d.click(at(&texts, &settings_text("Ghost mode and deleted messages", &d.app.language)));
+        d.click(at(&texts, &settings_text("Hidden features", &d.app.language)));
         let texts = d.settle();
         at(&texts, &settings_text("Keep deleted messages", &d.app.language));
         for (label, answer, on) in [("Cancel", LocalRecordsPrompt::KeepDeleted, false), ("Turn on anyway", LocalRecordsPrompt::KeepDeleted, true)] {
