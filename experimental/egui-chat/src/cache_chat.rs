@@ -12191,6 +12191,13 @@ impl Pictures {
 /// DB-cached dialog rows carry no `details` (sender, media kind, sticker
 /// emoji, verified); keep the fresh ones while the last message is unchanged.
 fn keep_fresh_details(old: &[DialogRow], new: &mut [DialogRow]) {
+    // The cache stores no presence. It outlives a reload even for rows that
+    // never got details, or an online user turns into "visto há muito tempo".
+    let presences: HashMap<i64, &chats::Presence> =
+        old.iter().filter_map(|row| Some((row.id, row.presence.as_ref()?))).collect();
+    for row in new.iter_mut().filter(|row| row.presence.is_none()) {
+        row.presence = presences.get(&row.id).map(|presence| (*presence).clone());
+    }
     let fresh: HashMap<i64, &DialogRow> = old
         .iter()
         .filter(|row| row.details != Default::default())
@@ -12200,8 +12207,7 @@ fn keep_fresh_details(old: &[DialogRow], new: &mut [DialogRow]) {
         let Some(old) = fresh.get(&row.id) else {
             continue;
         };
-        // The cache stores neither presence nor send permissions.
-        row.presence = old.presence.clone();
+        // The cache does not store send permissions.
         row.can_post = old.can_post;
         row.can_send_text = old.can_send_text;
         row.can_send_media = old.can_send_media;
@@ -19564,6 +19570,8 @@ impl CacheChat {
         self.chat_epoch = self.chat_epoch.wrapping_add(1);
         self.poll_vote_sequences.clear();
         self.peer = Some(peer);
+        // The status may have gone stale since the chat was last open.
+        self.peer_presence_requested.remove(&peer);
         // tdesktop focuses the composer when a conversation opens.
         self.composer_focus_pending = true;
         self.info_modal = false;
@@ -23058,6 +23066,8 @@ impl CacheChat {
                 }
                 Update::Connected(result) => {
                     self.connected = result.is_ok();
+                    // Status updates missed while offline are not replayed.
+                    self.peer_presence_requested.clear();
                     self.connection_activity = if self.connected {
                         Some(ConnectionActivity::Updating)
                     } else {
@@ -24551,7 +24561,7 @@ impl CacheChat {
             .map(|send| send.id)
     }
 
-    /// Dialog rows loaded from the cache carry no user status; ask for it once per open chat.
+    /// Dialog rows loaded from the cache carry no user status; ask for it each time a chat opens.
     fn request_peer_presence(&mut self, dialog: Option<&DialogRow>) {
         if let Some(dialog) = dialog
             && self.connected
@@ -50854,6 +50864,21 @@ mod tests {
         let fresh = reloaded[0].clone();
         keep_fresh_details(&[fresh], &mut reloaded[1..]);
         assert!(reloaded[1].details.last_sender.is_empty());
+    }
+
+    #[test]
+    fn cached_reload_keeps_presence_of_rows_without_details() {
+        let mut old = folder_fixture_dialog(1, "user", "Ana", 0, false, false, false, 0);
+        let status = |kind| Some(chats::Presence { kind, at: 0 });
+        old.details = Default::default();
+        old.presence = status("online");
+        let mut reloaded = [chats::DialogRow { presence: None, ..old.clone() }];
+        keep_fresh_details(&[old.clone()], &mut reloaded);
+        assert_eq!(reloaded[0].presence, status("online"));
+        // A status that came with the new row wins.
+        let mut network = [chats::DialogRow { presence: status("recently"), ..old.clone() }];
+        keep_fresh_details(&[old], &mut network);
+        assert_eq!(network[0].presence, status("recently"));
     }
 
     #[test]
