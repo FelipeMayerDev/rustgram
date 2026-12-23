@@ -32,7 +32,9 @@ const V2_DATE_PILL_CENTER_Y: f32 = 25.0;
 const V2_DATE_PILL_SLOT_HEIGHT: f32 = 50.0;
 const V1_DATE_PILL_CENTER_Y: f32 = 22.0;
 const V1_DATE_PILL_SLOT_HEIGHT: f32 = 44.0;
-const V1_STICKER_STACK_BREAKPOINT: f32 = 420.0;
+/// Narrowest quote still painted beside a bare sticker, as in tdesktop
+/// (half its minimum message width plus padding); below it they stack.
+const STICKER_SIDE_REPLY_MIN_W: f32 = 90.0;
 
 /// Returns the centered chat bubble column (`max-width: 696px`) when Visual v2 is active,
 /// or the full `history` rect untouched in Classic v1.
@@ -2175,7 +2177,8 @@ impl Bubble {
 
         let is_sticker = row.kind == "sticker";
         let bare_sticker = transparent_media(row);
-        let sticker_reply_stacked = bare_sticker && limit < V1_STICKER_STACK_BREAKPOINT;
+        let sticker_reply_stacked = bare_sticker
+            && limit < bare_media_reserve(row) + STICKER_SIDE_REPLY_MIN_W;
         let (reply_name, reply_text, reply_color, reply_thumb, reply_thumb_sticker) = if let Some(reply_id) = row.reply_to_id {
             let target = rows
                 .binary_search_by_key(&reply_id, |r| r.id)
@@ -3583,7 +3586,9 @@ impl Bubble {
                 } else {
                     inner_w
                 };
-                let reply_x = if side_sticker_reply && !row.outgoing {
+                // The media hugs the chat's edge and the quote faces the middle,
+                // whichever side the settings put these messages on.
+                let reply_x = if side_sticker_reply && self.left_aligned {
                     (rect.right() - self.pad_x - reply_width).max(inner_x)
                 } else {
                     inner_x
@@ -3649,7 +3654,7 @@ impl Bubble {
                 let media_width = self.media_width;
                 let media_x = if classic_aspect_media {
                     rect.left() + (rect.width() - media_width) * 0.5
-                } else if bare_sticker && row.outgoing {
+                } else if bare_sticker && !self.left_aligned {
                     rect.right() - media_width
                 } else {
                     inner_x
@@ -5287,14 +5292,14 @@ mod tests {
         let rows = [target, reply];
         let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
             let bubble = Bubble::measure(
-                ui, &rows, 1, 360.0, false, false, false, theme, 1.0, false, None, None,
+                ui, &rows, 1, 320.0, false, false, false, theme, 1.0, false, None, None,
             &Default::default(),
             );
             assert!(bubble.reply_thumb);
             assert!(bubble.reply_thumb_sticker);
             assert!(bubble.sticker_reply_stacked);
             assert_eq!(bubble.media, 220.0);
-            assert!(bubble.width <= 360.0);
+            assert!(bubble.width <= 320.0);
             assert_eq!(
                 bubble.reply_name.as_ref().unwrap().job.sections[0].format.color,
                 Color32::WHITE,
@@ -5364,6 +5369,39 @@ mod tests {
         for (name, quote) in names.iter().zip(&quotes) {
             assert!(quote.contains(*name), "{name:?} outside {quote:?}");
         }
+    }
+
+    #[test]
+    fn sticker_reply_faces_the_chat_middle_on_either_side() {
+        let ctx = egui::Context::default();
+        let theme = theme::DEFAULT_THEME;
+        appearance::apply_theme(&ctx, theme);
+        let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (outgoing, left) in [(false, false), (false, true), (true, false), (true, true)] {
+                let target = test_message(1, false, 11, "Ana", "Mensagem original citada");
+                let mut reply = test_message(2, outgoing, 12, "Bia", "");
+                reply.kind = "sticker".into();
+                reply.reply_to_id = Some(1);
+                let rows = [target, reply];
+                let bubble = Bubble::measure_with_alignment(
+                    ui, &rows, 1, 350.0, true, left, left, false, theme, 1.0, false, None, None,
+                    &Default::default(),
+                );
+                assert!(!bubble.sticker_reply_stacked);
+                let painted = bubble.paint(
+                    ui, Rect::from_min_size(Pos2::ZERO, vec2(480.0, 600.0)), 0.0,
+                    &rows[1], None, None, 0, 0.0, theme, AudioDisplay::default(),
+                    None, None, false, false,
+                );
+                let (quote, sticker) = (painted.reply_rect.unwrap(), painted.media_rect.unwrap());
+                if left {
+                    assert!(sticker.right() <= quote.left(), "outgoing={outgoing}");
+                } else {
+                    assert!(quote.right() <= sticker.left(), "outgoing={outgoing}");
+                }
+            }
+        });
+        result.textures_delta.clear();
     }
 
     #[test]
