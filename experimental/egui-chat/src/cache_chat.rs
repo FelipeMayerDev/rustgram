@@ -110,18 +110,63 @@ const MAX_POLL_ANSWERS: usize = 12;
 pub(crate) const APP_ID: &str = "app.rustgram.desktop";
 const DEMO_CACHE_SIZE: u64 = 428_000_000;
 
-fn hover_reply_rect(bounds: Rect, clip: Rect, has_sender: bool) -> Rect {
-    let size = vec2(78.0, 24.0);
-    let right = Rect::from_min_size(pos2(bounds.right() + 4.0, bounds.top()), size);
-    let left = Rect::from_min_size(pos2(bounds.left() - size.x - 4.0, bounds.top()), size);
-    let above = Rect::from_min_size(pos2(bounds.right() - size.x, bounds.top() - size.y - 2.0), size);
-    let below = Rect::from_min_size(pos2(bounds.right() - size.x, bounds.bottom() + 2.0), size);
-    let sides = if has_sender { [right, left] } else { [left, right] };
-    sides
-        .into_iter()
-        .chain([above, below])
-        .find(|candidate| clip.contains_rect(*candidate) && !candidate.intersects(bounds))
-        .unwrap_or(Rect::NOTHING)
+/// Height of the hover actions beside a message.
+const HOVER_ROW: f32 = 24.0;
+const HOVER_REPLY_WIDTH: f32 = 78.0;
+/// The reactions folded into one button that opens them.
+const HOVER_COMPACT_WIDTH: f32 = 28.0;
+
+/// Where a hovered message shows its reactions and its reply button, in that
+/// order. The two always stay together: in the wider margin beside the bubble,
+/// level with its top, side by side, stacked or folded, whichever fits first;
+/// then in the other margin; then below or above. Both are `NOTHING` when any
+/// place would cover a message.
+fn hover_actions_rects(bounds: Rect, clip: Rect, reactions: f32, neighbors: &[Rect]) -> (Rect, Rect) {
+    const GAP: f32 = 4.0;
+    let clear = |rect: Rect| {
+        clip.contains_rect(rect)
+            && !rect.intersects(bounds)
+            && neighbors.iter().all(|neighbor| !rect.intersects(*neighbor))
+    };
+    let line = |width: f32| vec2(width + GAP + HOVER_REPLY_WIDTH, HOVER_ROW);
+    let stack = vec2(reactions.max(HOVER_REPLY_WIDTH), HOVER_ROW * 2.0 + GAP);
+    // `left`: the group ends at the bubble's left, so the reply button does too.
+    let split = |group: Rect, size: egui::Vec2, bar: f32, left: bool| {
+        let stacked = size.y > HOVER_ROW;
+        let inner = |width: f32, y: f32, near: bool| {
+            let x = if near == left { group.right() - width } else { group.left() };
+            Rect::from_min_size(pos2(x, y), vec2(width, HOVER_ROW))
+        };
+        let bar_top = if stacked { group.bottom() - HOVER_ROW } else { group.top() };
+        (inner(bar, bar_top, stacked), inner(HOVER_REPLY_WIDTH, group.top(), true))
+    };
+    let shown = bounds.intersect(clip);
+    let left_first = bounds.left() - clip.left() >= clip.right() - bounds.right();
+    for left in [left_first, !left_first] {
+        for (size, bar) in [
+            (line(reactions), reactions),
+            (stack, reactions),
+            (line(HOVER_COMPACT_WIDTH), HOVER_COMPACT_WIDTH),
+        ] {
+            let x = if left { bounds.left() - GAP - size.x } else { bounds.right() + GAP };
+            for y in [shown.top(), shown.bottom() - size.y] {
+                let group = Rect::from_min_size(pos2(x, y), size);
+                if clear(group) {
+                    return split(group, size, bar, left);
+                }
+            }
+        }
+    }
+    let size = line(reactions);
+    let x = if left_first { bounds.right() - size.x } else { bounds.left() };
+    let x = x.min(clip.right() - size.x).max(clip.left());
+    for y in [bounds.bottom() + 2.0, bounds.top() - HOVER_ROW - 2.0] {
+        let group = Rect::from_min_size(pos2(x, y), size);
+        if clear(group) {
+            return split(group, size, reactions, left_first);
+        }
+    }
+    (Rect::NOTHING, Rect::NOTHING)
 }
 
 fn should_hide_to_tray(
@@ -12085,6 +12130,25 @@ fn keep_fresh_details(old: &[DialogRow], new: &mut [DialogRow]) {
     }
 }
 
+fn set_dialog_preview(dialog: &mut DialogRow, message: &MessageRow) {
+    dialog.last_text = chats::mask_spoilers(&message.text, &message.entities).into_owned();
+    dialog.last_date = message.date;
+    dialog.last_id = message.id;
+    dialog.last_outgoing = message.outgoing || dialog.kind == "saved";
+    dialog.details.last_album.clear();
+    // The preview prefix/media of the previous last message is stale.
+    dialog.details.last_sender = message.sender_name.clone();
+    dialog.details.last_kind =
+        if message.kind == "text" { String::new() } else { message.kind.clone() };
+    dialog.details.last_has_image = false;
+    dialog.details.last_sticker_emoji.clear();
+    dialog.details.last_file_name = if message.kind == "document" {
+        message.file_name.clone()
+    } else {
+        String::new()
+    };
+}
+
 /// Moves a chat with a new last message to the top of the unpinned ones
 /// (pinned chats keep their place).
 fn bump_dialog(dialogs: &mut Vec<DialogRow>, index: usize) {
@@ -19379,7 +19443,7 @@ impl CacheChat {
         self.who_reacted_popup = None;
         self.confirm_delete = None;
         self.scroll_to_message = None;
-        self.newer_cursor = None;
+        let detached = self.newer_cursor.take().is_some();
         self.jump_motion = None;
         self.checked_targets.clear();
         self.reply_previews.clear();
@@ -19404,10 +19468,12 @@ impl CacheChat {
         self.search_submitted = None;
         self.message_query.clear();
         self.revision += 1;
+        // An old page would leave a gap below it when the newest one merges.
         // Keep the outgoing chat's page so switching back renders it at once;
         // the SQLite page and the network refresh merge over it by id.
         if let Some(old) = previous
             && old != peer
+            && !detached
             && self.history_established
             && !self.history.is_empty()
         {
@@ -19876,11 +19942,10 @@ impl CacheChat {
             resolve_forward_names(&mut rows, &self.dialogs);
             rows.sort_by_key(|row| row.id);
             rows.dedup_by_key(|row| row.id);
-            self.newer_cursor = if centered && newer >= PAGE_SIZE / 2 {
-                rows.last().map(|row| row.id)
-            } else {
-                None
-            };
+            // A short page is not proof of the end: rows may have been dropped.
+            let latest = self.latest_known_id();
+            self.newer_cursor = rows.last().map(|row| row.id)
+                .filter(|last| (centered && newer >= PAGE_SIZE / 2) || *last < latest);
             // A checked target may have existed only in the discarded page.
             // Keep reusable previews, but let visible replies fetch missing ones.
             let referenced: HashSet<_> = rows.iter().filter_map(|row| row.reply_to_id).collect();
@@ -21219,22 +21284,7 @@ impl CacheChat {
             return;
         };
         let dialog = &mut self.dialogs[index];
-        dialog.last_text = chats::mask_spoilers(&message.text, &message.entities).into_owned();
-        dialog.last_date = message.date;
-        dialog.last_id = message.id;
-        dialog.last_outgoing = message.outgoing || dialog.kind == "saved";
-        dialog.details.last_album.clear();
-        // The preview prefix/media of the previous last message is stale.
-        dialog.details.last_sender = message.sender_name.clone();
-        dialog.details.last_kind =
-            if message.kind == "text" { String::new() } else { message.kind.clone() };
-        dialog.details.last_has_image = false;
-        dialog.details.last_sticker_emoji.clear();
-        dialog.details.last_file_name = if message.kind == "document" {
-            message.file_name.clone()
-        } else {
-            String::new()
-        };
+        set_dialog_preview(dialog, message);
         if self.peer != Some(peer_id)
             && !message.outgoing
             && dialog.read_inbox.is_none_or(|read| message.id > read)
@@ -22556,11 +22606,9 @@ impl CacheChat {
                             self.apply_jump_page(rows, window, ctx);
                         }
                         Ok(mut rows) if matches!(window, PageWindow::Newer(_)) => {
-                            self.newer_cursor = if rows.len() >= PAGE_SIZE {
-                                rows.iter().map(|r| r.id).max()
-                            } else {
-                                None
-                            };
+                            let latest = self.latest_known_id();
+                            self.newer_cursor = rows.iter().map(|r| r.id).max()
+                                .filter(|last| rows.len() >= PAGE_SIZE || *last < latest);
                             resolve_forward_names(&mut rows, &self.dialogs);
                             if merge_cached_rows(&mut self.history, rows) {
                                 self.layout.clear();
@@ -24402,7 +24450,13 @@ impl CacheChat {
                         .history_latest_id
                         .is_none_or(|latest_id| message_id > latest_id)
                     && !self.new_message_ids.contains(&message_id);
+                // Our own bubble is already on screen: only its status changes.
+                let on_screen = self.history.iter().any(|row| {
+                    (row.id == message_id && row.send_state.is_sent())
+                        || (message.outgoing && row.send_state == chats::SendState::Pending)
+                });
                 if self.peer == Some(peer_id)
+                    && !on_screen
                     && self.history_established
                     && self
                         .history_latest_id
@@ -24475,12 +24529,42 @@ impl CacheChat {
                 let applies = |peer| peer_id.map_or(!channel_peer(peer), |p| p == peer);
                 let removed: HashSet<_> = ids.iter().copied().collect();
                 let keep = |&(peer, id): &MediaKey| !applies(peer) || !removed.contains(&id);
+                for rows in self.page_stashes.values_mut() {
+                    rows.retain(|row| keep(&(row.peer_id, row.id)));
+                }
+                // The message before the deleted one becomes the preview.
+                let mut unknown = false;
                 for dialog in &mut self.dialogs {
-                    if !keep(&(dialog.id, dialog.last_id)) {
+                    if keep(&(dialog.id, dialog.last_id)) {
+                        continue;
+                    }
+                    let rows = if self.peer == Some(dialog.id) && self.active_topic.is_none() {
+                        Some(&self.history).filter(|_| self.newer_cursor.is_none())
+                    } else {
+                        self.page_stashes.get(&dialog.id)
+                    };
+                    let previous = rows.and_then(|rows| {
+                        rows.iter().rev().find(|row| {
+                            row.send_state.is_sent() && keep(&(row.peer_id, row.id))
+                        })
+                    });
+                    if let Some(message) = previous {
+                        set_dialog_preview(dialog, message);
+                    } else {
+                        unknown = true;
                         dialog.last_text.clear();
                         dialog.last_id = 0;
                         dialog.last_outgoing = false;
+                        dialog.details.last_kind.clear();
+                        dialog.details.last_album.clear();
+                        dialog.details.last_sender.clear();
+                        dialog.details.last_file_name.clear();
+                        dialog.details.last_sticker_emoji.clear();
+                        dialog.details.last_has_image = false;
                     }
+                }
+                if unknown && self.live && self.connected {
+                    let _ = self.request.send(Request::Dialogs);
                 }
                 self.pictures.entries.retain(|key, _| keep(key));
                 self.pictures.stripped.retain(|key, _| keep(key));
@@ -24507,6 +24591,9 @@ impl CacheChat {
                     self.selection_drag = None;
                     self.history.retain(|row| keep(&(row.peer_id, row.id)));
                     self.layout.clear();
+                    if self.newer_cursor.is_none() && self.pending_jump.is_none() {
+                        self.history_latest_id = last_sent_id(&self.history);
+                    }
                 }
             }
             UiEvent::ReadOutbox { peer_id, max_id } => {
@@ -39914,14 +40001,38 @@ impl CacheChat {
         }
     }
 
+    /// Newest message id this chat is known to have, loaded or not.
+    fn latest_known_id(&self) -> i32 {
+        let listed = self.dialogs.iter()
+            .find(|row| Some(row.id) == self.peer && self.active_topic.is_none())
+            .map_or(0, |row| row.last_id);
+        self.history_latest_id.unwrap_or(0).max(listed)
+    }
+
     fn go_to_latest(&mut self, ctx: &egui::Context) {
         if self.newer_cursor.is_some()
-            && let Some(dialog) = self.dialogs.iter().find(|d| Some(d.id) == self.peer && d.last_id > 0)
+            || last_sent_id(&self.history).unwrap_or(0) < self.latest_known_id()
         {
-            self.navigate_to_message(dialog.id, dialog.last_id, ctx);
-        } else {
-            self.force_latest = true;
+            // The loaded page is an old one. Ask for the newest page instead of
+            // jumping to a last id, which may have been deleted.
+            self.revision += 1;
+            self.page(None);
+            if self.pending {
+                self.newer_cursor = None;
+                self.pending_jump = None;
+                self.scroll_to_message = None;
+                self.reading_return = None;
+                self.history.retain(|row| !row.send_state.is_sent());
+                self.history_established = false;
+                self.history_latest_id = None;
+                self.layout.clear();
+                self.offsets.truncate(1);
+                self.prepend = 0;
+                self.previous_top = 0.0;
+                self.at_bottom = true;
+            }
         }
+        self.force_latest = true;
         self.new_message_count = 0;
         self.new_message_ids.clear();
         ctx.request_repaint();
@@ -43772,6 +43883,14 @@ impl CacheChat {
                 .filter(|p| clip.contains(*p) && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()));
             let delay = Duration::from_millis(800);
             let bar_width = emojis.len() as f32 * 24.0;
+            let actions_for = |index: usize, bounds: Rect| {
+                let neighbors: Vec<Rect> = interaction_targets
+                    .iter()
+                    .filter(|(other, _, _)| *other != index)
+                    .map(|(_, other, _)| other.bounds)
+                    .collect();
+                hover_actions_rects(bounds, clip, bar_width, &neighbors)
+            };
             let mut overlay = None;
             let expanded = interaction_targets.iter().find_map(|(index, _, _)| {
                 let row = &self.history[*index];
@@ -43782,21 +43901,7 @@ impl CacheChat {
             if let Some((index, key, _)) = expanded {
                 let bounds = interaction_targets.iter().find(|(i, _, _)| *i == index)
                     .map(|(_, output, _)| output.bounds).unwrap_or(Rect::NOTHING);
-                let row = &self.history[index];
-                let mut chip = hover_reply_rect(bounds, clip, !row.sender_name.is_empty());
-                if chip.is_positive()
-                    && interaction_targets.iter().any(|(other_index, other, _)| {
-                        *other_index != index && chip.intersects(other.bounds)
-                    })
-                {
-                    chip = Rect::NOTHING;
-                }
-                let neighbors = interaction_targets.iter()
-                    .filter(|(other, _, _)| *other != index)
-                    .map(|(_, other, _)| other.bounds)
-                    .chain(std::iter::once(bounds))
-                    .chain(chip.is_positive().then_some(chip));
-                let bar = quick_reaction_bar_rect(bounds, clip, bar_width, neighbors);
+                let (bar, chip) = actions_for(index, bounds);
                 let started = self.hover_overlay_since.filter(|(k, _)| *k == key)
                     .map_or_else(Instant::now, |(_, at)| at);
                 overlay = Some((index, key, bar, chip, started));
@@ -43809,26 +43914,11 @@ impl CacheChat {
                     let bounds = output.bounds;
                     let since = self.hover_overlay_since.filter(|(k, _)| *k == key);
                     if since.is_none() && !bounds.contains(pos) { continue; }
-                    let mut chip = hover_reply_rect(bounds, clip, !row.sender_name.is_empty());
-                    if chip.is_positive() && interaction_targets.iter().any(|(other_index, other, _)| {
-                        *other_index != *index && chip.intersects(other.bounds)
-                    }) {
-                        chip = Rect::NOTHING;
-                    }
-                    let neighbors = interaction_targets.iter()
-                        .filter(|(other, _, _)| *other != *index)
-                        .map(|(_, other, _)| other.bounds)
-                        .chain(std::iter::once(bounds))
-                        .chain(chip.is_positive().then_some(chip));
-                    let bar = quick_reaction_bar_rect(bounds, clip, bar_width, neighbors);
-                    let bridge = Rect::from_two_pos(
-                        pos2(bar.left(), bar.bottom()),
-                        pos2(bar.right(), bounds.top()),
-                    );
+                    let (bar, chip) = actions_for(*index, bounds);
+                    // The margin covers the gaps, so the pointer can get there.
                     let keep = since.is_some_and(|(_, at)| at.elapsed() >= delay)
-                        && (bar.is_positive() && bar.expand(3.0).contains(pos)
-                            || chip.is_positive() && chip.expand(4.0).contains(pos)
-                            || (bar.is_positive() && bar.bottom() <= bounds.top() && bridge.contains(pos)));
+                        && bar.is_positive()
+                        && bar.union(chip).expand(4.0).contains(pos);
                     if keep || bounds.contains(pos) {
                         overlay = Some((*index, key, bar, chip, since.map_or_else(Instant::now, |(_, at)| at)));
                         if keep { break; }
@@ -44706,6 +44796,8 @@ impl CacheChat {
                     if fade < 1.0 {
                         ui.ctx().request_repaint();
                     }
+                    // The menu color alone is lost on a dark wallpaper.
+                    let outline = egui::Stroke::new(1.0, colors.border.gamma_multiply(fade));
                     if chip_rect.is_positive() {
                         let chip = ui.interact(
                             chip_rect,
@@ -44718,7 +44810,7 @@ impl CacheChat {
                             colors.menu_bg
                         };
                         ui.painter()
-                            .rect_filled(chip_rect, 11, chip_fill.gamma_multiply(fade));
+                            .rect(chip_rect, 12, chip_fill.gamma_multiply(fade), outline, egui::StrokeKind::Inside);
                         ui.painter().text(
                             chip_rect.center(),
                             Align2::CENTER_CENTER,
@@ -44744,7 +44836,7 @@ impl CacheChat {
                             ui.scope_id().with((key, "hover-react-more")),
                             egui::Sense::click(),
                         );
-                        ui.painter().rect_filled(bar_rect, 12, colors.menu_bg.gamma_multiply(fade));
+                        ui.painter().rect(bar_rect, 12, colors.menu_bg.gamma_multiply(fade), outline, egui::StrokeKind::Inside);
                         ui.painter().text(
                             bar_rect.center(),
                             Align2::CENTER_CENTER,
@@ -44773,7 +44865,7 @@ impl CacheChat {
                             });
                     } else if bar_rect.is_positive() {
                         ui.painter()
-                            .rect_filled(bar_rect, 15, colors.menu_bg.gamma_multiply(fade));
+                            .rect(bar_rect, 12, colors.menu_bg.gamma_multiply(fade), outline, egui::StrokeKind::Inside);
                         for (emoji_index, emoji) in emojis.iter().enumerate() {
                             let cell = Rect::from_min_size(
                                 pos2(
@@ -44996,6 +45088,8 @@ impl CacheChat {
         self.at_bottom = self.newer_cursor.is_none() && self.jump_motion.is_none()
             && top >= max_scroll - 1.0;
         if let Some(cursor) = self.newer_cursor
+            // Topics have no newer pages; the button reloads the last one.
+            && self.active_topic.is_none()
             && !self.pending && self.jump_motion.is_none() && top >= max_scroll - 200.0
             && (self.error.is_none() || intentional_history_scroll)
         {
@@ -45027,42 +45121,6 @@ impl CacheChat {
                 }
             }
         }
-    }
-}
-
-fn quick_reaction_bar_rect(
-    bounds: Rect,
-    clip: Rect,
-    width: f32,
-    neighbors: impl IntoIterator<Item = Rect>,
-) -> Rect {
-    let left = (bounds.right().min(clip.right()) - width).max(clip.left());
-    let below = Rect::from_min_size(pos2(left, bounds.bottom() + 2.0), vec2(width, 24.0));
-    let above = Rect::from_min_size(pos2(left, bounds.top() - 26.0), vec2(width, 24.0));
-    let neighbors: Vec<_> = neighbors.into_iter().chain(std::iter::once(bounds)).collect();
-    let clear = |candidate: Rect| {
-        candidate.top() >= clip.top()
-            && candidate.bottom() <= clip.bottom()
-            && neighbors.iter().all(|neighbor| !candidate.intersects(*neighbor))
-    };
-    if clear(below) {
-        below
-    } else if clear(above) {
-        above
-    } else {
-        // Dense history: reserve only a compact trigger in a free side margin.
-        // Its popup expands on click, so the resting control never covers text.
-        for side_width in [width, 28.0] {
-            for y in [bounds.top(), bounds.center().y - 12.0, bounds.bottom() - 24.0] {
-                for x in [bounds.right() + 2.0, bounds.left() - side_width - 2.0] {
-                    let side = Rect::from_min_size(pos2(x, y), vec2(side_width, 24.0));
-                    if clip.contains_rect(side) && clear(side) {
-                        return side;
-                    }
-                }
-            }
-        }
-        Rect::NOTHING
     }
 }
 
@@ -48065,7 +48123,7 @@ fn viewer_info_rows(
 mod tests {
     use super::{
         CacheChat, Request, Update, VoiceDraft, VoiceState, VoiceGesture, voice_mic_rect_id,
-        hover_reply_rect,
+        hover_actions_rects,
         set_pending_audio, should_hide_to_tray, take_pending_audio,
         AttachmentOptions, attachment_group_default,
         composer_key_modifiers, group_typing_status,
@@ -50114,6 +50172,91 @@ mod tests {
         app.return_to_reading_point(&ctx);
         assert_eq!(app.pending_jump, Some(source));
         assert_eq!(app.history[2].id, 23);
+    }
+
+    #[test]
+    fn latest_button_reloads_the_newest_page_after_a_jump() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (sender, _receiver) = super::page_request_channel();
+        app.page_requests = Some(sender);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.updates = rx;
+        let peer = app.peer.unwrap();
+        let page = |window, revision, before, ids: std::ops::RangeInclusive<i32>| super::Update::Page {
+            window, peer, revision, before,
+            rows: Ok(ids.map(|i| super::fixture_message(peer, i, "texto", i64::from(i))).collect()),
+        };
+        app.history = vec![super::fixture_message(peer, 5000, "última", 100)];
+        app.history_latest_id = Some(5000);
+        app.navigate_to_message(peer, 20, &ctx);
+        // Shorter than half a page, but the chat goes on after it.
+        tx.send(page(super::PageWindow::Around(20), app.revision, Some(21), 1..=30)).unwrap();
+        app.receive(&ctx);
+        assert_eq!(app.newer_cursor, Some(30));
+        // The last message was deleted, so there is no id to jump to.
+        for dialog in &mut app.dialogs { dialog.last_id = 0; }
+        app.go_to_latest(&ctx);
+        assert!(app.newer_cursor.is_none() && app.pending_jump.is_none() && app.history.is_empty());
+        tx.send(page(super::PageWindow::Older, app.revision, None, 4920..=4999)).unwrap();
+        app.receive(&ctx);
+        assert_eq!(app.history.last().unwrap().id, 4999);
+        assert!(app.force_latest && app.at_bottom);
+    }
+
+    #[test]
+    fn confirming_a_sent_message_does_not_replay_its_entry() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let peer = app.peer.unwrap();
+        app.active_topic = None;
+        app.newer_cursor = None;
+        app.history_established = true;
+        app.history_latest_id = Some(10);
+        let mut sent = super::fixture_message(peer, 12, "oi", 200);
+        sent.outgoing = true;
+        let mut pending = sent.clone();
+        pending.id = 11;
+        pending.send_state = super::chats::SendState::Pending;
+        let event = |message: &super::MessageRow| UiEvent::Message {
+            message: message.clone(),
+            peer: super::online::PeerSummary {
+                kind: "user".into(),
+                is_group: false,
+                title: String::new(),
+                photo_id: None,
+                verified: false,
+            },
+        };
+        // The update lands before the answer to the send, then after it.
+        for shown in [pending, sent.clone()] {
+            app.history = vec![super::fixture_message(peer, 10, "antes", 100), shown];
+            app.event(event(&sent));
+            assert!(app.entry_anim.is_empty());
+        }
+        app.event(event(&super::fixture_message(peer, 13, "nova", 300)));
+        assert!(app.entry_anim.contains_key(&(peer, 13)));
+    }
+
+    #[test]
+    fn deleting_the_last_message_restores_the_previous_preview() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let peer = app.peer.unwrap();
+        app.active_topic = None;
+        app.newer_cursor = None;
+        let mut voice = super::fixture_message(peer, 11, "", 200);
+        voice.kind = "voice".into();
+        app.history = vec![super::fixture_message(peer, 10, "antes", 100), voice.clone()];
+        let index = app.dialogs.iter().position(|row| row.id == peer).unwrap();
+        super::set_dialog_preview(&mut app.dialogs[index], &voice);
+        assert_eq!(app.dialogs[index].details.last_kind, "voice");
+        app.event(UiEvent::Deleted { peer_id: Some(peer), ids: vec![11] });
+        let dialog = &app.dialogs[index];
+        assert_eq!((dialog.last_id, dialog.last_text.as_str()), (10, "antes"));
+        assert!(dialog.details.last_kind.is_empty());
+        app.event(UiEvent::Deleted { peer_id: Some(peer), ids: vec![10] });
+        assert_eq!(app.dialogs[index].last_id, 0);
     }
 
     #[test]
@@ -53922,17 +54065,51 @@ mod tests {
     }
 
     #[test]
-    fn group_hover_reply_chip_stays_clear_of_sender_header() {
-        let clip = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
-        let bounds = Rect::from_min_size(pos2(180.0, 240.0), vec2(420.0, 92.0));
-        let chip = hover_reply_rect(bounds, clip, true);
-
-        assert!(chip.right() <= clip.right());
-        assert!(clip.contains_rect(chip));
-        assert!(
-            !chip.intersects(bounds),
-            "reply chip overlaps sender header area: {chip:?} vs {bounds:?}"
-        );
+    fn hover_actions_stay_together_beside_the_message() {
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(700.0, 600.0));
+        let check = |bounds: Rect, neighbors: &[Rect]| {
+            let (bar, chip) = hover_actions_rects(bounds, clip, 144.0, neighbors);
+            for rect in [bar, chip] {
+                assert!(clip.contains_rect(rect) && !rect.intersects(bounds), "{rect:?}");
+                assert!(neighbors.iter().all(|other| !rect.intersects(*other)), "{rect:?}");
+            }
+            assert!(!bar.intersects(chip) && bar.expand(5.0).intersects(chip), "{bar:?} {chip:?}");
+            (bar, chip)
+        };
+        // Room for everything in one line, the reply button next to the bubble.
+        let incoming = Rect::from_min_size(pos2(50.0, 100.0), vec2(200.0, 40.0));
+        let (bar, chip) = check(incoming, &[]);
+        assert_eq!((chip.left(), chip.top(), bar.top()), (254.0, 100.0, 100.0));
+        assert!(bar.left() > chip.right());
+        let outgoing = Rect::from_min_size(pos2(450.0, 100.0), vec2(240.0, 40.0));
+        let (bar, chip) = check(outgoing, &[]);
+        assert!(chip.right() == 446.0 && bar.right() < chip.left());
+        // A wide video with a narrow margin at each side, neighbors around it:
+        // both used to go to opposite sides.
+        let video = Rect::from_min_size(pos2(174.0, 100.0), vec2(400.0, 230.0));
+        let around = [
+            Rect::from_min_size(pos2(0.0, 50.0), vec2(700.0, 48.0)),
+            Rect::from_min_size(pos2(0.0, 332.0), vec2(700.0, 48.0)),
+        ];
+        let (bar, chip) = check(video, &around);
+        assert!(bar.right() == 170.0 && chip.right() == 170.0 && chip.top() == 100.0 && bar.width() == 144.0);
+        // Scrolled partly out, they follow the visible part.
+        let (_, chip) = check(video.translate(vec2(0.0, -200.0)), &[]);
+        assert_eq!(chip.top(), 0.0);
+        // A single line between wide neighbors only has room for the folded ones.
+        let low = Rect::from_min_size(pos2(174.0, 100.0), vec2(400.0, 30.0));
+        let (bar, _) = check(low, &[around[0], Rect::from_min_size(pos2(0.0, 132.0), vec2(700.0, 48.0))]);
+        assert_eq!(bar.width(), 28.0);
+        // No margins: below the message.
+        let wide = Rect::from_min_size(pos2(10.0, 100.0), vec2(680.0, 60.0));
+        let (bar, _) = check(wide, &[]);
+        assert!(bar.top() > wide.bottom());
+        // Nowhere to go: nothing covers the text.
+        let (bar, chip) = hover_actions_rects(wide, clip, 144.0, &[
+            Rect::from_min_size(pos2(0.0, 50.0), vec2(700.0, 48.0)),
+            Rect::from_min_size(pos2(0.0, 162.0), vec2(700.0, 48.0)),
+        ]);
+        assert!(!bar.is_positive() && !chip.is_positive());
     }
 
     #[test]
@@ -53965,49 +54142,6 @@ mod tests {
             }).collect();
             assert_eq!(sent, vec![(key, "👍".to_owned())], "v2={v2}");
         }
-    }
-
-    #[test]
-    fn quick_reaction_bar_moves_above_when_next_message_title_is_below() {
-        let clip = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
-        let hovered = Rect::from_min_size(pos2(40.0, 80.0), vec2(240.0, 70.0));
-        let next_message = Rect::from_min_size(pos2(40.0, 175.0), vec2(220.0, 80.0));
-
-        let bar = quick_reaction_bar_rect(hovered, clip, 144.0, [next_message]);
-
-        assert!(bar.bottom() <= hovered.top());
-        assert!(!bar.intersects(next_message));
-
-        let previous = Rect::from_min_size(pos2(40.0, 20.0), vec2(240.0, 58.0));
-        let dense = quick_reaction_bar_rect(hovered, clip, 144.0, [previous, next_message]);
-        assert!(!dense.intersects(previous) && !dense.intersects(next_message));
-        assert!(!dense.intersects(hovered), "dense fallback must preserve message content");
-        assert!(clip.contains_rect(dense));
-    }
-
-    #[test]
-    fn dense_hover_actions_use_only_free_margin_or_disappear_when_narrow() {
-        let clip = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 220.0));
-        let hovered = Rect::from_min_size(pos2(100.0, 70.0), vec2(290.0, 70.0));
-        // Rows above and below remove the vertical landing areas. The right
-        // margin only fits the compact trigger, which remains outside all text.
-        let neighbors = [
-            Rect::from_min_size(pos2(0.0, 20.0), vec2(420.0, 45.0)),
-            Rect::from_min_size(pos2(0.0, 150.0), vec2(420.0, 60.0)),
-        ];
-        let compact = quick_reaction_bar_rect(hovered, clip, 144.0, neighbors);
-        assert_eq!(compact.width(), 28.0);
-        assert!(!compact.intersects(hovered));
-        assert!(neighbors.iter().all(|row| !compact.intersects(*row)));
-        assert!(clip.contains_rect(compact));
-
-        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 220.0));
-        let narrow_bubble = Rect::from_min_size(pos2(20.0, 70.0), vec2(280.0, 70.0));
-        let no_margin = quick_reaction_bar_rect(narrow_bubble, narrow, 144.0, [
-            Rect::from_min_size(pos2(0.0, 20.0), vec2(300.0, 45.0)),
-            Rect::from_min_size(pos2(0.0, 150.0), vec2(300.0, 60.0)),
-        ]);
-        assert!(!no_margin.is_positive(), "never fall back over a bubble's text");
     }
 
     /// Drives the whole conversation (classic or V2) with simulated input and

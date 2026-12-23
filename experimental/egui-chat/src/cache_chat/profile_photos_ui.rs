@@ -169,6 +169,10 @@ impl CacheChat {
             let picture = image::DynamicImage::ImageRgb8(drawn(seed, width, height)).into_rgba8();
             ctx.load_texture("fixture", crate::color_image(picture), TextureOptions::LINEAR)
         };
+        // Hover actions only show while connected.
+        if has("--fixture-hover-actions") {
+            self.connected = true;
+        }
         if has("--fixture-photo-crop") {
             self.open_photo_crop(ctx, drawn(1, 1200, 800));
         }
