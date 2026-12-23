@@ -122,6 +122,9 @@ impl SqliteSession {
              DELETE FROM channel_state;
              DELETE FROM dialogs;
              DELETE FROM messages;
+             DELETE FROM deleted_messages;
+             DELETE FROM expiring_messages;
+             DELETE FROM last_activity;
              COMMIT;",
         )?;
         // Rewrites the file and empties the WAL: deleted chats and keys must

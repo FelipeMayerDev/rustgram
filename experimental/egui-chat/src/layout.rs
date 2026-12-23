@@ -340,6 +340,15 @@ pub struct Preferences {
     pub include_muted_chats: bool,
     pub mute_all: bool,
     pub autostart: bool,
+    /// Send no automatic read receipts.
+    #[serde(default)]
+    pub ghost_mode: bool,
+    /// Keep a local copy of messages other people delete.
+    #[serde(default)]
+    pub keep_deleted_messages: bool,
+    /// Estimate when people who hide their last seen time were active.
+    #[serde(default)]
+    pub estimate_activity: bool,
     pub shortcut_bindings: BTreeMap<
         crate::shortcuts::ShortcutAction,
         crate::shortcuts::ShortcutBinding,
@@ -392,6 +401,9 @@ impl Default for Preferences {
             include_muted_chats: false,
             mute_all: false,
             autostart: false,
+            ghost_mode: false,
+            keep_deleted_messages: false,
+            estimate_activity: false,
             shortcut_bindings: BTreeMap::new(),
             auto_lock_duration: AutoLockDuration::Never,
             auto_download: AutoDownloadSettings::default(),

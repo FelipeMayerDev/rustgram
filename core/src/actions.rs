@@ -112,6 +112,9 @@ pub async fn delete_chat(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
 /// Tells the other side the user is typing, as official clients do. Telegram
 /// shows it for about six seconds; the window repeats it while typing.
 pub async fn set_typing(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
+    if crate::chats::ghost_mode() {
+        return Ok(());
+    }
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     let request = tl::functions::messages::SetTyping {
@@ -3289,6 +3292,9 @@ pub async fn stories_items(
 
 /// Mark a peer's stories as read up to `max_id`.
 pub async fn stories_read(tg: &Telegram, peer: i64, max_id: i32) -> Result<(), UiError> {
+    if crate::chats::ghost_mode() {
+        return Ok(());
+    }
     let handles = tg.handles().await?;
     let peer_ref = resolve_peer(&handles, peer).await?;
     let request = tl::functions::stories::ReadStories {
@@ -3550,6 +3556,7 @@ mod global_search_filter_tests {
                 special_media: None,
                 outgoing: false,
                 protected: false,
+                expires: false,
                 edited: false,
                 send_state: Default::default(),
                 image_w: 0,

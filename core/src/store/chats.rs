@@ -3,6 +3,9 @@
 //! The cache exists so a chat opens instantly; Telegram stays the source of
 //! truth. Whatever the server no longer returns is removed here as well.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -144,13 +147,21 @@ pub enum SendState {
     Pending,
     /// Refused by the session: draw the failed mark.
     Failed,
+    /// Gone from the server; only the copy kept on this device is left, so
+    /// no request may use its ID.
+    Deleted,
 }
 
 impl SendState {
-    /// The message has no row in the server cache yet, so the front end owns
-    /// it until it is acknowledged or retried.
+    /// The server has no such message: not acknowledged yet, or deleted.
     pub fn is_transient(self) -> bool {
         self != Self::Sent
+    }
+
+    /// An optimistic bubble under a made-up ID, which the front end owns
+    /// until it is acknowledged or retried.
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::Pending | Self::Failed)
     }
 
     /// Serialization skip for acknowledged rows, which stay byte-identical.
@@ -194,6 +205,10 @@ pub struct MessageRow {
     /// schema; restored rows default to false until fresh history arrives.
     #[serde(default, skip_serializing_if = "is_false")]
     pub protected: bool,
+    /// Telegram removes this message (or its media) by itself after a while.
+    /// No copy of it is ever kept, see [`archive_deleted`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub expires: bool,
     pub edited: bool,
     /// Send acknowledgement, set by the front end while a send is in flight.
     #[serde(skip_serializing_if = "SendState::is_sent")]
@@ -506,6 +521,94 @@ pub const SCHEMA: &str = "
         forward_id INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (peer_id, id)) WITHOUT ROWID;";
 
+/// Tables of the two opt-in local records. Unlike the caches above, nothing
+/// can bring these rows back, so a layout change must migrate them. They are
+/// separate tables because older builds share the database and insert into
+/// `messages` by position.
+///
+/// `deleted_messages` repeats the columns of `messages`, in the same order.
+/// Messages cached before `expiring_messages` existed may be self-deleting
+/// ones, so all of them count as such until they are fetched again.
+pub const LOCAL_SCHEMA: &str = "
+    CREATE TABLE deleted_messages (
+        peer_id INTEGER NOT NULL,
+        id INTEGER NOT NULL,
+        sender_id INTEGER,
+        sender_name TEXT NOT NULL,
+        date INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        outgoing INTEGER NOT NULL,
+        edited INTEGER NOT NULL,
+        image_w INTEGER NOT NULL,
+        image_h INTEGER NOT NULL,
+        file_name TEXT NOT NULL,
+        file_size INTEGER NOT NULL,
+        playable INTEGER NOT NULL,
+        grouped_id TEXT,
+        reactions TEXT NOT NULL,
+        reply_to_id INTEGER,
+        entities TEXT NOT NULL,
+        web TEXT,
+        duration INTEGER NOT NULL,
+        comments INTEGER NOT NULL,
+        protected INTEGER NOT NULL DEFAULT 1,
+        forward_from TEXT NOT NULL DEFAULT '',
+        forward_id INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (peer_id, id)) WITHOUT ROWID;
+    CREATE TABLE expiring_messages (
+        peer_id INTEGER NOT NULL,
+        id INTEGER NOT NULL,
+        PRIMARY KEY (peer_id, id)) WITHOUT ROWID;
+    INSERT INTO expiring_messages SELECT peer_id, id FROM messages;
+    CREATE TABLE last_activity (
+        user_id INTEGER PRIMARY KEY,
+        at INTEGER NOT NULL);";
+
+static KEEP_DELETED: AtomicBool = AtomicBool::new(false);
+static TRACK_ACTIVITY: AtomicBool = AtomicBool::new(false);
+
+/// Turns the opt-in local records on or off for this process. Rows already
+/// stored stay until [`forget_deleted_messages`] / [`forget_activity`].
+pub fn set_local_records(keep_deleted: bool, track_activity: bool) {
+    KEEP_DELETED.store(keep_deleted, Ordering::Relaxed);
+    TRACK_ACTIVITY.store(track_activity, Ordering::Relaxed);
+}
+
+pub fn tracks_activity() -> bool {
+    TRACK_ACTIVITY.load(Ordering::Relaxed)
+}
+
+pub fn forget_deleted_messages(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM deleted_messages", []).map(drop)
+}
+
+pub fn forget_activity(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM last_activity", []).map(drop)
+}
+
+/// Remembers that a user did something at `at`; older times change nothing.
+pub fn record_activity(conn: &Connection, user_id: i64, at: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO last_activity VALUES (?1, ?2)
+         ON CONFLICT (user_id) DO UPDATE SET at = MAX(at, excluded.at)",
+        params![user_id, at],
+    )
+    .map(drop)
+}
+
+/// The latest sign of activity known for a user, including their newest
+/// cached message in the private chat. 0 when there is none.
+pub fn last_activity(conn: &Connection, user_id: i64) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT MAX(
+            COALESCE((SELECT at FROM last_activity WHERE user_id = ?1), 0),
+            COALESCE((SELECT MAX(date) FROM messages WHERE peer_id = ?1 AND outgoing = 0 AND kind <> 'service'), 0))",
+        [user_id],
+        |row| row.get(0),
+    )
+}
+
 /// Stores one page of the dialog list. `start` is the position of the first
 /// row. A page only vouches for the chats it names: every other cached chat
 /// moves below it instead of being dropped. Chats that really left the list
@@ -604,7 +707,9 @@ pub fn set_pinned(conn: &Connection, peer_id: i64, pinned: bool) -> rusqlite::Re
 /// cleared or deleted).
 pub fn forget_chat(conn: &mut Connection, peer_id: i64) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM messages WHERE peer_id = ?1", [peer_id])?;
+    for table in ["messages", "deleted_messages", "expiring_messages"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE peer_id = ?1"), [peer_id])?;
+    }
     tx.execute("DELETE FROM dialogs WHERE peer_id = ?1", [peer_id])?;
     tx.commit()
 }
@@ -818,7 +923,14 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
             "INSERT OR REPLACE INTO messages
              VALUES (?1, ?2, ?3, enc(?4), ?5, enc(?6), ?7, ?8, ?9, ?10, ?11, enc(?12), ?13, ?14, ?15, ?16, ?17, enc(?18), enc(?19), ?20, ?21, ?22, enc(?23), ?24)",
         )?;
+        // The server has it, so a kept copy marked as deleted is wrong.
+        let mut restore = tx.prepare("DELETE FROM deleted_messages WHERE peer_id = ?1 AND id = ?2")?;
+        let mut expiring = tx.prepare("INSERT OR IGNORE INTO expiring_messages VALUES (?1, ?2)")?;
+        let mut lasting = tx.prepare("DELETE FROM expiring_messages WHERE peer_id = ?1 AND id = ?2")?;
         for row in rows {
+            restore.execute(params![row.peer_id, row.id])?;
+            let mark = if row.expires { &mut expiring } else { &mut lasting };
+            mark.execute(params![row.peer_id, row.id])?;
             stmt.execute(params![
                 row.peer_id,
                 row.id,
@@ -854,7 +966,8 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
 /// fetched from Telegram (`rows`, newest first, at most `limit` of them).
 ///
 /// Cached messages inside the span the page covers that the server did not
-/// return were deleted remotely, so they are deleted here too.
+/// return were deleted remotely, so they are deleted here too (and copied to
+/// `deleted_messages` first when the user asked to keep them).
 pub fn sync_history_page(
     conn: &mut Connection,
     peer_id: i64,
@@ -863,13 +976,19 @@ pub fn sync_history_page(
     rows: &[MessageRow],
 ) -> rusqlite::Result<()> {
     let upper = before_id.unwrap_or(i32::MAX);
-    // A short page means the server has nothing older: the span reaches the
-    // start of the chat. A full page only vouches for IDs down to its oldest.
-    let lower = if rows.len() < limit {
-        0
-    } else {
-        rows.iter().map(|row| row.id).min().unwrap_or(0)
-    };
+    let lower = page_floor(rows, limit);
+    // An empty page means the whole history was cleared, not single messages.
+    if KEEP_DELETED.load(Ordering::Relaxed) && !rows.is_empty() {
+        let fresh: HashSet<i32> = rows.iter().map(|row| row.id).collect();
+        // A message that arrived while the page was loading is not in it.
+        let settled = unix_now() - 60;
+        let missing: Vec<i32> = conn
+            .prepare("SELECT id FROM messages WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND date < ?4")?
+            .query_map(params![peer_id, lower, upper, settled], |row| row.get::<_, i32>(0))?
+            .filter(|id| !matches!(id, Ok(id) if fresh.contains(id)))
+            .collect::<rusqlite::Result<_>>()?;
+        archive_deleted(conn, Some(peer_id), &missing)?;
+    }
     conn.execute(
         "DELETE FROM messages WHERE peer_id = ?1 AND id >= ?2 AND id < ?3",
         params![peer_id, lower, upper],
@@ -877,14 +996,90 @@ pub fn sync_history_page(
     save_messages(conn, rows)
 }
 
+/// Lowest ID a history page vouches for. A short page means the server has
+/// nothing older: the span reaches the start of the chat. A full page only
+/// vouches for IDs down to its oldest.
+pub fn page_floor(rows: &[MessageRow], limit: usize) -> i32 {
+    if rows.len() < limit {
+        0
+    } else {
+        rows.iter().map(|row| row.id).min().unwrap_or(0)
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+/// The SQL condition and its second parameter (the first is the message ID)
+/// for a deletion in one chat, or one that arrived without a chat.
+fn deletion_scope(peer_id: Option<i64>) -> (&'static str, i64) {
+    match peer_id {
+        Some(peer_id) => ("id = ?1 AND peer_id = ?2", peer_id),
+        None => ("id = ?1 AND peer_id > ?2", CHANNEL_ID_CEILING),
+    }
+}
+
+/// Copies cached messages to `deleted_messages`. Self-deleting messages and
+/// service lines are left out. Returns the IDs that were kept.
+fn archive_deleted(conn: &Connection, peer_id: Option<i64>, ids: &[i32]) -> rusqlite::Result<Vec<i32>> {
+    let (scope, bound) = deletion_scope(peer_id);
+    let mut copy = conn.prepare(&format!(
+        "INSERT OR REPLACE INTO deleted_messages
+         SELECT * FROM messages AS m WHERE {scope} AND kind <> 'service'
+            AND NOT EXISTS (SELECT 1 FROM expiring_messages AS e WHERE e.peer_id = m.peer_id AND e.id = m.id)"
+    ))?;
+    let mut kept = Vec::new();
+    for id in ids {
+        if copy.execute(params![id, bound])? > 0 {
+            kept.push(*id);
+        }
+    }
+    Ok(kept)
+}
+
+/// Applies a deletion Telegram reported. Returns the IDs whose messages stay
+/// readable on this device, which is none unless the user asked for it.
+pub fn delete_reported(
+    conn: &mut Connection,
+    channel_peer_id: Option<i64>,
+    ids: &[i32],
+) -> rusqlite::Result<Vec<i32>> {
+    let kept = if KEEP_DELETED.load(Ordering::Relaxed) {
+        archive_deleted(conn, channel_peer_id, ids)?
+    } else {
+        Vec::new()
+    };
+    remove_messages(conn, channel_peer_id, ids)?;
+    Ok(kept)
+}
+
+/// Removes messages the user deleted here, kept copies included. Deletions
+/// outside channels may come without a chat.
+pub fn delete_messages(
+    conn: &mut Connection,
+    peer_id: Option<i64>,
+    ids: &[i32],
+) -> rusqlite::Result<()> {
+    remove_messages(conn, peer_id, ids)?;
+    let (scope, bound) = deletion_scope(peer_id);
+    let mut forget = conn.prepare(&format!("DELETE FROM deleted_messages WHERE {scope}"))?;
+    for id in ids {
+        forget.execute(params![id, bound])?;
+    }
+    Ok(())
+}
+
 /// Smallest dialog ID that is not a channel or supergroup. Messages in those
 /// have per-chat IDs; everywhere else IDs are unique across the account.
 const CHANNEL_ID_CEILING: i64 = -1_000_000_000_000;
 
-/// Removes messages Telegram reported as deleted. Deletions outside channels
-/// arrive without a chat, only with account-wide message IDs. A chat that lost
-/// its last message shows the newest one still cached.
-pub fn delete_messages(
+/// Drops messages from the caches. Deletions outside channels arrive without
+/// a chat, only with account-wide message IDs. A chat that lost its last
+/// message shows the newest one still cached.
+fn remove_messages(
     conn: &mut Connection,
     channel_peer_id: Option<i64>,
     ids: &[i32],
@@ -897,20 +1092,17 @@ pub fn delete_messages(
              WHERE last_id = ?1 AND (peer_id = ?2 OR (?2 IS NULL AND peer_id > ?3))
              RETURNING peer_id",
         )?;
-        let mut in_channel =
-            tx.prepare("DELETE FROM messages WHERE peer_id = ?1 AND id = ?2")?;
-        let mut elsewhere =
-            tx.prepare("DELETE FROM messages WHERE id = ?1 AND peer_id > ?2")?;
+        let (scope, bound) = deletion_scope(channel_peer_id);
+        let mut remove = tx.prepare(&format!("DELETE FROM messages WHERE {scope}"))?;
+        let mut unmark = tx.prepare(&format!("DELETE FROM expiring_messages WHERE {scope}"))?;
         for id in ids {
             for peer in clear_preview
                 .query_map(params![id, channel_peer_id, CHANNEL_ID_CEILING], |row| row.get(0))?
             {
                 cleared.push(peer?);
             }
-            match channel_peer_id {
-                Some(peer_id) => in_channel.execute(params![peer_id, id])?,
-                None => elsewhere.execute(params![id, CHANNEL_ID_CEILING])?,
-            };
+            remove.execute(params![id, bound])?;
+            unmark.execute(params![id, bound])?;
         }
     }
     for peer in cleared {
@@ -928,13 +1120,61 @@ pub fn load_messages(
     before_id: Option<i32>,
     limit: usize,
 ) -> rusqlite::Result<Vec<MessageRow>> {
-    let mut stmt = conn.prepare(
+    let upper = before_id.unwrap_or(i32::MAX);
+    select_messages(conn, "messages", SendState::Sent, peer_id, i32::MIN, upper, limit as i64)
+}
+
+/// A cached page with the kept copies of deleted messages in their places.
+/// Only rows for which `send_state.is_sent()` count towards `limit`.
+pub fn load_page(
+    conn: &Connection,
+    peer_id: i64,
+    before_id: Option<i32>,
+    limit: usize,
+) -> rusqlite::Result<Vec<MessageRow>> {
+    let mut rows = load_messages(conn, peer_id, before_id, limit)?;
+    let lower = page_floor(&rows, limit);
+    // Read-only connections can meet a file no newer build has migrated yet:
+    // the page is still good without the kept copies.
+    let _ = add_deleted(conn, peer_id, lower, before_id.unwrap_or(i32::MAX), &mut rows);
+    Ok(rows)
+}
+
+/// Adds the kept copies with `lower <= id < upper` to a page, newest first.
+pub fn add_deleted(
+    conn: &Connection,
+    peer_id: i64,
+    lower: i32,
+    upper: i32,
+    rows: &mut Vec<MessageRow>,
+) -> rusqlite::Result<()> {
+    // A negative LIMIT is no limit.
+    let kept = select_messages(conn, "deleted_messages", SendState::Deleted, peer_id, lower, upper, -1)?;
+    if !kept.is_empty() {
+        rows.extend(kept);
+        rows.sort_by_key(|row| std::cmp::Reverse(row.id));
+        // The sort is stable, so the server's own row wins over a copy.
+        rows.dedup_by_key(|row| row.id);
+    }
+    Ok(())
+}
+
+fn select_messages(
+    conn: &Connection,
+    table: &'static str,
+    send_state: SendState,
+    peer_id: i64,
+    lower: i32,
+    upper: i32,
+    limit: i64,
+) -> rusqlite::Result<Vec<MessageRow>> {
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, peer_id, sender_id, dec(sender_name), date, dec(text), kind, outgoing, edited,
                 image_w, image_h, dec(file_name), file_size, playable, grouped_id, reactions, reply_to_id, dec(entities), dec(web), duration, comments, protected, dec(forward_from), forward_id
-         FROM messages WHERE peer_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
-    )?;
+         FROM {table} WHERE peer_id = ?1 AND id < ?2 AND id >= ?4 ORDER BY id DESC LIMIT ?3"
+    ))?;
     stmt.query_map(
-        params![peer_id, before_id.unwrap_or(i32::MAX), limit as i64],
+        params![peer_id, upper, limit, lower],
         |row| {
             Ok(MessageRow {
                 id: row.get(0)?,
@@ -948,8 +1188,9 @@ pub fn load_messages(
                 special_media: None,
                 outgoing: row.get(7)?,
                 protected: row.get(21)?,
+                expires: false,
                 edited: row.get(8)?,
-                send_state: SendState::Sent,
+                send_state,
                 image_w: row.get(9)?,
                 image_h: row.get(10)?,
                 file_name: row.get(11)?,
@@ -996,6 +1237,61 @@ mod tests {
     use super::*;
     use crate::store;
     use std::sync::Arc;
+
+    /// One test covers both switches: they are process-wide.
+    #[test]
+    fn deleted_messages_are_kept_only_when_asked_and_never_expiring_ones() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let states = |rows: &[MessageRow]| rows.iter().map(|row| (row.id, row.send_state)).collect::<Vec<_>>();
+        use SendState::{Deleted, Sent};
+
+        let expiring = MessageRow { expires: true, ..message(3) };
+        save_messages(&mut conn, &[message(1), message(2), expiring, message(4), message(5)]).unwrap();
+        set_local_records(false, false);
+        assert!(delete_reported(&mut conn, None, &[1]).unwrap().is_empty());
+
+        set_local_records(true, false);
+        assert_eq!(delete_reported(&mut conn, None, &[1, 2, 3]).unwrap(), [2]);
+        // A kept copy is not the chat's last message.
+        save_dialogs(&mut conn, 0, &[DialogRow { last_id: 6, ..dialog(7, "chat") }]).unwrap();
+        save_messages(&mut conn, &[message(6)]).unwrap();
+        assert_eq!(delete_reported(&mut conn, None, &[6]).unwrap(), [6]);
+        assert_eq!(load_dialogs(&conn).unwrap()[0].last_id, 5);
+        delete_messages(&mut conn, None, &[6]).unwrap();
+        assert_eq!(ids(&load_messages(&conn, 7, None, 9).unwrap()), [5, 4]);
+        assert_eq!(states(&load_page(&conn, 7, None, 9).unwrap()), [(5, Sent), (4, Sent), (2, Deleted)]);
+        // A full page does not reach down to the kept copy.
+        assert_eq!(ids(&load_page(&conn, 7, None, 2).unwrap()), [5, 4]);
+
+        // Deleted while the app was closed: the server's page lacks it.
+        sync_history_page(&mut conn, 7, None, 3, &[message(5)]).unwrap();
+        assert_eq!(states(&load_page(&conn, 7, None, 9).unwrap()), [(5, Sent), (4, Deleted), (2, Deleted)]);
+        // The server returns it after all.
+        save_messages(&mut conn, &[message(4)]).unwrap();
+        assert_eq!(states(&load_page(&conn, 7, None, 9).unwrap()), [(5, Sent), (4, Sent), (2, Deleted)]);
+        // A cleared history leaves nothing new behind.
+        sync_history_page(&mut conn, 7, None, 3, &[]).unwrap();
+        assert_eq!(ids(&load_page(&conn, 7, None, 9).unwrap()), [2]);
+        // The user's own deletion takes the copy too.
+        delete_messages(&mut conn, Some(7), &[2]).unwrap();
+        assert!(load_page(&conn, 7, None, 9).unwrap().is_empty());
+        set_local_records(false, false);
+    }
+
+    #[test]
+    fn activity_only_moves_forward_and_counts_cached_messages() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        assert_eq!(last_activity(&conn, 7).unwrap(), 0);
+        save_messages(&mut conn, &[message(5)]).unwrap();
+        assert_eq!(last_activity(&conn, 7).unwrap(), 1005);
+        record_activity(&conn, 7, 2000).unwrap();
+        record_activity(&conn, 7, 1500).unwrap();
+        assert_eq!(last_activity(&conn, 7).unwrap(), 2000);
+        forget_activity(&conn).unwrap();
+        assert_eq!(last_activity(&conn, 7).unwrap(), 1005);
+    }
 
     /// The UI opens its own connection for the synchronous first page while
     /// the worker keeps writing: WAL must let both run without BUSY errors
@@ -1093,6 +1389,7 @@ mod tests {
             special_media: None,
             outgoing: id % 2 == 0,
             protected: false,
+            expires: false,
             edited: false,
             send_state: SendState::Sent,
             image_w: 0,

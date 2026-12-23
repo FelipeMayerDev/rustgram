@@ -656,6 +656,29 @@ pub fn format_presence(presence: &Presence) -> (String, bool) {
     format_presence_at(presence, chrono::Utc::now().timestamp())
 }
 
+/// The presence label, or an estimate from `activity` (Unix time, 0 when
+/// unknown) for someone who hides their last seen time.
+pub fn format_presence_or_activity(presence: &Presence, activity: i64) -> String {
+    format_presence_or_activity_at(presence, activity, chrono::Utc::now().timestamp())
+}
+
+fn format_presence_or_activity_at(presence: &Presence, activity: i64, now: i64) -> String {
+    const DAY: i64 = 24 * 3600;
+    // Telegram's own vague label wins over activity older than what it says.
+    let newest_known = match presence.kind {
+        "recently" => 3 * DAY,
+        "week" => 7 * DAY,
+        "month" => 30 * DAY,
+        "hidden" => i64::MAX,
+        _ => 0,
+    };
+    if activity <= 0 || now.saturating_sub(activity) >= newest_known {
+        return format_presence_at(presence, now).0;
+    }
+    let seen = format_presence_at(&Presence { kind: "offline", at: activity }, now).0;
+    format!("≈ {}", seen.replacen("visto", "ativo", 1))
+}
+
 fn format_presence_at(presence: &Presence, now: i64) -> (String, bool) {
     match presence.kind {
         "online" if presence.at == 0 || presence.at > now => ("online".to_owned(), true),
@@ -1056,6 +1079,18 @@ mod tests {
         assert_eq!(format_time(t), "20:19");
         let t = Local.with_ymd_and_hms(2026, 3, 1, 0, 54, 0).unwrap().timestamp();
         assert_eq!(format_time(t), "00:54");
+    }
+
+    #[test]
+    fn activity_replaces_only_a_hidden_last_seen_time() {
+        let now = 1_700_000_000;
+        let label = |kind, at, activity| super::format_presence_or_activity_at(&Presence { kind, at }, activity, now);
+        assert_eq!(label("recently", 0, now - 300), "≈ ativo há 5 minutos");
+        assert_eq!(label("hidden", 0, now - 300), "≈ ativo há 5 minutos");
+        assert_eq!(label("recently", 0, 0), "visto recentemente");
+        assert_eq!(label("recently", 0, now - 10 * 86_400), "visto recentemente");
+        assert_eq!(label("offline", now - 7200, now - 300), "visto há 2 horas");
+        assert_eq!(label("online", now + 60, now - 300), "online");
     }
 
     #[test]

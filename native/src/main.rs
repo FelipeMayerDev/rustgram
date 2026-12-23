@@ -1907,7 +1907,7 @@ impl App {
                         self.add_message(message);
                     }
                 }
-                UiEvent::Deleted { peer_id, ids } => {
+                UiEvent::Deleted { peer_id, ids, .. } => {
                     let here = peer_id.is_none_or(|peer| self.chat == Some(peer));
                     if here {
                         self.remove_ids(&ids);
@@ -2032,7 +2032,7 @@ fn message_ticks(m: &MessageRow, read_outbox: i32, chat_kind: &str) -> i32 {
         match m.send_state {
             SendState::Pending => return 3,
             SendState::Failed => return 4,
-            SendState::Sent => {}
+            SendState::Sent | SendState::Deleted => {}
         }
     }
     if chat_kind == "saved" {
@@ -2120,6 +2120,7 @@ mod message_render_tests {
             special_media: None,
             outgoing,
             protected: false,
+            expires: false,
             edited: false,
             send_state,
             image_w: 0,

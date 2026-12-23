@@ -1029,6 +1029,7 @@ pub(super) fn saved_messages_fixture_data() -> (DialogRow, Vec<MessageRow>, Hash
             special_media: None,
             outgoing: true,
             protected: false,
+            expires: false,
             edited: false,
             send_state: Default::default(),
             image_w: 0,
