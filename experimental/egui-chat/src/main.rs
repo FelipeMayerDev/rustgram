@@ -33,6 +33,7 @@ mod photo_menu;
 mod stories_viewer;
 mod voice_call_ui;
 mod rich_text;
+mod syntax;
 mod sticker_anim;
 mod system_theme;
 mod telegram_palettes;

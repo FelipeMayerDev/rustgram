@@ -3887,7 +3887,14 @@ impl Bubble {
 
             if let Some(body) = &self.body {
                 let origin = pos2(inner_x, y);
-                let marks = mark_rects(body, &self.marks, origin);
+                let mut marks = mark_rects(body, &self.marks, origin);
+                // A code block's box also covers the language over it.
+                let labels: Vec<_> = marks.extract_if(.., |mark| mark.3 == "language").collect();
+                for (_, end, label, _) in labels {
+                    if let Some(code) = marks.iter_mut().filter(|mark| mark.3 == "pre" && mark.0 >= end).min_by_key(|mark| mark.0) {
+                        code.2 = code.2.union(label);
+                    }
+                }
                 let (code_bg, spoiler_bg, bar_color, block_bg, mono_fg) = if row.outgoing {
                     (colors.code_out_bg, colors.spoiler_out_bg, colors.msg_out_reply_bar_color, colors.reply_out_bg, colors.msg_out_mono_fg)
                 } else {

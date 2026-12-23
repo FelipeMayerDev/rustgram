@@ -346,6 +346,12 @@ impl Draft {
     /// replacement fired, so the caller re-syncs the editor cursor.
     pub fn consume_input_markers(&mut self) -> bool {
         let (start, end) = sorted(self.selection);
+        // Inside a typed ``` block everything, its closing fence included, is
+        // kept as typed: the send reads the language and the ```md there.
+        let before: String = self.text.chars().take(start.min(end)).collect();
+        if start == end && in_fence(before.strip_suffix("```").unwrap_or(&before)) {
+            return false;
+        }
         if start != end {
             // The ``` typed at the selection's end toggles the pre block.
             if at_marker(&self.text, end, "```") {
@@ -515,7 +521,12 @@ impl Draft {
             else {
                 continue;
             };
-            events.push((start, 2, marker.to_owned()));
+            let opening = if entity.kind == "pre" {
+                format!("{marker}{}\n", entity.target.as_deref().unwrap_or_default())
+            } else {
+                marker.to_owned()
+            };
+            events.push((start, 2, opening));
             events.push((end, 1, marker.to_owned()));
         }
         // At shared boundaries, close links before closing formatting, then
@@ -558,6 +569,11 @@ impl Draft {
         }
         out
     }
+}
+
+/// Whether `before` ends inside a ``` block opened at the start of a line.
+fn in_fence(before: &str) -> bool {
+    before.lines().filter(|line| line.trim_start().starts_with("```")).count() % 2 == 1
 }
 
 /// Nearest opening `marker` pair closed at `at` (char slice provided): it
@@ -884,6 +900,25 @@ mod tests {
         assert!(draft.consume_input_markers());
         assert_eq!(draft.text, "passo 1\ncódigo aqui");
         assert_eq!(draft.entities, [entity("pre", 8, 11)]);
+    }
+
+    #[test]
+    fn a_typed_fence_stays_as_typed() {
+        for text in ["```rust", "```md\n**a**", "```md\n# a\nb```", "```rust\nfn a() {}\n```"] {
+            let mut draft = typed(text, text.chars().count());
+            assert!(!draft.consume_input_markers(), "{text}");
+            assert_eq!(draft.text, text);
+        }
+    }
+
+    #[test]
+    fn a_code_block_keeps_its_first_line_and_language_on_the_wire() {
+        let mut draft = typed("olá\nmundo", 9);
+        draft.entities = vec![entity("pre", 0, 9)];
+        assert_eq!(draft.markdown_text(), "```\nolá\nmundo```");
+        draft.entities[0].target = Some("rust".into());
+        assert_eq!(draft.markdown_text(), "```rust\nolá\nmundo```");
+        assert_eq!(rustgram_core::markup::parse(&draft.markdown_text()).0, draft.text);
     }
 
     #[test]

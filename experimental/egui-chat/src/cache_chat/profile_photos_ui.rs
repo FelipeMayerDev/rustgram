@@ -173,6 +173,22 @@ impl CacheChat {
         if has("--fixture-hover-actions") {
             self.connected = true;
         }
+        if has("--fixture-code")
+            && let Some(peer) = self.peer
+        {
+            self.history.clear();
+            for (at, text) in [
+                "Olha:\n```rust\nfn main() {\n    println!(\"oi\");\n}\n```",
+                "```md\n# Plano da semana\n\nTexto com **negrito**, *itálico* e [link](https://example.com).\n\n- primeiro\n- segundo\n- [x] feito\n\n> uma citação\n\n| Item | Qtd |\n|---|---|\n| Café | 2 |\n| Pão | 10 |\n```",
+            ].into_iter().enumerate() {
+                let mut row = super::pending_text_row(peer, text, None);
+                row.id = at as i32 + 1;
+                row.outgoing = at == 1;
+                row.send_state = super::chats::SendState::Sent;
+                self.history.push(row);
+            }
+            self.layout.clear();
+        }
         if has("--fixture-photo-crop") {
             self.open_photo_crop(ctx, drawn(1, 1200, 800));
         }

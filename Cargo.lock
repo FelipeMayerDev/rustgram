@@ -5625,6 +5625,7 @@ dependencies = [
  "mime_guess",
  "num-bigint",
  "openssl",
+ "pulldown-cmark",
  "qrcode",
  "ring",
  "rusqlite",

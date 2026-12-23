@@ -169,12 +169,7 @@ pub fn build_message_job_with_theme(
     colors: Palette,
     message_scale: f32,
 ) -> (LayoutJob, Vec<LinkSpan>, Vec<EmojiSpan>, bool) {
-    let mut message = appearance::themed_font(ctx, appearance::STYLE_MESSAGE);
-    let mut strong_message = appearance::themed_font(ctx, appearance::STYLE_MESSAGE_STRONG);
-    let mut monospace = appearance::themed_font(ctx, appearance::STYLE_MONOSPACE);
-    message.size *= message_scale;
-    strong_message.size *= message_scale;
-    monospace.size *= message_scale;
+    let (message, strong_message, monospace) = message_fonts(ctx, message_scale);
     build_message_job_with_fonts(
         text,
         entities,
@@ -186,6 +181,29 @@ pub fn build_message_job_with_theme(
         strong_message,
         monospace,
     )
+}
+
+/// The composer's text: formatted, but character by character what was typed,
+/// since the editor maps its cursor onto this layout.
+pub fn build_composer_job(
+    ctx: &Context,
+    text: &str,
+    entities: &[Entity],
+    max_width: f32,
+    colors: Palette,
+) -> LayoutJob {
+    let (message, strong_message, monospace) = message_fonts(ctx, 1.0);
+    build(text, entities, true, true, max_width, colors, message, strong_message, monospace, true).0
+}
+
+fn message_fonts(ctx: &Context, message_scale: f32) -> (FontId, FontId, FontId) {
+    let mut message = appearance::themed_font(ctx, appearance::STYLE_MESSAGE);
+    let mut strong_message = appearance::themed_font(ctx, appearance::STYLE_MESSAGE_STRONG);
+    let mut monospace = appearance::themed_font(ctx, appearance::STYLE_MONOSPACE);
+    message.size *= message_scale;
+    strong_message.size *= message_scale;
+    monospace.size *= message_scale;
+    (message, strong_message, monospace)
 }
 
 pub fn is_emoji_only(text: &str) -> bool {
@@ -265,7 +283,7 @@ const BLOCK_KINDS: [&str; 2] = ["pre", "quote"];
 
 /// Entity ranges in message bytes, plus the runs derived from the text itself:
 /// ``` fences become "pre" blocks and their markers "fence" runs that are not drawn.
-fn resolve_spans<'a>(text: &str, entities: &'a [Entity]) -> Vec<Span<'a>> {
+fn resolve_spans<'a>(text: &'a str, entities: &'a [Entity]) -> Vec<Span<'a>> {
     let mut spans: Vec<Span<'a>> = entities
         .iter()
         .filter_map(|e| {
@@ -293,7 +311,7 @@ fn resolve_spans<'a>(text: &str, entities: &'a [Entity]) -> Vec<Span<'a>> {
             start: at(code_start),
             end: at(code_end),
             kind: "pre",
-            target: None,
+            target: Some(rest[body..code_start].trim()).filter(|language| !language.is_empty()),
         });
         spans.push(Span { start: at(code_end), end: at(code_end + 3), kind: "fence", target: None });
         base += code_end + 3;
@@ -321,6 +339,7 @@ pub fn marked_spans(
         FontId::proportional(DEFAULT_THEME.typography.message),
         strong(DEFAULT_THEME.typography.message),
         FontId::monospace(DEFAULT_THEME.typography.monospace),
+        false,
     );
     marks
 }
@@ -346,6 +365,7 @@ fn build_message_job_with_fonts(
         message_font,
         bold_message_font,
         monospace_font,
+        false,
     );
     (job, links, emojis, has_spoiler)
 }
@@ -361,6 +381,7 @@ fn build(
     message_font: FontId,
     bold_message_font: FontId,
     monospace_font: FontId,
+    exact: bool,
 ) -> (LayoutJob, Vec<LinkSpan>, Vec<EmojiSpan>, bool, Vec<(usize, usize, &'static str)>) {
     let fg = if outgoing { colors.history_text_out_fg } else { colors.window_fg };
     let link_fg = if outgoing { colors.history_link_out_fg } else { colors.history_link_in_fg };
@@ -371,6 +392,7 @@ fn build(
     };
     let mono_fg = if outgoing { colors.msg_out_mono_fg } else { colors.msg_in_mono_fg };
     let code_bg = if outgoing { colors.code_out_bg } else { colors.code_in_bg };
+    let code_surface = (if outgoing { colors.msg_out_bg } else { colors.msg_in_bg }).blend(code_bg);
     let spoiler_bg = if outgoing { colors.spoiler_out_bg } else { colors.spoiler_in_bg };
 
     let mut job = LayoutJob::default();
@@ -407,6 +429,8 @@ fn build(
 
     // (message byte, net bytes added there). Marks and links in the original text shift by these.
     let mut inserted: Vec<(usize, isize)> = Vec::new();
+    // Language names over the code blocks, in the bytes of the job.
+    let mut labels = Vec::new();
     for pair in cuts.windows(2) {
         let (start, end) = (pair[0], pair[1]);
         if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
@@ -414,7 +438,8 @@ fn build(
         }
         let slice = &text[start..end];
         let covering = spans.iter().filter(|s| s.start <= start && s.end >= end).collect::<Vec<_>>();
-        if covering.iter().any(|s| s.kind == "fence") {
+        let fence = covering.iter().any(|s| s.kind == "fence");
+        if fence && !exact {
             // Fence markers are dropped, which shifts everything after them.
             shift(&mut inserted, start, -((end - start) as isize));
             continue;
@@ -423,7 +448,7 @@ fn build(
         let mut italic = false;
         let mut underline = false;
         let mut strike = false;
-        let mut mono = false;
+        let mut mono = fence;
         let mut spoiler = false;
         let mut is_link = false;
         let mut is_mention = false;
@@ -449,7 +474,7 @@ fn build(
             background = code_bg;
         }
         // A `pre` block paints its own background around every line (see `Bubble::paint`).
-        if covering.iter().any(|s| s.kind == "pre") {
+        if !exact && covering.iter().any(|s| s.kind == "pre") {
             background = Color32::TRANSPARENT;
         }
 
@@ -488,21 +513,49 @@ fn build(
             fmt.underline = Stroke::NONE;
         }
 
+        let language = covering.iter().find(|s| s.kind == "pre").and_then(|s| s.target);
+        // Code of a known language is drawn in several colours.
+        let append = |job: &mut LayoutJob, fmt: &TextFormat| {
+            let Some(language) = language.filter(|_| !spoiler || revealed_spoiler) else {
+                job.append(slice, 0.0, fmt.clone());
+                return;
+            };
+            let dark = fg.intensity() > 0.5;
+            for (piece, token) in crate::syntax::highlight(slice, language) {
+                let mut fmt = fmt.clone();
+                if let Some(color) = token.color(dark) {
+                    fmt.color = crate::theme::ensure_contrast(color, code_surface, 4.5);
+                }
+                job.append(piece, 0.0, fmt);
+            }
+        };
+
         let block = covering
             .iter()
-            .find(|s| BLOCK_KINDS.contains(&s.kind))
-            .map(|s| (s.start == start, s.end == end));
-        if let Some((opens, closes)) = block {
-            // A block starts and ends on its own line, with a one-space padding on each side.
+            .find(|s| !exact && BLOCK_KINDS.contains(&s.kind))
+            .map(|s| (s.start == start, s.end == end, s.kind == "pre", s.target));
+        if let Some((opens, closes, code, language)) = block {
+            // A block starts and ends on its own line. A quote gets a one-space padding on
+            // each side, code a first line for its language and the copy button.
             if opens && !job.text.is_empty() && !job.text.ends_with('\n') {
                 push(&mut job, &mut inserted, start, "\n", fmt.clone());
             }
-            if opens && !slice.starts_with('\n') {
+            if opens && code {
+                let unnamed = if format_locale().english { "code" } else { "código" };
+                let language = language.unwrap_or(unnamed);
+                let mut label = fmt.clone();
+                label.font_id.size *= 0.85;
+                label.color = label.color.gamma_multiply(0.7);
+                let at = job.text.len();
+                push(&mut job, &mut inserted, start, &format!("{language}\n"), label);
+                labels.push((at, job.text.len() - 1, "language"));
+            }
+            if opens && !code && !slice.starts_with('\n') {
                 push(&mut job, &mut inserted, start, " ", fmt.clone());
             }
-            job.append(slice, 0.0, fmt.clone());
+            append(&mut job, &fmt);
             if closes {
-                if !slice.ends_with('\n') {
+                if !code && !slice.ends_with('\n') {
                     push(&mut job, &mut inserted, end, " ", fmt);
                 }
                 if end < text.len() && !job.text.ends_with('\n') && !text[end..].starts_with('\n') {
@@ -510,7 +563,7 @@ fn build(
                 }
             }
         } else {
-            job.append(slice, 0.0, fmt);
+            append(&mut job, &fmt);
         }
     }
 
@@ -548,6 +601,7 @@ fn build(
             };
             (mapped(s.start, false), mapped(s.end, true), kind)
         })
+        .chain(labels)
         .collect::<Vec<_>>();
 
     (job, links, emojis, has_spoiler, marks)
@@ -1024,7 +1078,7 @@ mod tests {
     fn mention_name_entity_is_a_clickable_in_app_link() {
         let (a, b, c, d) = (FontId::proportional(13.0), strong(13.0), FontId::monospace(12.0), DEFAULT_THEME.colors);
         let entity = Entity { kind: "mentionName".into(), offset: 4, length: 4, target: Some("42".into()) };
-        let (job, links, _, _, _) = build("Oi, João!", &[entity], false, true, 400.0, d, a, b, c);
+        let (job, links, _, _, _) = build("Oi, João!", &[entity], false, true, 400.0, d, a, b, c, false);
         assert_eq!(links.len(), 1);
         assert_eq!(mention_user_id(&links[0].url), Some(42));
         assert_eq!(&job.text[links[0].start..links[0].end], "João");
@@ -1043,18 +1097,31 @@ mod tests {
             length: 7,
             target: None,
         };
-        let (job, links, _, _, marks) = build(text, &[mention_entity], false, true, 400.0, d, a, b, c);
-        assert_eq!(job.text, "Run \n fn main() {}\n then @marina ok");
+        let (job, links, _, _, marks) = build(text, &[mention_entity], false, true, 400.0, d, a, b, c, false);
+        assert!(job.sections.len() > 5, "the code is coloured");
+        assert_eq!(job.text, format!("Run \nrust\nfn main() {{}}\n then @marina ok"));
         let mention = links.iter().find(|l| l.url == "https://t.me/marina").unwrap();
         assert_eq!(&job.text[mention.start..mention.end], "@marina");
         let (start, end, kind) = marks[0];
         assert_eq!(kind, "pre");
         assert_eq!(&job.text[start..end], "fn main() {}\n");
 
+        // The composer shows exactly what was typed, fences included.
+        let (a, b, c, d) = fonts(DEFAULT_THEME.colors);
+        assert_eq!(build(text, &[], true, true, 400.0, d, a, b, c, true).0.text, text);
+
+        // The language sits over the code and is not part of it.
+        let code = vec![Entity { kind: "pre".into(), offset: 3, length: 4, target: Some("rust".into()) }];
+        let (a, b, c, d) = fonts(DEFAULT_THEME.colors);
+        let (job, _, _, _, marks) = build("Oi\nx();\ntchau", &code, false, true, 400.0, d, a, b, c, false);
+        assert_eq!(job.text, "Oi\nrust\nx();\ntchau");
+        assert_eq!(&job.text[marks[0].0..marks[0].1], "x();");
+        assert_eq!((&job.text[marks[1].0..marks[1].1], marks[1].2), ("rust", "language"));
+
         let quote = "Hi\n> answer\nbye";
         let entities = vec![Entity { kind: "quote".into(), offset: 3, length: 9, target: None }];
         let (a, b, c, d) = fonts(DEFAULT_THEME.colors);
-        let (job, _, _, _, marks) = build(quote, &entities, false, true, 400.0, d, a, b, c);
+        let (job, _, _, _, marks) = build(quote, &entities, false, true, 400.0, d, a, b, c, false);
         assert_eq!(job.text, "Hi\n > answer\nbye");
         assert_eq!(marks[0].2, "quote");
     }

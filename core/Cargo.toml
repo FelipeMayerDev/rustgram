@@ -24,6 +24,8 @@ tokio-socks = "0.5"
 # SQLite clashes with rusqlite's at link time. `store::session` replaces it.
 grammers-session = { version = "~0.12.0", default-features = false }
 mime_guess = "2"
+# The ```md blocks of the composer.
+pulldown-cmark = { version = "0.13", default-features = false }
 # "РћР±С…РѕРґ Р±Р»РѕРєРёСЂРѕРІРѕРє (WebSocket)": the obfuscated transport for grammers, its
 # cipher for the bridge, and wss to Telegram Web's endpoints. rustls with the
 # ring provider (aws-lc would need cmake and nasm on every build machine).

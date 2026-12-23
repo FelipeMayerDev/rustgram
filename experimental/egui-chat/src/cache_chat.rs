@@ -2523,7 +2523,7 @@ fn message_with_formatting(row: &MessageRow) -> String {
     let text = row.text.as_str();
     // (byte offset, open?, marker); markers wrap spans like a stack, so at the
     // same offset closings come first.
-    let mut events: Vec<(usize, bool, &'static str)> = Vec::new();
+    let mut events: Vec<(usize, bool, String)> = Vec::new();
     for entity in &row.entities {
         let Some((_, marker)) = MARKERS.iter().find(|(kind, _)| *kind == entity.kind) else {
             continue;
@@ -2532,8 +2532,13 @@ fn message_with_formatting(row: &MessageRow) -> String {
         else {
             continue;
         };
-        events.push((start, true, marker));
-        events.push((end, false, marker));
+        let opening = if entity.kind == "pre" {
+            format!("{marker}{}\n", entity.target.as_deref().unwrap_or_default())
+        } else {
+            (*marker).to_owned()
+        };
+        events.push((start, true, opening));
+        events.push((end, false, (*marker).to_owned()));
     }
     events.sort_by(|(start, open, _), (other_start, other_open, _)| {
         start.cmp(other_start).then(open.cmp(other_open))
@@ -2543,7 +2548,7 @@ fn message_with_formatting(row: &MessageRow) -> String {
     for (offset, _, marker) in events {
         let offset = offset.min(text.len());
         out.push_str(&text[at..offset]);
-        out.push_str(marker);
+        out.push_str(&marker);
         at = offset;
     }
     out.push_str(&text[at..]);
@@ -4425,6 +4430,7 @@ fn chat_action_request(c: &ChatActionConfirmation) -> Request {
 /// The optimistic bubble of a text, like tdesktop's: it carries the clock
 /// until the server names the message in `Update::TextSent`.
 fn pending_text_row(peer: i64, text: &str, reply: Option<i32>) -> MessageRow {
+    let (text, entities) = rustgram_core::markup::parse(text);
     MessageRow {
         // Assigned when `sync_pending_rows` places the bubble.
         id: 0,
@@ -4436,9 +4442,8 @@ fn pending_text_row(peer: i64, text: &str, reply: Option<i32>) -> MessageRow {
         media_unread: false,
         sender_rank: String::new(),
         date: Local::now().timestamp(),
-        // The markup markers only become entities on the acknowledged
-        // row, so the optimistic bubble shows the plain text as typed.
-        text: rustgram_core::markup::parse(text).0,
+        // Formatted from the start: only the status changes afterwards.
+        text,
         kind: "text".into(),
         sticker_emoji: String::new(),
         special_media: None,
@@ -4461,7 +4466,7 @@ fn pending_text_row(peer: i64, text: &str, reply: Option<i32>) -> MessageRow {
         views: 0,
         forward_from: String::new(),
         forward_id: 0,
-        entities: Vec::new(),
+        entities: online::entities(&entities),
         web: None,
         buttons: Vec::new(),
         poll: None,
@@ -26867,16 +26872,7 @@ impl CacheChat {
                 refocus_editor = true;
             }
             let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
-                let (job, _, _, _) = crate::rich_text::build_message_job_with_theme(
-                    ui.ctx(),
-                    buffer.as_str(),
-                    &entities,
-                    true,
-                    true,
-                    wrap_width,
-                    theme.colors,
-                    1.0,
-                );
+                let job = crate::rich_text::build_composer_job(ui.ctx(), buffer.as_str(), &entities, wrap_width, theme.colors);
                 ui.fonts_mut(|fonts| fonts.layout_job(job))
             };
             let output = egui::ScrollArea::vertical()
@@ -27535,16 +27531,7 @@ impl CacheChat {
         let input_row_height = if draft_text.is_empty() {
             v2.composer_height
         } else {
-            let (job, _, _, _) = crate::rich_text::build_message_job_with_theme(
-                ui.ctx(),
-                draft_text,
-                draft_entities,
-                true,
-                true,
-                exact_wrap_width,
-                theme.colors,
-                1.0,
-            );
+            let job = crate::rich_text::build_composer_job(ui.ctx(), draft_text, draft_entities, exact_wrap_width, theme.colors);
             let mut measured = ui.fonts_mut(|fonts| fonts.layout_job(job)).size().y;
             if draft_text.ends_with('\n') {
                 measured += msg_line_height;
@@ -28370,16 +28357,7 @@ impl CacheChat {
             "Mensagem"
         };
         let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
-            let (job, _, _, _) = crate::rich_text::build_message_job_with_theme(
-                ui.ctx(),
-                buffer.as_str(),
-                &entities,
-                true,
-                true,
-                wrap_width,
-                colors,
-                1.0,
-            );
+            let job = crate::rich_text::build_composer_job(ui.ctx(), buffer.as_str(), &entities, wrap_width, colors);
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
         let output = ui
@@ -46581,6 +46559,17 @@ impl CacheChat {
 }
 
 impl eframe::App for CacheChat {
+    /// `--fixture-pointer=x,y` holds the pointer there, for screenshots.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if !self.live
+            && let Some((x, y)) = std::env::args()
+                .find_map(|arg| arg.strip_prefix("--fixture-pointer=")?.split_once(',').map(|(x, y)| (x.parse(), y.parse())))
+            && let (Ok(x), Ok(y)) = (x, y)
+        {
+            input.events.push(egui::Event::PointerMoved(pos2(x, y)));
+        }
+    }
+
     fn auto_save_interval(&self) -> std::time::Duration {
         if self.save_now { std::time::Duration::ZERO } else { std::time::Duration::from_secs(30) }
     }

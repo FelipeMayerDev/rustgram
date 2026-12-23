@@ -1,7 +1,8 @@
 //! Telegram Desktop's typing shortcuts for formatting: `**bold**`,
 //! `__italic__`, `~~strike~~`, `||spoiler||`, `` `code` `` and
 //! ```` ```pre``` ````. The markers are removed and become entities, whose
-//! offsets count UTF-16 units as Telegram expects.
+//! offsets count UTF-16 units as Telegram expects. A ```` ```md ```` block is
+//! CommonMark and becomes formatted text (see `markdown`).
 
 use grammers_client::tl;
 
@@ -39,20 +40,41 @@ pub fn parse(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
         // Inside code nothing is parsed until the same marker closes it.
         if let Some(&(kind, start)) = open.last() {
             if matches!(kind, Kind::Code | Kind::Pre) {
+                if kind == Kind::Pre
+                    && units == start
+                    && let Some((body, after)) = markdown_block(rest)
+                {
+                    let (plain, inner) = crate::markdown::convert(body);
+                    out.push_str(&plain);
+                    units += utf16_len(&plain);
+                    entities.extend(inner.into_iter().map(|mut entity| {
+                        if let Some(offset) = offset_mut(&mut entity) {
+                            *offset += start;
+                        }
+                        entity
+                    }));
+                    open.pop();
+                    rest = after;
+                    continue;
+                }
                 let marker = if kind == Kind::Pre { "```" } else { "`" };
                 if let Some(end) = rest.find(marker) {
                     let body = &rest[..end];
-                    // A language tag on the first line of a block is dropped.
-                    let body = if kind == Kind::Pre && units == start {
-                        strip_language(body)
+                    // The first line of a block names its language.
+                    let (language, body) = if kind == Kind::Pre && units == start {
+                        split_language(body)
                     } else {
-                        body
+                        ("", body)
                     };
                     out.push_str(body);
                     units += utf16_len(body);
                     open.pop();
                     if units > start {
-                        entities.push(entity(kind, start, units - start));
+                        let mut entity = entity(kind, start, units - start);
+                        if let tl::enums::MessageEntity::Pre(pre) = &mut entity {
+                            pre.language = language.to_owned();
+                        }
+                        entities.push(entity);
                     }
                     rest = &rest[end + marker.len()..];
                     continue;
@@ -179,11 +201,46 @@ pub fn parse(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
     (out, entities)
 }
 
-fn strip_language(body: &str) -> &str {
+/// The language tag and the code of a ``` block. A first line that does not
+/// look like a tag is code.
+fn split_language(body: &str) -> (&str, &str) {
     match body.split_once('\n') {
-        Some((first, rest)) if !first.is_empty() && !first.contains(' ') => rest,
-        _ => body,
+        Some((first, rest))
+            if first.trim_end().chars().all(|c| c.is_alphanumeric() || "+-#_.".contains(c)) =>
+        {
+            (first.trim_end(), rest)
+        }
+        _ => ("", body),
     }
+}
+
+/// What follows an opening ``` when it is a closed `md` block: its source and
+/// the text after it. Code fences inside the block do not close it.
+fn markdown_block(rest: &str) -> Option<(&str, &str)> {
+    let (first, body) = rest.split_once('\n')?;
+    if !matches!(first.trim().to_ascii_lowercase().as_str(), "md" | "markdown") {
+        return None;
+    }
+    let mut at = 0;
+    let mut nested = false;
+    for line in body.split_inclusive('\n') {
+        let mark = line.trim();
+        if let Some(info) = mark.strip_prefix("```") {
+            if nested {
+                nested = !info.is_empty();
+            } else if !info.is_empty() && info.chars().all(|c| c.is_alphanumeric() || "+-#_.".contains(c)) {
+                nested = true;
+            } else {
+                let fence = at + line.find("```")?;
+                return Some((&body[..at], &body[fence + 3..]));
+            }
+        } else if !nested && let Some(end) = line.find("```") {
+            // Closed at the end of its last line.
+            return Some((&body[..at + end], &body[at + end + 3..]));
+        }
+        at += line.len();
+    }
+    None
 }
 
 /// Parses the private-user Markdown link emitted by the composer for a name
@@ -255,7 +312,7 @@ fn text_url_link_start(text: &str) -> Option<(String, String)> {
     Some((target, suffix))
 }
 
-fn valid_link_target(target: &str) -> bool {
+pub(crate) fn valid_link_target(target: &str) -> bool {
     if target.is_empty()
         || target.chars().any(char::is_whitespace)
         || target.starts_with("tg://user?id=")
@@ -323,25 +380,34 @@ fn offset_of(entity: &tl::enums::MessageEntity) -> i32 {
         E::Spoiler(e) => e.offset,
         E::Code(e) => e.offset,
         E::Pre(e) => e.offset,
+        E::Blockquote(e) => e.offset,
+        E::TextUrl(e) => e.offset,
         E::MentionName(e) => e.offset,
         _ => 0,
     }
 }
 
-/// Moves an entity right when text was inserted at or before its start.
-fn shift_after(entity: &mut tl::enums::MessageEntity, at: i32, by: i32) {
+fn offset_mut(entity: &mut tl::enums::MessageEntity) -> Option<&mut i32> {
     use tl::enums::MessageEntity as E;
-    let offset = match entity {
+    Some(match entity {
         E::Bold(e) => &mut e.offset,
         E::Italic(e) => &mut e.offset,
         E::Strike(e) => &mut e.offset,
         E::Spoiler(e) => &mut e.offset,
         E::Code(e) => &mut e.offset,
         E::Pre(e) => &mut e.offset,
+        E::Blockquote(e) => &mut e.offset,
+        E::TextUrl(e) => &mut e.offset,
         E::MentionName(e) => &mut e.offset,
-        _ => return,
-    };
-    if *offset >= at {
+        _ => return None,
+    })
+}
+
+/// Moves an entity right when text was inserted at or before its start.
+fn shift_after(entity: &mut tl::enums::MessageEntity, at: i32, by: i32) {
+    if let Some(offset) = offset_mut(entity)
+        && *offset >= at
+    {
         *offset += by;
     }
 }
@@ -485,6 +551,50 @@ mod tests {
             spans("```rust\nfn main() {}\n```"),
             ("fn main() {}\n".into(), vec![("pre", 0, 13)])
         );
+    }
+
+    #[test]
+    fn code_blocks_keep_their_language() {
+        let language = |text: &str| match &parse(text).1[0] {
+            tl::enums::MessageEntity::Pre(pre) => pre.language.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(language("```rust\nfn main() {}\n```"), "rust");
+        assert_eq!(language("```\nfn main() {}\n```"), "");
+        // Code on the first line is not a language.
+        assert_eq!(spans("```foo();\nbar();```"), ("foo();\nbar();".into(), vec![("pre", 0, 13)]));
+        assert_eq!(spans("```\na\nb```"), ("a\nb".into(), vec![("pre", 0, 3)]));
+    }
+
+    #[test]
+    fn md_block_becomes_formatted_text() {
+        use tl::enums::MessageEntity as E;
+        let source = "oi **você**\n```md\n# Título é 😀\n\nUm *itálico*, __forte__ e [site](https://a.b).\n\n- um\n- dois\n  1. três\n- [x] feito\n\n> citação\n\n```rust\nlet a = 1;\n```\n\n| a | bb |\n|---|---|\n| ccc | d |\n```\nfim";
+        let (plain, entities) = parse(source);
+        assert_eq!(
+            plain,
+            "oi você\nTítulo é 😀\n\nUm itálico, forte e site.\n\n• um\n• dois\n  1. três\n☑ feito\n\ncitação\n\nlet a = 1;\n\na   │ bb\nccc │ d\nfim"
+        );
+        let units: Vec<u16> = plain.encode_utf16().collect();
+        let piece = |offset: i32, length: i32| {
+            String::from_utf16(&units[offset as usize..(offset + length) as usize]).unwrap()
+        };
+        let list: Vec<_> = entities.iter().map(|entity| match entity {
+            E::Bold(e) => ("bold", piece(e.offset, e.length)),
+            E::Italic(e) => ("italic", piece(e.offset, e.length)),
+            E::Blockquote(e) => ("quote", piece(e.offset, e.length)),
+            E::TextUrl(e) => ("link", piece(e.offset, e.length)),
+            E::Pre(e) => ("pre", piece(e.offset, e.length)),
+            other => panic!("{other:?}"),
+        }).collect();
+        let expected = [
+            ("bold", "você"), ("bold", "Título é 😀"), ("italic", "itálico"), ("bold", "forte"),
+            ("link", "site"), ("quote", "citação"), ("pre", "let a = 1;"), ("pre", "a   │ bb\nccc │ d"),
+        ];
+        assert_eq!(list, expected.map(|(kind, text)| (kind, text.to_owned())));
+        // Only an explicit, closed md block is Markdown.
+        assert_eq!(parse("# a\n- b").0, "# a\n- b");
+        assert_eq!(parse("```md\n# a").0, "```md\n# a");
     }
 
     #[test]

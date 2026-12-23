@@ -12,6 +12,7 @@ pub mod forums;
 pub mod groups;
 pub mod i18n;
 pub mod login;
+mod markdown;
 pub mod markup;
 pub mod media;
 pub mod mem;
