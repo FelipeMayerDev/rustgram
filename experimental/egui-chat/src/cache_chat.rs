@@ -15965,8 +15965,10 @@ fn viewer_video_fit_scale(natural: egui::Vec2, area: egui::Vec2) -> f32 {
     (area.x / natural.x).min(area.y / natural.y)
 }
 
-fn viewer_video_controls_visible(video_viewer: bool, closing: bool) -> bool {
-    video_viewer && !closing
+/// `awake` is a mouse that moved lately, `in_use` one over the bar or on
+/// something the bar opened.
+fn viewer_video_controls_visible(video_viewer: bool, closing: bool, awake: bool, in_use: bool) -> bool {
+    video_viewer && !closing && (awake || in_use)
 }
 
 /// The lightbox's bottom-left counter, tdesktop's "Photo X of Y".
@@ -32017,12 +32019,23 @@ impl CacheChat {
                 }
 
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                if viewer_video_controls_visible(video_viewer, closing) {
+                let controls_media = {
                     let width = area.width().min(720.0);
-                    let media = Rect::from_min_max(
+                    Rect::from_min_max(
                         pos2(area.center().x - width * 0.5, area.top()),
                         pos2(area.center().x + width * 0.5, area.bottom() - bottom_reserved),
-                    );
+                    )
+                };
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                if viewer_video_controls_visible(
+                    video_viewer,
+                    closing,
+                    chrome_visible,
+                    ui.rect_contains_pointer(video_controls_rect(controls_media, true))
+                        || egui::Popup::is_any_open(ctx)
+                        || ctx.egui_is_using_pointer(),
+                ) {
+                    let media = controls_media;
                     let playback = self
                         .playing
                         .as_mut()
@@ -55102,10 +55115,12 @@ mod tests {
     }
 
     #[test]
-    fn media_viewer_video_controls_remain_available_until_close() {
-        assert!(viewer_video_controls_visible(true, false));
-        assert!(!viewer_video_controls_visible(true, true));
-        assert!(!viewer_video_controls_visible(false, false));
+    fn media_viewer_video_controls_hide_with_a_still_mouse_away_from_them() {
+        assert!(viewer_video_controls_visible(true, false, true, false), "the mouse moved");
+        assert!(viewer_video_controls_visible(true, false, false, true), "the mouse is on the bar");
+        assert!(!viewer_video_controls_visible(true, false, false, false));
+        assert!(!viewer_video_controls_visible(true, true, true, true));
+        assert!(!viewer_video_controls_visible(false, false, true, true));
     }
 
     #[test]
@@ -56461,6 +56476,31 @@ mod info_media_page_tests {
         viewer_frame(&ctx, &mut app, &mut time, peer, tab, vec![]);
         assert!(app.media_viewer.is_none(), "Esc closes the viewer");
         assert_eq!(app.info_media_page, Some(tab), "and only the viewer");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn the_video_bar_shows_while_the_mouse_moves_or_is_on_it() {
+        let (ctx, mut app, _requests, _updates, peer, tab, mut time) = open_gallery_viewer();
+        for row in app.shared_media.values_mut().flat_map(|list| &mut list.rows) {
+            row.kind = "video".into();
+            row.playable = true;
+        }
+        // The speed selector is only in the bar.
+        let mut bar = |after: f64, events| {
+            time += after;
+            viewer_frame(&ctx, &mut app, &mut time, peer, tab, events);
+            viewer_frame(&ctx, &mut app, &mut time, peer, tab, vec![]).iter().any(|(text, _)| text == "1×")
+        };
+        let away = || vec![Event::PointerMoved(pos2(180.0, 200.0))];
+        assert!(bar(0.0, away()));
+        assert!(bar(2.0, vec![]));
+        assert!(!bar(2.0, vec![]), "a still mouse over the video");
+        assert!(bar(0.0, vec![Event::PointerMoved(pos2(180.0, 210.0))]), "it moved again");
+        assert!(bar(0.0, vec![Event::PointerMoved(pos2(180.0, 490.0))]));
+        assert!(bar(10.0, vec![]), "a still mouse on the bar");
+        assert!(bar(0.0, away()));
+        assert!(!bar(4.0, vec![]));
     }
 
     #[test]
