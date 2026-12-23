@@ -15536,6 +15536,7 @@ pub struct CacheChat {
     previous_top: f32,
     /// Keep the event's scroll rate while egui drains its smoothed wheel delta.
     history_scroll_multiplier: f32,
+    kinetic_scroll: crate::kinetic_scroll::KineticScroll,
     fixture_arrivals: VecDeque<(Duration, MessageRow)>,
     fixture_started: Option<Instant>,
     pictures: Pictures,
@@ -16907,6 +16908,7 @@ impl CacheChat {
             prepend: 0,
             previous_top: 0.0,
             history_scroll_multiplier: MESSAGE_HISTORY_TRACKPAD_SCROLL_MULTIPLIER,
+            kinetic_scroll: Default::default(),
             fixture_arrivals: VecDeque::new(),
             fixture_started: None,
             pictures: Pictures::with_budget(power_saving.texture_budget_bytes()),
@@ -46854,7 +46856,10 @@ impl CacheChat {
 
 impl eframe::App for CacheChat {
     /// `--fixture-pointer=x,y` holds the pointer there, for screenshots.
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // In the photo viewer the same gesture zooms.
+        let glide = self.media_viewer.is_none() && crate::power::effects_allowed(ctx);
+        self.kinetic_scroll.update(input, glide);
         if !self.live
             && let Some((x, y)) = std::env::args()
                 .find_map(|arg| arg.strip_prefix("--fixture-pointer=")?.split_once(',').map(|(x, y)| (x.parse(), y.parse())))
@@ -47024,6 +47029,9 @@ impl eframe::App for CacheChat {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx();
+        if self.kinetic_scroll.active() {
+            ctx.request_repaint();
+        }
         let has_user_input = ctx.input(|input| !input.events.is_empty());
         self.repaint_diagnostics.record_frame(has_user_input);
         crate::sticker_anim::retire_idle();

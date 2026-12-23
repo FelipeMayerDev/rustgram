@@ -13,6 +13,7 @@ mod appearance;
 mod about_dialog;
 mod bubble;
 mod motion;
+mod kinetic_scroll;
 mod power;
 mod cache_chat;
 mod single_instance;
