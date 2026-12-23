@@ -35,6 +35,7 @@ const V1_DATE_PILL_SLOT_HEIGHT: f32 = 44.0;
 /// Narrowest quote still painted beside a bare sticker, as in tdesktop
 /// (half its minimum message width plus padding); below it they stack.
 const STICKER_SIDE_REPLY_MIN_W: f32 = 90.0;
+const SIDE_REPLY_GAP: f32 = 6.0;
 
 /// Returns the centered chat bubble column (`max-width: 696px`) when Visual v2 is active,
 /// or the full `history` rect untouched in Classic v1.
@@ -236,17 +237,6 @@ fn reply_box_style(
     }
 }
 
-fn v1_sticker_reply_box_style() -> ReplyBoxStyle {
-    ReplyBoxStyle {
-        radius: 5,
-        bar_width: 2.5,
-        bar_radius: CornerRadius::same(2),
-        bg: Color32::from_rgba_unmultiplied(0x17, 0x21, 0x2B, 230),
-        bar_color: Color32::WHITE,
-        text_color: Color32::WHITE,
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DatePillGeometry {
     size: egui::Vec2,
@@ -288,9 +278,9 @@ fn media_time_pill_rect(area: Rect, meta: egui::Vec2, ticks_w: f32, views_w: f32
     Rect::from_min_size(area.right_bottom() - size - vec2(6.0, 6.0), size)
 }
 
-fn sticker_size(row: &MessageRow, limit: f32, is_v2: bool) -> egui::Vec2 {
+fn sticker_size(row: &MessageRow, limit: f32) -> egui::Vec2 {
     let side = limit.min(220.0);
-    if is_v2 && row.image_w > 0 && row.image_h > 0 {
+    if row.image_w > 0 && row.image_h > 0 {
         let size = vec2(row.image_w as f32, row.image_h as f32);
         return size * (side / size.x.max(size.y));
     }
@@ -304,8 +294,9 @@ fn transparent_media(row: &MessageRow) -> bool {
 }
 
 /// Width kept for the bare media itself, gap to the quote included.
-fn bare_media_reserve(row: &MessageRow) -> f32 {
-    if row.kind == "round" { ROUND_VIDEO_SIDE + 16.0 } else { 236.0 }
+fn bare_media_reserve(row: &MessageRow, limit: f32) -> f32 {
+    SIDE_REPLY_GAP
+        + if row.kind == "round" { ROUND_VIDEO_SIDE } else { sticker_size(row, limit).x }
 }
 
 /// Reserve the transparent sticker canvas at one side and leave room for
@@ -2178,7 +2169,7 @@ impl Bubble {
         let is_sticker = row.kind == "sticker";
         let bare_sticker = transparent_media(row);
         let sticker_reply_stacked = bare_sticker
-            && limit < bare_media_reserve(row) + STICKER_SIDE_REPLY_MIN_W;
+            && limit < bare_media_reserve(row, limit) + STICKER_SIDE_REPLY_MIN_W;
         let (reply_name, reply_text, reply_color, reply_thumb, reply_thumb_sticker) = if let Some(reply_id) = row.reply_to_id {
             let target = rows
                 .binary_search_by_key(&reply_id, |r| r.id)
@@ -2247,7 +2238,7 @@ impl Bubble {
                 let quote_width = if sticker_reply_stacked {
                     limit
                 } else {
-                    (limit - bare_media_reserve(row)).max(40.0)
+                    (limit - bare_media_reserve(row, limit)).max(40.0)
                 };
                 v1_sticker_reply_text_width(quote_width, reply_thumb, reply_thumb_sticker)
             } else {
@@ -2255,12 +2246,9 @@ impl Bubble {
             };
             let name_font = appearance::themed_font(ui.ctx(), appearance::STYLE_REPLY_NAME);
             let excerpt_font = appearance::themed_font(ui.ctx(), appearance::STYLE_REPLY_TEXT);
-            let name_color = if bare_sticker { Color32::WHITE } else { bar_color };
             // tdesktop: reply name and excerpt are single ellipsized lines.
-            let name_galley = card_line(ui, name, name_font, name_color, r_w);
-            let excerpt_color = if bare_sticker {
-                Color32::WHITE
-            } else if media_excerpt {
+            let name_galley = card_line(ui, name, name_font, bar_color, r_w);
+            let excerpt_color = if media_excerpt {
                 bar_color
             } else {
                 foreground
@@ -2598,17 +2586,17 @@ impl Bubble {
             (card.width + pad_x * 2.0).min(limit).ceil()
         } else if bare_sticker && !standalone_media {
             if sticker_reply_stacked {
-                let side = if is_sticker { sticker_size(row, limit, is_v2).x } else { ROUND_VIDEO_SIDE };
+                let side = if is_sticker { sticker_size(row, limit).x } else { ROUND_VIDEO_SIDE };
                 let label_width = if is_v2 { sender_line_w.max(forward_line_w) + 16.0 } else { 0.0 };
                 content_max_w.max(label_width).max(side).min(limit).ceil()
             } else {
-                v1_bare_sticker_width(content_max_w, bare_media_reserve(row), limit)
+                v1_bare_sticker_width(content_max_w, bare_media_reserve(row, limit), limit)
             }
         } else if standalone_media {
             if standalone_emoji {
                 (if large_emoji { 128.0_f32 } else { 96.0_f32 }).min(limit)
             } else if is_sticker {
-                sticker_size(row, limit, is_v2).x.floor()
+                sticker_size(row, limit).x.floor()
             } else if row.kind == "round" {
                 ROUND_VIDEO_SIDE.min(limit).floor()
             } else if classic_aspect_media && !is_v2 {
@@ -2666,18 +2654,12 @@ impl Bubble {
 
         let mut media_width = 0.0;
         let media = if has_media {
-            if is_sticker && bare_sticker && is_v2 {
-                let size = sticker_size(row, limit, is_v2);
+            if is_sticker && bare_sticker {
+                let size = sticker_size(row, limit);
                 media_width = size.x.min(width);
                 size.y
             } else if is_sticker {
-                media_width = (if standalone_media {
-                    width
-                } else if bare_sticker {
-                    220.0_f32.min(limit)
-                } else {
-                    width - pad_x * 2.0
-                })
+                media_width = (if standalone_media { width } else { width - pad_x * 2.0 })
                 .min(220.0)
                 .max(80.0);
                 media_width
@@ -3581,7 +3563,7 @@ impl Bubble {
                     if self.sticker_reply_stacked {
                         inner_w
                     } else {
-                        (inner_w - bare_media_reserve(row)).max(40.0)
+                        (inner_w - self.media_width - SIDE_REPLY_GAP).max(40.0)
                     }
                 } else {
                     inner_w
@@ -3589,16 +3571,17 @@ impl Bubble {
                 // The media hugs the chat's edge and the quote faces the middle,
                 // whichever side the settings put these messages on.
                 let reply_x = if side_sticker_reply && self.left_aligned {
-                    (rect.right() - self.pad_x - reply_width).max(inner_x)
+                    (rect.right() - reply_width).max(inner_x)
                 } else {
                     inner_x
                 };
                 let area = Rect::from_min_size(pos2(reply_x, y), vec2(reply_width, rh));
-                let rstyle = if bare_sticker {
-                    v1_sticker_reply_box_style()
-                } else {
-                    reply_box_style(row.outgoing, self.reply_color, is_v2, colors)
-                };
+                let rstyle = reply_box_style(row.outgoing, self.reply_color, is_v2, colors);
+                if bare_sticker {
+                    // Some themes tint the bubble with a translucent quote;
+                    // there is no bubble here, so bring its color along.
+                    p.rect_filled(area, rstyle.radius, bubble_fill);
+                }
                 p.rect_filled(area, rstyle.radius, rstyle.bg);
                 p.rect_filled(
                     Rect::from_min_size(area.min, vec2(rstyle.bar_width, area.height())),
@@ -5258,7 +5241,7 @@ mod tests {
     }
 
     #[test]
-    fn classic_sticker_reply_excerpt_elides_and_uses_neutral_white_style() {
+    fn classic_sticker_reply_excerpt_elides() {
         let ctx = egui::Context::default();
         appearance::apply_theme(&ctx, theme::DEFAULT_THEME);
         let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -5271,10 +5254,6 @@ mod tests {
             );
             assert!(galley.text().ends_with('…'));
             assert!(galley.size().x <= 130.0);
-            let style = super::v1_sticker_reply_box_style();
-            assert_eq!(style.bg, Color32::from_rgba_unmultiplied(0x17, 0x21, 0x2B, 230));
-            assert_eq!(style.bar_color, Color32::WHITE);
-            assert_eq!(style.text_color, Color32::WHITE);
         });
         result.textures_delta.clear();
     }
@@ -5292,17 +5271,17 @@ mod tests {
         let rows = [target, reply];
         let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
             let bubble = Bubble::measure(
-                ui, &rows, 1, 320.0, false, false, false, theme, 1.0, false, None, None,
+                ui, &rows, 1, 300.0, false, false, false, theme, 1.0, false, None, None,
             &Default::default(),
             );
             assert!(bubble.reply_thumb);
             assert!(bubble.reply_thumb_sticker);
             assert!(bubble.sticker_reply_stacked);
             assert_eq!(bubble.media, 220.0);
-            assert!(bubble.width <= 320.0);
+            assert!(bubble.width <= 300.0);
             assert_eq!(
                 bubble.reply_name.as_ref().unwrap().job.sections[0].format.color,
-                Color32::WHITE,
+                theme.colors.msg_out_reply_bar_color,
             );
         });
         result.textures_delta.clear();
@@ -5381,6 +5360,7 @@ mod tests {
                 let target = test_message(1, false, 11, "Ana", "Mensagem original citada");
                 let mut reply = test_message(2, outgoing, 12, "Bia", "");
                 reply.kind = "sticker".into();
+                (reply.image_w, reply.image_h) = (512, 456);
                 reply.reply_to_id = Some(1);
                 let rows = [target, reply];
                 let bubble = Bubble::measure_with_alignment(
@@ -5394,11 +5374,16 @@ mod tests {
                     None, None, false, false,
                 );
                 let (quote, sticker) = (painted.reply_rect.unwrap(), painted.media_rect.unwrap());
-                if left {
-                    assert!(sticker.right() <= quote.left(), "outgoing={outgoing}");
+                let gap = if left {
+                    quote.left() - sticker.right()
                 } else {
-                    assert!(quote.right() <= sticker.left(), "outgoing={outgoing}");
-                }
+                    sticker.left() - quote.right()
+                };
+                assert!((gap - super::SIDE_REPLY_GAP).abs() < 1.5, "outgoing={outgoing} gap={gap}");
+                assert_eq!(quote.top(), sticker.top());
+                // No empty band above a sticker that is not square.
+                let ratio = sticker.width() / sticker.height();
+                assert!((ratio - 512.0 / 456.0).abs() < 0.02, "{ratio}");
             }
         });
         result.textures_delta.clear();
@@ -5762,8 +5747,7 @@ mod tests {
         row.kind = "sticker".into();
         row.image_w = 500;
         row.image_h = 300;
-        assert_eq!(super::sticker_size(&row, 520.0, true), vec2(220.0, 132.0));
-        assert_eq!(super::sticker_size(&row, 520.0, false), vec2(220.0, 220.0));
+        assert_eq!(super::sticker_size(&row, 520.0), vec2(220.0, 132.0));
         row.outgoing = true;
         row.reply_to_id = Some(1);
         row.id = 2;
