@@ -417,7 +417,7 @@ async fn read_body(
 }
 
 /// A small answer (JSON, the sums file) in memory.
-async fn get_small(proxy: &ProxyConfig, url: &str) -> Result<Vec<u8>, UiError> {
+pub(crate) async fn get_small(proxy: &ProxyConfig, url: &str) -> Result<Vec<u8>, UiError> {
     let (stream, length, chunked) = open(proxy, url).await?;
     let mut body = Vec::new();
     read_body(stream, length, chunked, |piece| {

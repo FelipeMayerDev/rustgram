@@ -1772,37 +1772,91 @@ pub async fn send_picker_media_as(
 ) -> Result<MessageRow, UiError> {
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
-    let document = tl::types::InputMediaDocument {
+    let document = input_document(&media.raw);
+    send_media(&handles, peer_id, peer, reply_to, document, send_as_id, silent).await
+}
+
+fn input_document(document: &tl::types::Document) -> tl::enums::InputMedia {
+    tl::types::InputMediaDocument {
         spoiler: false,
         id: tl::types::InputDocument {
-            id: media.id,
-            access_hash: media.raw.access_hash,
-            file_reference: media.raw.file_reference.clone(),
+            id: document.id,
+            access_hash: document.access_hash,
+            file_reference: document.file_reference.clone(),
         }.into(),
         video_cover: None,
         video_timestamp: None,
         ttl_seconds: None,
         query: None,
-    };
+    }
+    .into()
+}
+
+/// Sends media Telegram already has, without a caption.
+async fn send_media(
+    handles: &crate::tg::Handles,
+    peer_id: i64,
+    peer: PeerRef,
+    reply_to: Option<i32>,
+    media: tl::enums::InputMedia,
+    send_as_id: Option<i64>,
+    silent: bool,
+) -> Result<MessageRow, UiError> {
     if let Some(send_as_id) = send_as_id {
         return send_media_with_send_as(
-            &handles,
-            peer_id,
-            peer,
-            reply_to,
-            document.into(),
-            String::new(),
-            Vec::new(),
-            send_as_id,
-            silent,
+            handles, peer_id, peer, reply_to, media, String::new(), Vec::new(), send_as_id, silent,
         )
         .await;
     }
     let message = grammers_client::message::InputMessage::new()
         .reply_to(reply_to)
-        .media(document)
+        .media(media)
         .silent(silent);
-    send_and_cache(&handles, peer_id, peer, message).await
+    send_and_cache(handles, peer_id, peer, message).await
+}
+
+/// Sends a point on the map.
+pub async fn send_location(
+    tg: &Telegram,
+    peer_id: i64,
+    reply_to: Option<i32>,
+    (lat, long): (f64, f64),
+    send_as_id: Option<i64>,
+    silent: bool,
+) -> Result<MessageRow, UiError> {
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let media = tl::types::InputMediaGeoPoint {
+        geo_point: tl::types::InputGeoPoint { lat, long, accuracy_radius: None }.into(),
+    };
+    send_media(&handles, peer_id, peer, reply_to, media.into(), send_as_id, silent).await
+}
+
+/// Sends the file of a message from any chat as a new message.
+pub async fn send_file_of(
+    tg: &Telegram,
+    peer_id: i64,
+    reply_to: Option<i32>,
+    (from_peer, id): (i64, i32),
+    send_as_id: Option<i64>,
+    silent: bool,
+) -> Result<MessageRow, UiError> {
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let source = resolve_peer(&handles, from_peer).await?;
+    // Asked again: the file reference expires and the protection can change.
+    let message = handles.client.get_messages_by_id(source, &[id]).await?.into_iter().next().flatten();
+    let message = message.ok_or_else(|| UiError::new("NOT_FOUND", "message not found"))?;
+    if chats::is_protected(&message) {
+        return Err(UiError::new("PROTECTED_CONTENT", "Telegram does not allow forwarding protected messages"));
+    }
+    let Some(grammers_client::media::Media::Document(document)) = message.media() else {
+        return Err(UiError::new("NOT_FOUND", "the message has no file"));
+    };
+    let Some(tl::enums::Document::Document(raw)) = &document.raw.document else {
+        return Err(UiError::new("NOT_FOUND", "the message has no file"));
+    };
+    send_media(&handles, peer_id, peer, reply_to, input_document(raw), send_as_id, silent).await
 }
 
 /// Uploads `bytes` to Telegram, reporting progress under `token`.
@@ -2540,7 +2594,8 @@ pub async fn global_search_pager(
     kind: Option<&str>,
 ) -> Result<GlobalSearchPager, UiError> {
     let query = query.trim();
-    if query.chars().count() < 2 {
+    // With a filter, no text lists the newest ones.
+    if query.chars().count() < 2 && (kind.is_none() || !query.is_empty()) {
         return Err(UiError::new("BAD_REQUEST", "search query is too short"));
     }
     let mut iter = tg.handles().await?.client.search_all_messages().query(query);

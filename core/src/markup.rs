@@ -26,8 +26,14 @@ enum Kind {
     Pre,
 }
 
+/// Starts a text that is CommonMark as a whole, as the article editor writes.
+pub const ARTICLE: char = '\u{1}';
+
 /// Splits `text` into the plain text to send and its formatting.
 pub fn parse(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
+    if let Some(source) = text.strip_prefix(ARTICLE) {
+        return crate::markdown::convert(source);
+    }
     let mut out = String::with_capacity(text.len());
     let mut units: i32 = 0; // UTF-16 length of `out`
     let mut open: Vec<(Kind, i32)> = Vec::new();
