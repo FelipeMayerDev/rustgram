@@ -382,14 +382,20 @@ fn attachment_progress_items(paths: &[PathBuf]) -> Vec<AttachmentItemProgress> {
         .collect()
 }
 
-/// Upload bubbles are the only transient rows that carry a local file.
+/// Upload bubbles are the only local rows that carry a file.
 fn is_upload_row(row: &MessageRow) -> bool {
-    row.send_state.is_transient() && !row.file_name.is_empty()
+    row.send_state.is_local() && !row.file_name.is_empty()
 }
 
 /// Newest id confirmed by Telegram; optimistic bubbles use made-up ids.
 fn last_sent_id(history: &[MessageRow]) -> Option<i32> {
     history.iter().rev().find(|row| row.send_state.is_sent()).map(|row| row.id)
+}
+
+/// How many rows of a page the server returned; kept copies of deleted
+/// messages come on top of the page size.
+fn server_row_count(rows: &[MessageRow]) -> usize {
+    rows.iter().filter(|row| row.send_state.is_sent()).count()
 }
 
 /// Optimistic bubbles for queued attachments: a heavily downscaled preview
@@ -2282,7 +2288,7 @@ fn merge_cached_rows(history: &mut Vec<MessageRow>, rows: Vec<MessageRow>) -> bo
                 inserted = true;
             }
             // An optimistic bubble's made-up id never hides the real message.
-            Ok(index) if history[index].send_state.is_transient() => {
+            Ok(index) if history[index].send_state.is_local() => {
                 history[index] = row;
                 inserted = true;
             }
@@ -2335,7 +2341,8 @@ fn stale_cached_first_page_ids(
     limit: usize,
 ) -> Vec<i32> {
     let fresh_ids: HashSet<_> = remote_rows.iter().map(|row| row.id).collect();
-    let lower = if remote_rows.len() < limit {
+    // Kept copies never lie below the server's oldest row of a full page.
+    let lower = if server_row_count(remote_rows) < limit {
         0
     } else {
         remote_rows.iter().map(|row| row.id).min().unwrap_or(i32::MAX)
@@ -3886,6 +3893,10 @@ pub(crate) enum Request {
     },
     PeerInfo(i64),
     PeerPresence(i64),
+    /// The two opt-in local records of Privacy & Security.
+    LocalRecords { keep_deleted: bool, estimate_activity: bool },
+    /// Drop the kept copy of a message that is already gone from the server.
+    ForgetDeleted { peer: i64, id: i32 },
     PeerOnlines(i64, u64),
     MyAccount,
     GroupMembers(i64),
@@ -4495,6 +4506,7 @@ fn pending_text_row(peer: i64, text: &str, reply: Option<i32>) -> MessageRow {
         special_media: None,
         outgoing: true,
         protected: false,
+        expires: false,
         edited: false,
         send_state: chats::SendState::Pending,
         image_w: 0,
@@ -4724,6 +4736,8 @@ pub(crate) enum Update {
     SharedJoined(Result<(), String>),
     PeerInfo(i64, Result<online::PeerInfo, String>),
     PeerPresence(i64, Option<chats::Presence>),
+    /// Changing or erasing the local records failed.
+    LocalRecordsFailed(String),
     PeerOnlines(i64, u64, Option<i32>),
     MyAccount(Result<AccountProfile, String>),
     GroupMembers(i64, Result<Vec<online::GroupMember>, String>),
@@ -7344,6 +7358,7 @@ fn fixture_message(peer: i64, id: i32, text: &str, date: i64) -> MessageRow {
         special_media: None,
         outgoing,
         protected: false,
+        expires: false,
         edited: false,
         send_state: chats::SendState::Sent,
         image_w: 0,
@@ -8127,7 +8142,7 @@ fn worker(
                     revision,
                     before,
                     rows: database(&profile, &mut connection).and_then(|db| {
-                        chats::load_messages(db, peer, before, PAGE_SIZE)
+                        chats::load_page(db, peer, before, PAGE_SIZE)
                             .map_err(|err| err.to_string())
                     }),
                 },
@@ -8209,6 +8224,8 @@ fn worker(
                 | Request::SetSilent { .. }
                 | Request::PeerInfo(_)
                 | Request::PeerPresence(_)
+                | Request::LocalRecords { .. }
+                | Request::ForgetDeleted { .. }
                 | Request::PeerOnlines(_, _)
                 | Request::GroupMembers(_)
                 | Request::SendAs(_)
@@ -8560,7 +8577,7 @@ fn online_worker(
                 && !page_telegram.is_locked()
                 && let Ok(rows) = database(&Ok(page_profile.clone()), &mut connection)
                     .and_then(|db| {
-                        chats::load_messages(db, request.peer, None, PAGE_SIZE)
+                        chats::load_page(db, request.peer, None, PAGE_SIZE)
                             .map_err(|error| error.to_string())
                     })
             {
@@ -8896,6 +8913,7 @@ fn online_worker(
             && !matches!(
                 request,
                 Request::CacheSize | Request::CacheUsage | Request::ClearCache
+                    | Request::LocalRecords { .. } | Request::ForgetDeleted { .. }
             )
         {
             if let Request::Attach { job_id, peer, .. } = request {
@@ -9393,7 +9411,25 @@ fn online_worker(
                     if let Ok(Some(presence)) = online::peer_presence(&telegram, peer).await {
                         sink.publish(Update::PeerPresence(peer, Some(presence)));
                     }
+                    if chats::tracks_activity()
+                        && let Ok(at @ 1..) = online::last_activity(&telegram, peer).await
+                    {
+                        sink.publish(Update::Event(vec![UiEvent::LastActivity { user_id: peer, at }]));
+                    }
                 });
+            }
+            Request::LocalRecords { keep_deleted, estimate_activity } => {
+                if let Err(error) = runtime.block_on(online::set_local_records(&telegram, keep_deleted, estimate_activity)) {
+                    sink.publish(Update::LocalRecordsFailed(live_error(error)));
+                }
+            }
+            Request::ForgetDeleted { peer, id } => {
+                match runtime.block_on(online::forget_deleted(&telegram, peer, &[id])) {
+                    Ok(()) => sink.publish(Update::Event(vec![UiEvent::Deleted {
+                        peer_id: Some(peer), ids: vec![id], kept: Vec::new(),
+                    }])),
+                    Err(error) => sink.publish(Update::LocalRecordsFailed(live_error(error))),
+                }
             }
             Request::MyAccount => {
                 let sink = sink.clone();
@@ -9916,6 +9952,7 @@ fn online_worker(
                     sink.publish(Update::Event(vec![UiEvent::Deleted {
                         peer_id: Some(peer),
                         ids: ids.clone(),
+                        kept: Vec::new(),
                     }]));
                 }
                 sink.publish(Update::DeleteMessages {
@@ -9941,6 +9978,7 @@ fn online_worker(
                     sink.publish(Update::Event(vec![UiEvent::Deleted {
                         peer_id: Some(peer),
                         ids: ids.clone(),
+                        kept: Vec::new(),
                     }]));
                 }
                 sink.publish(Update::DeleteMessages {
@@ -12698,11 +12736,24 @@ fn settings_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static
     ]
 }
 
+/// What the local records page and its dialogs warn about.
+const TERMS_WARNING: &str = "These options may violate Telegram's Terms of Service. Telegram could limit or ban your account. Use them at your own risk.";
+
+/// A question the local records page waits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalRecordsPrompt {
+    GhostMode,
+    KeepDeleted,
+    EstimateActivity,
+    ForgetDeleted,
+}
+
 fn rustgram_nav_items() -> &'static [(&'static str, Icon, &'static str, &'static str)] {
     &[
         ("themes", Icon::Wallpaper, "Themes", "theme rustgram omarchy light dark system high contrast tema temas claro escuro sistema alto contraste conversa"),
         ("appearance", Icon::AllChats, "Appearance", "message alignment incoming outgoing left right private chats groups alinhamento esquerda direita mensagens conversas privadas grupos"),
         ("performance", Icon::Animations, "Performance and diagnostics", "texturas textura memória cache texture repaint diagnóstico"),
+        ("local-records", Icon::Delete, "Ghost mode and deleted messages", "ghost mode read receipts deleted messages last seen activity online modo fantasma confirmação de leitura mensagens apagadas excluídas visto por último atividade"),
         ("mcp", Icon::Bot, "MCP · Telegram", "mcp integrations servidor integrações permissões escopo ferramentas"),
         ("settings-nav-about", Icon::InfoSidebar, "About", "about version help sobre versão"),
     ]
@@ -13083,6 +13134,21 @@ fn settings_text(source: &str, language: &str) -> String {
         "Decrypting profile data…" => "Descriptografando os dados do perfil…",
         "Turn off passcode" => "Desativar senha",
         "Blocked Users" => "Usuários bloqueados",
+        "Ghost mode" => "Modo fantasma",
+        "Opening a chat, playing a voice message or viewing a story does not tell the other person. Chats stay unread until you mark them as read. Sending a message or reacting still shows that you are active." => "Abrir uma conversa, ouvir um áudio ou ver um story não avisa a outra pessoa. As conversas continuam não lidas até você marcá-las como lidas. Enviar mensagem ou reagir ainda mostra que você está ativo.",
+        "Turn on ghost mode?" => "Ativar o modo fantasma?",
+        "Keep deleted messages" => "Manter mensagens apagadas",
+        "Messages other people delete stay visible on this device, marked as deleted. Only messages Rustgram had already received; never self-deleting ones." => "As mensagens que outras pessoas apagarem continuam visíveis neste dispositivo, marcadas como apagadas. Vale só para as que o Rustgram já recebeu, nunca para as temporárias.",
+        "Estimate last activity" => "Estimar última atividade",
+        "When someone hides their last seen time, show when they last wrote, typed, reacted or read your messages. It is approximate." => "Quando alguém oculta o visto por último, mostra quando a pessoa escreveu, digitou, reagiu ou leu suas mensagens pela última vez. É aproximado.",
+        "Ghost mode and deleted messages" => "Modo fantasma e mensagens apagadas",
+        TERMS_WARNING => "Estas opções podem violar os Termos de Serviço do Telegram. O Telegram pode limitar ou banir a sua conta. Use por sua conta e risco.",
+        "Keep deleted messages?" => "Manter mensagens apagadas?",
+        "Estimate last activity?" => "Estimar última atividade?",
+        "Turn on anyway" => "Ativar mesmo assim",
+        "Stop keeping deleted messages?" => "Parar de manter mensagens apagadas?",
+        "The copies already saved on this device will be erased." => "As cópias já salvas neste dispositivo serão apagadas.",
+        "Erase copies" => "Apagar cópias",
         "Unblocking…" => "Desbloqueando…",
         "Unblock" => "Desbloquear",
         "Nobody is blocked." => "Ninguém está bloqueado.",
@@ -15356,6 +15422,12 @@ pub struct CacheChat {
     peer_info: HashMap<i64, online::PeerInfo>,
     peer_info_requested: HashSet<i64>,
     peer_presence_requested: HashSet<i64>,
+    /// User → last sign of activity, filled only while `estimate_activity`.
+    last_activity: HashMap<i64, i64>,
+    ghost_mode: bool,
+    keep_deleted_messages: bool,
+    estimate_activity: bool,
+    local_records_prompt: Option<LocalRecordsPrompt>,
     peer_onlines_asked: HashMap<i64, std::time::Instant>,
     peer_onlines: HashMap<i64, Option<i32>>,
     peer_onlines_latest_request: HashMap<i64, u64>,
@@ -16674,6 +16746,10 @@ impl CacheChat {
                 })
                 .expect("spawn mcp-wake-boot");
         }
+        if live {
+            online::set_ghost_mode(preferences.ghost_mode);
+            chats::set_local_records(preferences.keep_deleted_messages, preferences.estimate_activity);
+        }
         let power_saving = preferences.power_saving.normalized();
         let mut app = Self {
             viewer_fullscreen_restore: None,
@@ -16765,6 +16841,11 @@ impl CacheChat {
             peer_info: HashMap::new(),
             peer_info_requested: HashSet::new(),
             peer_presence_requested: HashSet::new(),
+            last_activity: HashMap::new(),
+            ghost_mode: preferences.ghost_mode,
+            keep_deleted_messages: preferences.keep_deleted_messages,
+            estimate_activity: preferences.estimate_activity,
+            local_records_prompt: None,
             peer_onlines_asked: HashMap::new(),
             peer_onlines: HashMap::new(),
             peer_onlines_latest_request: HashMap::new(),
@@ -19671,7 +19752,7 @@ impl CacheChat {
             if let Ok(mut rows) = sync_page
                 && !rows.is_empty()
             {
-                self.more = rows.len() == PAGE_SIZE;
+                self.more = server_row_count(&rows) == PAGE_SIZE;
                 resolve_forward_names(&mut rows, &self.dialogs);
                 // The store reads newest-first; `history` is ascending by id
                 // and every merge binary-searches it. Assigning the raw page
@@ -19714,7 +19795,8 @@ impl CacheChat {
         self.pinned_list_open = false;
         self.confirm_cancel_schedule = None;
         self.load_scheduled(peer);
-        if self.connected {
+        // Ghost mode leaves it to the menu, the shortcut and the tray.
+        if self.connected && !self.ghost_mode {
             self.mark_read(peer);
         }
     }
@@ -20069,8 +20151,8 @@ impl CacheChat {
             JumpOrigin::Above
         };
         if rows.iter().any(|row| row.id == id) {
-            let older = rows.iter().filter(|row| row.id <= id).count();
-            let newer = rows.len() - older;
+            let older = rows.iter().filter(|row| row.id <= id && row.send_state.is_sent()).count();
+            let newer = server_row_count(&rows) - older;
             let centered = matches!(window, PageWindow::Around(_));
             self.more = older >= if centered { PAGE_SIZE / 2 } else { PAGE_SIZE };
             resolve_forward_names(&mut rows, &self.dialogs);
@@ -21140,6 +21222,160 @@ impl CacheChat {
         }
     }
 
+    /// The Rustgram menu page of the two opt-in local records.
+    fn local_records_card(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
+        egui::Frame::new()
+            .fill(theme.colors.window_bg)
+            .stroke(egui::Stroke::new(1.0, theme.colors.border))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::same(18))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(settings_text(TERMS_WARNING, &self.language))
+                        .color(theme.colors.attention_button_fg),
+                );
+                ui.add_enabled_ui(!self.cache_only, |ui| {
+                    // The switches follow the saved choice, so they only move
+                    // once the dialog is confirmed.
+                    let mut ghost = self.ghost_mode;
+                    if notification_option(
+                        ui,
+                        &mut ghost,
+                        &settings_text("Ghost mode", &self.language),
+                        &settings_text("Opening a chat, playing a voice message or viewing a story does not tell the other person. Chats stay unread until you mark them as read. Sending a message or reacting still shows that you are active.", &self.language),
+                        theme.colors.dialogs_text_fg,
+                    ) {
+                        if ghost {
+                            self.local_records_prompt = Some(LocalRecordsPrompt::GhostMode);
+                        } else {
+                            self.set_ghost_mode(false);
+                        }
+                    }
+                    let mut keep = self.keep_deleted_messages;
+                    if notification_option(
+                        ui,
+                        &mut keep,
+                        &settings_text("Keep deleted messages", &self.language),
+                        &settings_text("Messages other people delete stay visible on this device, marked as deleted. Only messages Rustgram had already received; never self-deleting ones.", &self.language),
+                        theme.colors.dialogs_text_fg,
+                    ) {
+                        self.local_records_prompt = Some(if keep {
+                            LocalRecordsPrompt::KeepDeleted
+                        } else {
+                            LocalRecordsPrompt::ForgetDeleted
+                        });
+                    }
+                    let mut estimate = self.estimate_activity;
+                    if notification_option(
+                        ui,
+                        &mut estimate,
+                        &settings_text("Estimate last activity", &self.language),
+                        &settings_text("When someone hides their last seen time, show when they last wrote, typed, reacted or read your messages. It is approximate.", &self.language),
+                        theme.colors.dialogs_text_fg,
+                    ) {
+                        if estimate {
+                            self.local_records_prompt = Some(LocalRecordsPrompt::EstimateActivity);
+                        } else {
+                            self.set_estimate_activity(false);
+                        }
+                    }
+                });
+            });
+    }
+
+    fn set_ghost_mode(&mut self, on: bool) {
+        self.ghost_mode = on;
+        // At once: a read receipt that slips out cannot be taken back.
+        if self.live {
+            online::set_ghost_mode(on);
+        }
+        self.save_now = true;
+    }
+
+    fn set_estimate_activity(&mut self, on: bool) {
+        self.estimate_activity = on;
+        self.last_activity.clear();
+        // Each chat asks again, now with or without the estimate.
+        self.peer_presence_requested.clear();
+        self.apply_local_records();
+    }
+
+    fn apply_local_records(&mut self) {
+        self.save_now = true;
+        // Takes effect at once; the worker only erases what was turned off.
+        if self.live {
+            chats::set_local_records(self.keep_deleted_messages, self.estimate_activity);
+        }
+        let _ = self.request.send(Request::LocalRecords {
+            keep_deleted: self.keep_deleted_messages,
+            estimate_activity: self.estimate_activity,
+        });
+    }
+
+    /// Warns before a local record is turned on, and before the kept copies,
+    /// which nothing can bring back, are erased.
+    fn local_records_window(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.local_records_prompt else {
+            return;
+        };
+        let (title, description, confirm) = match prompt {
+            LocalRecordsPrompt::GhostMode => ("Turn on ghost mode?", TERMS_WARNING, "Turn on anyway"),
+            LocalRecordsPrompt::KeepDeleted => ("Keep deleted messages?", TERMS_WARNING, "Turn on anyway"),
+            LocalRecordsPrompt::EstimateActivity => ("Estimate last activity?", TERMS_WARNING, "Turn on anyway"),
+            LocalRecordsPrompt::ForgetDeleted => (
+                "Stop keeping deleted messages?",
+                "The copies already saved on this device will be erased.",
+                "Erase copies",
+            ),
+        };
+        let response = crate::confirmation_dialog::show(
+            ctx,
+            "local_records_prompt",
+            crate::confirmation_dialog::ConfirmationDialog {
+                title: &settings_text(title, &self.language),
+                description: &settings_text(description, &self.language),
+                warning: None,
+                note: None,
+                checkbox: None,
+                cancel_label: &settings_text("Cancel", &self.language),
+                confirm_label: &settings_text(confirm, &self.language),
+                confirm_enabled: true,
+                destructive: true,
+            },
+        );
+        if response == crate::confirmation_dialog::Response::Open {
+            return;
+        }
+        self.local_records_prompt = None;
+        if response != crate::confirmation_dialog::Response::Confirmed {
+            return;
+        }
+        match prompt {
+            LocalRecordsPrompt::GhostMode => self.set_ghost_mode(true),
+            LocalRecordsPrompt::KeepDeleted => {
+                self.keep_deleted_messages = true;
+                self.apply_local_records();
+            }
+            LocalRecordsPrompt::EstimateActivity => self.set_estimate_activity(true),
+            LocalRecordsPrompt::ForgetDeleted => {
+                self.keep_deleted_messages = false;
+                let deleted = |row: &MessageRow| row.send_state == chats::SendState::Deleted;
+                self.history.retain(|row| !deleted(row));
+                for rows in self.page_stashes.values_mut() {
+                    rows.retain(|row| !deleted(row));
+                }
+                self.layout_stashes.clear();
+                self.layout.clear();
+                self.apply_local_records();
+            }
+        }
+    }
+
+    /// The status line of a private chat, estimated when it is hidden.
+    fn presence_label(&self, peer: i64, presence: &chats::Presence) -> String {
+        crate::rich_text::format_presence_or_activity(presence, self.last_activity.get(&peer).copied().unwrap_or(0))
+    }
+
     fn unblock_confirmation_window(&mut self, ctx: &egui::Context) {
         let Some(user) = self.confirm_unblock_user.clone() else {
             return;
@@ -21228,7 +21464,7 @@ impl CacheChat {
         }
         resolve_forward_names(&mut rows, &self.dialogs);
         let establish_history = !self.history_established;
-        self.more = rows.len() == PAGE_SIZE;
+        self.more = server_row_count(&rows) == PAGE_SIZE;
         if let Some(peer) = self.peer.filter(|_| rows.iter().any(image_message)) {
             self.load_photo_reactions(peer);
         }
@@ -21302,7 +21538,7 @@ impl CacheChat {
                 .ok_or_else(|| String::from("sem perfil"))?;
             *guard = Some(profile.open()?);
         }
-        chats::load_messages(guard.as_ref().expect("db connection"), peer, None, PAGE_SIZE)
+        chats::load_page(guard.as_ref().expect("db connection"), peer, None, PAGE_SIZE)
             .map_err(|error| error.to_string())
     }
 
@@ -21508,7 +21744,8 @@ impl CacheChat {
         };
         let dialog = &mut self.dialogs[index];
         set_dialog_preview(dialog, message);
-        if self.peer != Some(peer_id)
+        // Ghost mode reads nothing, so the open chat keeps counting too.
+        if (self.peer != Some(peer_id) || self.ghost_mode)
             && !message.outgoing
             && dialog.read_inbox.is_none_or(|read| message.id > read)
         {
@@ -21696,6 +21933,8 @@ impl CacheChat {
         self.peer_info.clear();
         self.peer_info_requested.clear();
         self.peer_presence_requested.clear();
+        self.last_activity.clear();
+        self.local_records_prompt = None;
         self.peer_onlines_asked.clear();
         self.peer_onlines.clear();
         self.peer_onlines_latest_request.clear();
@@ -22628,6 +22867,7 @@ impl CacheChat {
                     }
                     self.peer_onlines.insert(peer, online);
                 }
+                Update::LocalRecordsFailed(error) => self.notify(error),
                 Update::PeerPresence(peer, presence) => {
                     if let Some(dialog) = self.dialogs.iter_mut().find(|d| d.id == peer) {
                         dialog.presence = presence;
@@ -22831,7 +23071,7 @@ impl CacheChat {
                         Ok(mut rows) if matches!(window, PageWindow::Newer(_)) => {
                             let latest = self.latest_known_id();
                             self.newer_cursor = rows.iter().map(|r| r.id).max()
-                                .filter(|last| rows.len() >= PAGE_SIZE || *last < latest);
+                                .filter(|last| server_row_count(&rows) >= PAGE_SIZE || *last < latest);
                             resolve_forward_names(&mut rows, &self.dialogs);
                             if merge_cached_rows(&mut self.history, rows) {
                                 self.layout.clear();
@@ -22841,7 +23081,7 @@ impl CacheChat {
                             if let Some(before) = before {
                                 self.prefetch.complete(
                                     rustgram_core::prefetch::Page { peer, before },
-                                    rows.len() == PAGE_SIZE,
+                                    server_row_count(&rows) == PAGE_SIZE,
                                 );
                             }
                             self.merge_history_page(peer, before, rows, ctx, false)
@@ -23636,6 +23876,7 @@ impl CacheChat {
                                         self.event(UiEvent::Deleted {
                                             peer_id: Some(confirm.peer),
                                             ids,
+                                            kept: Vec::new(),
                                         });
                                     }
                                 }
@@ -24180,6 +24421,7 @@ impl CacheChat {
                 special_media: None,
                 outgoing: true,
                 protected: false,
+                expires: false,
                 edited: false,
                 send_state: chats::SendState::Pending,
                 image_w: width,
@@ -24241,8 +24483,8 @@ impl CacheChat {
             .collect();
         // ponytail: whole seconds; a file queued right after a text shows above it until sent.
         expected.sort_by_key(|(row, ..)| row.date);
-        let tail = self.history.iter().rposition(|row| row.send_state.is_sent()).map_or(0, |index| index + 1);
-        if !self.history[..tail].iter().any(|row| row.send_state.is_transient())
+        let tail = self.history.iter().rposition(|row| !row.send_state.is_local()).map_or(0, |index| index + 1);
+        if !self.history[..tail].iter().any(|row| row.send_state.is_local())
             && self.history[tail..]
                 .iter()
                 .map(|row| (row.id, row.send_state))
@@ -24250,7 +24492,7 @@ impl CacheChat {
         {
             return;
         }
-        self.history.retain(|row| row.send_state.is_sent());
+        self.history.retain(|row| !row.send_state.is_local());
         self.pending_previews.clear();
         let first = self.history.last().map_or(1, |row| row.id.max(0) + 1);
         for (id, (row, state, preview)) in (first..).zip(expected) {
@@ -24621,7 +24863,7 @@ impl CacheChat {
                 } else {
                     self.topic_page_stashes.get(&(peer_id, topic_id)).is_some_and(|rows| rows.binary_search_by_key(&message.id, |row| row.id).is_ok())
                 };
-                let read_here = active && self.at_bottom;
+                let read_here = active && self.at_bottom && !self.ghost_mode;
                 let mut preview_advanced = false;
                 if let Some(index) = self.dialogs.iter().position(|row| row.id == peer_id) {
                     let dialog = &mut self.dialogs[index];
@@ -24763,9 +25005,27 @@ impl CacheChat {
                 self.pinned = Pinned::default();
                 self.load_pinned(peer_id);
             }
-            UiEvent::Deleted { peer_id, ids } => {
+            UiEvent::LastActivity { user_id, at } => {
+                if self.estimate_activity {
+                    let known = self.last_activity.entry(user_id).or_default();
+                    *known = at.max(*known);
+                }
+            }
+            UiEvent::Deleted { peer_id, ids, kept } => {
                 let applies = |peer| peer_id.map_or(!channel_peer(peer), |p| p == peer);
-                let removed: HashSet<_> = ids.iter().copied().collect();
+                // A kept message stays in place, marked, and out of reach of
+                // every action that needs the server.
+                for row in self.history.iter_mut().chain(self.page_stashes.values_mut().flatten()) {
+                    if applies(row.peer_id) && row.send_state.is_sent() && kept.contains(&row.id) {
+                        row.send_state = chats::SendState::Deleted;
+                        row.buttons.clear();
+                    }
+                }
+                for peer in self.page_stashes.keys().filter(|peer| applies(**peer)) {
+                    self.layout_stashes.remove(peer);
+                }
+                let gone: HashSet<_> = ids.iter().copied().collect();
+                let removed: HashSet<_> = gone.iter().copied().filter(|id| !kept.contains(id)).collect();
                 let keep = |&(peer, id): &MediaKey| !applies(peer) || !removed.contains(&id);
                 for rows in self.page_stashes.values_mut() {
                     rows.retain(|row| keep(&(row.peer_id, row.id)));
@@ -24773,7 +25033,7 @@ impl CacheChat {
                 // The message before the deleted one becomes the preview.
                 let mut unknown = false;
                 for dialog in &mut self.dialogs {
-                    if keep(&(dialog.id, dialog.last_id)) {
+                    if !applies(dialog.id) || !gone.contains(&dialog.last_id) {
                         continue;
                     }
                     let rows = if self.peer == Some(dialog.id) && self.active_topic.is_none() {
@@ -24815,14 +25075,14 @@ impl CacheChat {
                 }
                 if let Some(peer) = self.peer.filter(|p| applies(*p)) {
                     let entry = self.deleted_ids.entry(peer).or_default();
-                    for id in &ids {
+                    for id in &removed {
                         if entry.len() >= 10_000 {
                             entry.clear();
                         }
                         entry.insert(*id);
                         self.reply_previews.remove(id);
                     }
-                    self.selection.retain(|id| !removed.contains(id));
+                    self.selection.retain(|id| !gone.contains(id));
                     if self.selection.is_empty() {
                         self.selection_anchor = None;
                     }
@@ -25553,7 +25813,10 @@ impl CacheChat {
             return;
         }
         // An unsent bubble has a made-up id: only local actions may use it.
+        // So may a message that only exists here because its copy was kept.
+        let deleted = row.send_state == chats::SendState::Deleted;
         if row.send_state.is_transient()
+            && !(deleted && matches!(action, Action::Delete))
             && !matches!(
                 action,
                 Action::Retry | Action::Discard | Action::CopyText | Action::CopyFormatted | Action::OpenUrl | Action::CopyUrl
@@ -25662,6 +25925,9 @@ impl CacheChat {
                 }).is_ok() {
                     self.translation = Some(Translation { peer: key.0, id: key.1, text: None });
                 }
+            }
+            Action::Delete if deleted => {
+                let _ = self.request.send(Request::ForgetDeleted { peer: key.0, id: key.1 });
             }
             Action::Delete => {
                 self.set_delete_confirmation(key.0, vec![key.1], false, false)
@@ -25812,6 +26078,7 @@ impl CacheChat {
                     .history
                     .iter_mut()
                     .find(|row| (row.peer_id, row.id) == key && row.media_unread)
+                    .filter(|_| !self.ghost_mode)
                 {
                     row.media_unread = false;
                     self.layout.clear();
@@ -31872,7 +32139,7 @@ impl CacheChat {
         let zoom_in_rect = image.is_some().then(&mut next_button);
         let zoom_out_rect = image.is_some().then(&mut next_button);
         let save_rect = (connected && exportable && !exporting).then(&mut next_button);
-        let forward_rect = (connected && !row.protected).then(&mut next_button);
+        let forward_rect = (connected && !row.protected && row.send_state.is_sent()).then(&mut next_button);
 
         // Tooltip order: above every app layer, including the Foreground
         // date-pill painter that punches over Foreground modals.
@@ -33138,7 +33405,7 @@ impl CacheChat {
         let screen = ctx.content_rect();
         let size = vec2(
             (screen.width() - 72.0).clamp(1.0, 480.0),
-            (screen.height() - 72.0).clamp(1.0, if self.rustgram_open && self.settings_home { 368.0 } else { 648.0 }),
+            (screen.height() - 72.0).clamp(1.0, if self.rustgram_open && self.settings_home { 412.0 } else { 648.0 }),
         );
         let frame = egui::Frame::popup(&ctx.global_style())
             .fill(theme.colors.filter_input_inactive_bg)
@@ -34038,6 +34305,10 @@ impl CacheChat {
             ) {
                 self.mcp_autostart_armed = false;
             }
+            return;
+        }
+        if section == "local-records" {
+            self.local_records_card(ui, theme);
             return;
         }
         if section == "performance" {
@@ -40294,7 +40565,7 @@ impl CacheChat {
                 self.pending_jump = None;
                 self.scroll_to_message = None;
                 self.reading_return = None;
-                self.history.retain(|row| !row.send_state.is_sent());
+                self.history.retain(|row| row.send_state.is_local());
                 self.history_established = false;
                 self.history_latest_id = None;
                 self.layout.clear();
@@ -40801,7 +41072,7 @@ impl CacheChat {
                 .as_ref()
                 .and_then(|row| row.presence.as_ref())
             {
-                match crate::rich_text::format_presence(presence).0 {
+                match self.presence_label(selected_dialog.as_ref().map_or(0, |row| row.id), presence) {
                     label if label.is_empty() => "visto há muito tempo".to_owned(),
                     label => label,
                 }
@@ -42230,7 +42501,7 @@ impl CacheChat {
                         has_members.then(|| self.online_count(dialog.id)).flatten(),
                     )
                 } else if let Some(presence) = dialog.presence.as_ref() {
-                    crate::rich_text::format_presence(presence).0
+                    self.presence_label(dialog.id, presence)
                 } else if dialog.bot {
                     "bot".to_owned()
                 } else {
@@ -42751,7 +43022,7 @@ impl CacheChat {
                             } else if dialog.kind == "channel" {
                                 member_subtitle("channel", peer_info_members, None)
                             } else if let Some(presence) = dialog.presence.as_ref() {
-                                crate::rich_text::format_presence(presence).0
+                                self.presence_label(dialog.id, presence)
                             } else if dialog.bot {
                                 "bot".to_owned()
                             } else if let Some(username) = &peer_info_username {
@@ -43020,7 +43291,7 @@ impl CacheChat {
             } else if let Some(presence) =
                 selected_dialog.as_ref().and_then(|row| row.presence.as_ref())
             {
-                crate::rich_text::format_presence(presence).0
+                self.presence_label(selected_dialog.as_ref().map_or(0, |row| row.id), presence)
             } else {
                 match selected_dialog.as_ref().map(|row| row.kind.as_str()) {
                     Some(kind @ ("group" | "supergroup" | "channel")) => {
@@ -44399,7 +44670,7 @@ impl CacheChat {
                         ui.scope_id().with((key, "reaction", reaction_index)),
                         egui::Sense::click(),
                     );
-                    if pill.clicked() && self.connected {
+                    if pill.clicked() && self.connected && row.send_state.is_sent() {
                         let _ = self.request.send(Request::React {
                             peer: key.0,
                             id: key.1,
@@ -44930,7 +45201,8 @@ impl CacheChat {
                             && !row.text.is_empty()
                             && round_trips_markdown(row),
                         translate: !fixture_select_only && regular && translatable(row),
-                        delete: !fixture_select_only && regular && !channel,
+                        delete: !fixture_select_only
+                            && ((regular && !channel) || row.send_state == chats::SendState::Deleted),
                         // `can_post` does not grant permission to remove other
                         // authors' posts; admin delete rights come from the
                         // cached PeerInfo (creator / `delete_messages`).
@@ -47146,6 +47418,7 @@ impl eframe::App for CacheChat {
             && self.report.is_none()
             && self.confirm_delete.is_none()
             && self.confirm_unblock_user.is_none()
+            && self.local_records_prompt.is_none()
             && self.forward.is_none()
             && !self.selection_active();
         let can_use_global_shortcut = can_use_chat_shortcut
@@ -47978,6 +48251,7 @@ impl eframe::App for CacheChat {
         self.photo_crop_box(ui.ctx());
         self.logout_confirmation(ui.ctx());
         self.unblock_confirmation_window(ui.ctx());
+        self.local_records_window(ui.ctx());
         self.chat_context_confirmation_window(ui.ctx());
         self.sticker_set_confirmation_window(ui.ctx());
         self.sticker_set_box_window(ui.ctx());
@@ -48058,6 +48332,9 @@ impl eframe::App for CacheChat {
                 include_muted_chats: self.notification_preferences.include_muted,
                 mute_all: self.all_notifications_muted,
                 autostart: self.autostart,
+                ghost_mode: self.ghost_mode,
+                keep_deleted_messages: self.keep_deleted_messages,
+                estimate_activity: self.estimate_activity,
                 shortcut_bindings: self.shortcut_bindings.clone(),
                 auto_lock_duration: self.auto_lock_duration,
                 auto_download: self.auto_download,
@@ -50536,11 +50813,11 @@ mod tests {
         let index = app.dialogs.iter().position(|row| row.id == peer).unwrap();
         super::set_dialog_preview(&mut app.dialogs[index], &voice);
         assert_eq!(app.dialogs[index].details.last_kind, "voice");
-        app.event(UiEvent::Deleted { peer_id: Some(peer), ids: vec![11] });
+        app.event(UiEvent::Deleted { peer_id: Some(peer), ids: vec![11], kept: Vec::new() });
         let dialog = &app.dialogs[index];
         assert_eq!((dialog.last_id, dialog.last_text.as_str()), (10, "antes"));
         assert!(dialog.details.last_kind.is_empty());
-        app.event(UiEvent::Deleted { peer_id: Some(peer), ids: vec![10] });
+        app.event(UiEvent::Deleted { peer_id: Some(peer), ids: vec![10], kept: Vec::new() });
         assert_eq!(app.dialogs[index].last_id, 0);
     }
 
@@ -51557,6 +51834,7 @@ mod tests {
         }
         assert!(!chat_item.3.contains("alignment"), "Rustgram-only options stay out of Settings");
         assert!(super::rustgram_nav_items().iter().any(|item| item.3.contains("message alignment")));
+        assert!(super::rustgram_nav_items().iter().any(|item| item.0 == "local-records"));
     }
 
     #[test]
@@ -56863,7 +57141,7 @@ mod info_media_page_tests {
         app.peer = Some(channel);
         app.pictures.entries.insert((channel, 5), None);
         app.pictures.entries.insert((7, 5), None);
-        app.event(UiEvent::Deleted { peer_id: None, ids: vec![5] });
+        app.event(UiEvent::Deleted { peer_id: None, ids: vec![5], kept: Vec::new() });
         assert!(!app.deleted_ids.contains_key(&channel));
         assert!(app.pictures.entries.contains_key(&(channel, 5)));
         assert!(!app.pictures.entries.contains_key(&(7, 5)));
@@ -56879,7 +57157,7 @@ mod info_media_page_tests {
         assert_eq!(confirmation.ids, vec![5020]);
         assert!(confirmation.revoke);
 
-        updates.send(Update::Event(vec![UiEvent::Deleted { peer_id: Some(peer), ids: vec![5020] }])).unwrap();
+        updates.send(Update::Event(vec![UiEvent::Deleted { peer_id: Some(peer), ids: vec![5020], kept: Vec::new() }])).unwrap();
         app.receive(&ctx);
         let list = &app.shared_media[&(peer, tab)];
         assert!(!list.ids.contains(&5020));
@@ -57631,6 +57909,7 @@ mod main_menu_drawer_tests {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| app.chats(ui));
                 app.navigation_drawer(ui.ctx());
                 app.settings_window(ui.ctx());
+                app.local_records_window(ui.ctx());
             });
             output.textures_delta.clear();
             output
@@ -57847,6 +58126,42 @@ mod main_menu_drawer_tests {
         absent(&texts);
         d.escape();
         assert!(!d.app.rustgram_open);
+    }
+
+    #[test]
+    fn ghost_mode_reads_a_chat_only_when_asked() {
+        for ghost in [false, true] {
+            let mut d = Driver::new();
+            d.app.connected = true;
+            d.app.ghost_mode = ghost;
+            let peer = d.app.dialogs[0].id;
+            d.app.dialogs[0].unread = 3;
+            let reads = |d: &Driver| d.requests.try_iter().filter(|request| matches!(request, Request::Read(_))).count();
+            d.app.open(peer);
+            assert_eq!(reads(&d), usize::from(!ghost), "opening, ghost={ghost}");
+            assert_eq!(d.app.dialogs.iter().find(|row| row.id == peer).unwrap().unread, if ghost { 3 } else { 0 });
+            d.app.mark_read(peer);
+            assert_eq!(reads(&d), 1, "asked for, ghost={ghost}");
+        }
+    }
+
+    #[test]
+    fn local_records_turn_on_only_after_the_terms_warning() {
+        let mut d = Driver::new();
+        d.app.cache_only = false;
+        d.app.open_settings_menu(true);
+        let texts = d.settle();
+        d.click(at(&texts, &settings_text("Ghost mode and deleted messages", &d.app.language)));
+        let texts = d.settle();
+        at(&texts, &settings_text("Keep deleted messages", &d.app.language));
+        for (label, answer, on) in [("Cancel", LocalRecordsPrompt::KeepDeleted, false), ("Turn on anyway", LocalRecordsPrompt::KeepDeleted, true)] {
+            d.app.local_records_prompt = Some(answer);
+            let texts = d.settle();
+            d.click(at(&texts, &settings_text(label, &d.app.language)));
+            assert_eq!(d.app.keep_deleted_messages, on, "{label}");
+            assert!(d.app.local_records_prompt.is_none());
+        }
+        assert!(!d.app.estimate_activity, "each option asks on its own");
     }
 
     #[test]

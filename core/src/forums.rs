@@ -170,6 +170,9 @@ pub async fn topic_history(
 
 /// Marks only the selected forum thread read, never the main conversation.
 pub async fn mark_topic_read(tg: &Telegram, peer_id: i64, topic_id: i32, read_max_id: i32) -> Result<(), UiError> {
+    if crate::chats::ghost_mode() {
+        return Ok(());
+    }
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     handles.client.invoke(&tl::functions::messages::ReadDiscussion {

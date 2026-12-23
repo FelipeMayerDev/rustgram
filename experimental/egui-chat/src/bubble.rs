@@ -2466,8 +2466,11 @@ impl Bubble {
         });
         // A pending or failed send shows only the clock / "!" glyph, so the
         // line keeps a spacer galley and the bubble geometry stays put.
-        let unconfirmed = row.outgoing && row.send_state.is_transient();
+        let unconfirmed = row.outgoing && row.send_state.is_local();
         let mut meta_parts = Vec::new();
+        if row.send_state == chats::SendState::Deleted {
+            meta_parts.push("apagada".to_owned());
+        }
         if row.edited && !unconfirmed {
             meta_parts.push("editada".to_owned());
         }
@@ -3270,6 +3273,7 @@ impl Bubble {
                     chats::SendState::Failed => {
                         retry_rect = Some(appearance::draw_send_failed(p, center, colors.send_failed_fg));
                     }
+                    chats::SendState::Deleted => {}
                     chats::SendState::Sent => {
                         let read = row.id <= read_outbox;
                         if is_v2 {
@@ -3411,6 +3415,8 @@ impl Bubble {
         } else {
             colors.msg_in_bg
         };
+        let deleted = row.send_state == chats::SendState::Deleted;
+        let bubble_fill = if deleted { deleted_tint(bubble_fill, theme) } else { bubble_fill };
 
         if is_v2 && selected {
             let row_rect = v2_selection_row_rect(history, rect, self.buttons_height);
@@ -3502,7 +3508,11 @@ impl Bubble {
             }
             // tdesktop keeps the media time pill visible, except on stickers,
             // which only show it while hovered.
-            if row.kind != "sticker" || ui.rect_contains_pointer(rect) {
+            // A deleted one always shows it: the pill carries the mark.
+            if deleted && !matches!(row.kind.as_str(), "sticker" | "round") {
+                p.rect_filled(rect, corners, colors.attention_button_fg.gamma_multiply(DELETED_TINT));
+            }
+            if row.kind != "sticker" || deleted || ui.rect_contains_pointer(rect) {
                 (comments_chip, retry_rect) =
                     self.paint_media_time_pill(ui, rect, row, read_outbox, theme);
             }
@@ -4427,6 +4437,7 @@ impl Bubble {
                     chats::SendState::Failed => {
                         retry_rect = Some(appearance::draw_send_failed(p, center, colors.send_failed_fg));
                     }
+                    chats::SendState::Deleted => {}
                     chats::SendState::Sent => {
                         let right_center =
                             pos2(rect.right() - self.pad_x, time_y + self.meta.size().y * 0.52);
@@ -4801,6 +4812,14 @@ fn paint_circle_image(p: &egui::Painter, area: Rect, tex: &TextureHandle) {
         }
     }
     p.add(Shape::mesh(mesh));
+}
+
+/// How much red a deleted message takes on.
+const DELETED_TINT: f32 = 0.28;
+
+/// The bubble color of a message that only exists as a kept copy.
+fn deleted_tint(fill: Color32, theme: Theme) -> Color32 {
+    fill.lerp_to_gamma(theme.colors.attention_button_fg, DELETED_TINT)
 }
 
 fn media_placeholder_color(row: &MessageRow, theme: Theme) -> Color32 {
@@ -5452,6 +5471,7 @@ mod tests {
             special_media: None,
             outgoing,
             protected: false,
+            expires: false,
             edited: false,
             send_state: chats::SendState::Sent,
             image_w: 0,

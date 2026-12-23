@@ -14,7 +14,7 @@ use rusqlite::Connection;
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -207,6 +207,9 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     if (14..19).contains(&version) {
         tx.execute_batch("ALTER TABLE dialogs ADD COLUMN silent INTEGER NOT NULL DEFAULT 0")?;
     }
+    if version < 20 {
+        tx.execute_batch(chats::LOCAL_SCHEMA)?;
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -219,9 +222,9 @@ mod tests {
     #[test]
     fn upgrade_v16_treats_unknown_export_permissions_as_protected() {
         let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY);
+        conn.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, peer_id INTEGER NOT NULL DEFAULT 7);
                             CREATE TABLE dialogs (peer_id INTEGER PRIMARY KEY);
-                            INSERT INTO messages VALUES (42);
+                            INSERT INTO messages (id) VALUES (42);
                             PRAGMA user_version = 16;").unwrap();
         migrate(&mut conn).unwrap();
         migrate(&mut conn).unwrap();
@@ -240,9 +243,9 @@ mod tests {
     #[test]
     fn upgrade_v17_adds_empty_saved_origin_columns_without_recreating_rows() {
         let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+        conn.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, text TEXT NOT NULL, peer_id INTEGER NOT NULL DEFAULT 7);
                             CREATE TABLE dialogs (peer_id INTEGER PRIMARY KEY);
-                            INSERT INTO messages VALUES (42, 'cached');
+                            INSERT INTO messages (id, text) VALUES (42, 'cached');
                             INSERT INTO dialogs VALUES (7);
                             PRAGMA user_version = 17;").unwrap();
         migrate(&mut conn).unwrap();
@@ -256,6 +259,9 @@ mod tests {
         assert_eq!(version, SCHEMA_VERSION);
         let silent: bool = conn.query_row("SELECT silent FROM dialogs WHERE peer_id = 7", [], |row| row.get(0)).unwrap();
         assert!(!silent, "chats keep their sound until Telegram says otherwise");
+        // Whether an old row deletes itself is unknown, so no copy is kept.
+        let expiring: (i64, i64) = conn.query_row("SELECT peer_id, id FROM expiring_messages", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(expiring, (7, 42));
     }
 
     #[test]

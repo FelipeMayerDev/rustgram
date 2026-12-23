@@ -954,6 +954,7 @@ mod tests {
             special_media: None,
             outgoing: false,
             protected: false,
+            expires: false,
             edited: false,
             send_state: SendState::Sent,
             image_w: 0,

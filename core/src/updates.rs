@@ -120,6 +120,14 @@ pub enum UiEvent {
     Deleted {
         peer_id: Option<i64>,
         ids: Vec<i32>,
+        /// Those of `ids` whose copy on this device stays readable.
+        kept: Vec<i32>,
+    },
+    /// Something a user did shows they were active at `at` (Unix time).
+    /// Sent only while the user has that record turned on.
+    LastActivity {
+        user_id: i64,
+        at: i64,
     },
     Connection {
         online: bool,
@@ -460,7 +468,7 @@ mod notification_tests {
             id, peer_id: 7, sender_id: None, sender_name: String::new(), sender_photo: None,
             unread_mention: false, media_unread: false, sender_rank: String::new(), date: 100,
             text: format!("mensagem {id}"), kind: "text".into(), sticker_emoji: String::new(),
-            special_media: None, outgoing: false, protected: false, edited: false,
+            special_media: None, outgoing: false, protected: false, expires: false, edited: false,
             send_state: crate::store::chats::SendState::Sent, image_w: 0, image_h: 0,
             file_name: String::new(), file_size: 0, playable: false, duration: 0,
             waveform: Vec::new(), track: String::new(), grouped_id: None, reactions: Vec::new(),
@@ -487,6 +495,19 @@ mod notification_tests {
             }),
         });
         assert!(matches!(raw_theme_event(&update), Some(UiEvent::TelegramThemesChanged)));
+    }
+
+    #[test]
+    fn a_read_receipt_counts_as_activity_at_its_own_date() {
+        let read = |peer| tl::enums::Update::ReadHistoryOutbox(tl::types::UpdateReadHistoryOutbox {
+            peer, max_id: 5, pts: 1, pts_count: 1,
+        });
+        let user = || tl::enums::Peer::User(tl::types::PeerUser { user_id: 42 });
+        assert_eq!(raw_activity(&read(user()), 900, 1000), Some((42, 900)));
+        assert_eq!(raw_activity(&read(user()), 0, 1000), Some((42, 1000)));
+        // Somebody in the group read it, but not who.
+        let group = tl::enums::Peer::Chat(tl::types::PeerChat { chat_id: 42 });
+        assert_eq!(raw_activity(&read(group), 900, 1000), None);
     }
 
     #[test]
@@ -645,6 +666,7 @@ pub async fn run(client: Client, receiver: mpsc::Receiver<UpdatesLike>, db: Db, 
             notification_gate.reconnect(unix_timestamp());
             events.push(UiEvent::Connection { online: true });
         }
+        events.extend(note_activity(&db, &first));
         if let Some(event) = apply(&client, &ui, &db, &root, &recent, &call_manager, first).await { events.push(event); }
         notify_new(&ui, &db, &mut notification_gate, &events);
         // Gather whatever else arrives right away into the same batch.
@@ -652,6 +674,7 @@ pub async fn run(client: Client, receiver: mpsc::Receiver<UpdatesLike>, db: Db, 
             match timeout(BATCH_WINDOW, stream.next()).await {
                 Ok(Ok(update)) => {
                     let start = events.len();
+                    events.extend(note_activity(&db, &update));
                     if let Some(event) = apply(&client, &ui, &db, &root, &recent, &call_manager, update).await { events.push(event); }
                     notify_new(&ui, &db, &mut notification_gate, &events[start..]);
                 }
@@ -660,6 +683,70 @@ pub async fn run(client: Client, receiver: mpsc::Receiver<UpdatesLike>, db: Db, 
         }
         ui.send(events);
     }
+}
+
+/// Records the activity an update gives away, when the user turned that on.
+fn note_activity(db: &Db, update: &Update) -> Option<UiEvent> {
+    if !cache::tracks_activity() {
+        return None;
+    }
+    let (user_id, at) = activity(update, unix_timestamp())?;
+    store(db, |conn| cache::record_activity(conn, user_id, at));
+    Some(UiEvent::LastActivity { user_id, at })
+}
+
+/// Who an update shows to be active, and when. A scheduled message looks
+/// like any other to its recipient, so this is an estimate.
+fn activity(update: &Update, now: i64) -> Option<(i64, i64)> {
+    match update {
+        Update::NewMessage(message) => {
+            // `offline`: sent by an away or greeting message, not by hand.
+            if message.outgoing()
+                || matches!(&(**message).raw, tl::enums::Message::Message(raw) if raw.offline)
+            {
+                return None;
+            }
+            // Private messages may carry no sender: it is the chat itself.
+            let sender = message.sender_id().unwrap_or_else(|| message.peer_id());
+            Some((user_dialog(sender)?, message.date().as_second().min(now)))
+        }
+        Update::Raw(raw) => raw_activity(&raw.raw, i64::from(raw.state.date), now),
+        _ => None,
+    }
+}
+
+/// `sent` is the update's own date (0 when unknown): read receipts can be
+/// replayed long after they happened.
+fn raw_activity(update: &tl::enums::Update, sent: i64, now: i64) -> Option<(i64, i64)> {
+    use tl::enums::Update as U;
+    match update {
+        U::UserTyping(typing) => Some((user_dialog(PeerId::user(typing.user_id)?)?, now)),
+        U::ChatUserTyping(typing) => Some((user_dialog(PeerId::from(typing.from_id.clone()))?, now)),
+        U::ChannelUserTyping(typing) => Some((user_dialog(PeerId::from(typing.from_id.clone()))?, now)),
+        U::ReadHistoryOutbox(read) => {
+            let at = if sent > 0 { sent.min(now) } else { now };
+            Some((user_dialog(PeerId::from(read.peer.clone()))?, at))
+        }
+        U::MessageReactions(update) => {
+            let tl::enums::MessageReactions::Reactions(reactions) = &update.reactions;
+            reactions
+                .recent_reactions
+                .iter()
+                .flatten()
+                .filter_map(|reaction| {
+                    let tl::enums::MessagePeerReaction::Reaction(reaction) = reaction;
+                    let user = user_dialog(PeerId::from(reaction.peer_id.clone())).filter(|_| !reaction.my)?;
+                    Some((user, i64::from(reaction.date).min(now)))
+                })
+                .max_by_key(|(_, at)| *at)
+        }
+        _ => None,
+    }
+}
+
+fn user_dialog(peer: PeerId) -> Option<i64> {
+    // Only users have positive dialog IDs.
+    Some(chats::dialog_id(peer)).filter(|id| *id > 0)
 }
 
 fn notify_new(ui: &UiSink, db: &Db, gate: &mut NotificationGate, events: &[UiEvent]) {
@@ -780,10 +867,15 @@ async fn apply(client: &Client, ui: &Arc<UiSink>, db: &Db, root: &std::path::Pat
                 .and_then(PeerId::channel)
                 .map(chats::dialog_id);
             let ids = deletion.into_messages();
-            chats::purge_deleted_media(root, recent, peer_id, &ids);
             chats::forget_pending_pages(peer_id, &ids);
-            store(db, |conn| cache::delete_messages(conn, peer_id, &ids));
-            Some(UiEvent::Deleted { peer_id, ids })
+            let mut kept = Vec::new();
+            store(db, |conn| {
+                kept = cache::delete_reported(conn, peer_id, &ids)?;
+                Ok(())
+            });
+            let gone: Vec<i32> = ids.iter().copied().filter(|id| !kept.contains(id)).collect();
+            chats::purge_deleted_media(root, recent, peer_id, &gone);
+            Some(UiEvent::Deleted { peer_id, ids, kept })
         }
         Update::Raw(raw) if matches!(raw.raw, tl::enums::Update::WebPage(_) | tl::enums::Update::ChannelWebPage(_)) => {
             let page = match &raw.raw {

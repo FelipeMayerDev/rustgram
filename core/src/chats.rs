@@ -210,7 +210,9 @@ pub async fn cached_history(
 }
 
 /// Fetches messages older than `before_id` from Telegram, newest first, and
-/// brings the cache in line with what the server returned.
+/// brings the cache in line with what the server returned. Kept copies of
+/// deleted messages come along; only `send_state.is_sent()` rows count
+/// towards `limit`.
 pub async fn history(
     tg: &Telegram,
     peer_id: i64,
@@ -232,7 +234,9 @@ pub async fn history(
     }
 
     with_db(&handles.db, |conn| {
-        cache::sync_history_page(conn, peer_id, before_id, limit, &rows)
+        cache::sync_history_page(conn, peer_id, before_id, limit, &rows)?;
+        let lower = cache::page_floor(&rows, limit);
+        cache::add_deleted(conn, peer_id, lower, before_id.unwrap_or(i32::MAX), &mut rows)
     })?;
     Ok(rows)
 }
@@ -257,8 +261,43 @@ pub async fn history_after(
         }
     }
     // This is not a newest-first page. Do not reconcile gaps as deletions.
-    with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
+    // The end of the page is the last ID the server vouched for: a kept copy
+    // past it would hide the messages between them.
+    let upper = rows.iter().map(|row| row.id).max().map_or(i32::MAX, |id| id.saturating_add(1));
+    with_db(&handles.db, |conn| {
+        cache::save_messages(conn, &rows)?;
+        cache::add_deleted(conn, peer_id, after.saturating_add(1), upper, &mut rows)
+    })?;
     Ok(rows)
+}
+
+/// Removes the kept copies of deleted messages from this device.
+pub async fn forget_deleted(tg: &Telegram, peer_id: i64, ids: &[i32]) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    purge_deleted_media(&tg.cache_dir, &tg.recent_messages, Some(peer_id), ids);
+    with_db(&handles.db, |conn| cache::delete_messages(conn, Some(peer_id), ids))
+}
+
+/// Applies the user's choice for the opt-in local records. Turning one off
+/// erases what it stored.
+pub async fn set_local_records(tg: &Telegram, keep_deleted: bool, track_activity: bool) -> Result<(), UiError> {
+    cache::set_local_records(keep_deleted, track_activity);
+    let handles = tg.handles().await?;
+    with_db(&handles.db, |conn| {
+        if !keep_deleted {
+            cache::forget_deleted_messages(conn)?;
+        }
+        if !track_activity {
+            cache::forget_activity(conn)?;
+        }
+        Ok(())
+    })
+}
+
+/// Latest sign of activity known for a user, 0 when there is none.
+pub async fn last_activity(tg: &Telegram, user_id: i64) -> Result<i64, UiError> {
+    let handles = tg.handles().await?;
+    with_db(&handles.db, |conn| cache::last_activity(conn, user_id))
 }
 
 /// Per-kind counts of the locally indexed history of a chat, for the
@@ -921,6 +960,7 @@ fn scheduled_row(raw: &tl::types::Message, peer_id: i64) -> MessageRow {
         special_media: None,
         outgoing: raw.out,
         protected: raw.noforwards,
+        expires: raw.ttl_period.is_some(),
         edited: false,
         forward_from: String::new(),
         forward_id: 0,
@@ -1726,6 +1766,7 @@ fn scheduled_message_row(
         special_media: None,
         outgoing: true,
         protected: false,
+        expires: false,
         edited: false,
         forward_from: String::new(),
         forward_id: 0,
@@ -2016,6 +2057,20 @@ pub async fn message_views(
     Ok(out)
 }
 
+static GHOST_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While on, nothing the user merely looks at or types is reported: topics
+/// read, voice notes heard, stories viewed, typing. [`mark_read`] still works
+/// because the front end also calls it when the user asks to; it must not
+/// call it on its own while this is on.
+pub fn set_ghost_mode(on: bool) {
+    GHOST_MODE.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn ghost_mode() -> bool {
+    GHOST_MODE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Tells Telegram the chat was read, as official clients do when it is opened.
 pub async fn mark_read(tg: &Telegram, peer_id: i64) -> Result<(), UiError> {
     let handles = tg.handles().await?;
@@ -2068,6 +2123,9 @@ async fn read_contents(handles: &Handles, peer: &PeerRef, ids: Vec<i32>) -> Resu
 
 /// Marks a voice/video note as listened, as tdesktop does when it starts playing.
 pub async fn mark_listened(tg: &Telegram, peer_id: i64, id: i32) -> Result<(), UiError> {
+    if ghost_mode() {
+        return Ok(());
+    }
     let handles = tg.handles().await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     read_contents(&handles, &peer, vec![id]).await
@@ -4446,6 +4504,18 @@ pub fn is_protected(message: &Message) -> bool {
         )
 }
 
+/// Whether Telegram removes the message, or its media, on a timer.
+fn expires(message: &Message) -> bool {
+    use tl::enums::MessageMedia as M;
+    let tl::enums::Message::Message(raw) = &message.raw else { return false };
+    raw.ttl_period.is_some()
+        || match &raw.media {
+            Some(M::Photo(photo)) => photo.ttl_seconds.is_some(),
+            Some(M::Document(document)) => document.ttl_seconds.is_some(),
+            _ => false,
+        }
+}
+
 pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
     note_pending_page(message);
     let is_saved_chat = message
@@ -4485,6 +4555,7 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         special_media: special_media_details(message),
         outgoing: message.outgoing(),
         protected: is_protected(message),
+        expires: expires(message),
         // Telegram also stamps an edit date for changes it marks hidden
         // (reactions, for one); official clients do not say "edited" then.
         edited: message.edit_date().is_some() && !message.edit_hide(),
