@@ -90,6 +90,50 @@ const TOAST_FOR: Duration = Duration::from_millis(2_500);
 const REPLY_JUMP_HIGHLIGHT_FOR: Duration = Duration::from_millis(1_500);
 const GLOBAL_SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(1_500);
+const LINK_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// The link in the composer and the preview Telegram gives it.
+struct ComposerLink {
+    peer: i64,
+    url: String,
+    since: Instant,
+    requested: bool,
+    dismissed: bool,
+    preview: Option<chats::WebPreview>,
+}
+
+/// The first link of a text being typed, outside code. The server has the last
+/// word on what is a link, so a near miss only costs a request.
+fn first_link(text: &str, entities: &[chats::Entity]) -> Option<String> {
+    let mut start = 0;
+    for word in text.split_inclusive(char::is_whitespace) {
+        let offset = i32::try_from(start).ok()?;
+        start += word.encode_utf16().count();
+        let inside = |kinds: &[&str]| {
+            entities.iter().find(|entity| {
+                kinds.contains(&entity.kind.as_str()) && offset >= entity.offset && offset < entity.offset + entity.length
+            })
+        };
+        if inside(&["code", "pre"]).is_some() {
+            continue;
+        }
+        if let Some(target) = inside(&["textUrl"]).and_then(|entity| entity.target.clone()) {
+            return Some(target);
+        }
+        let word = word.trim().trim_start_matches(['(', '[', '<', '"', '\'', '*', '_']);
+        let word = word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '>', '"', '\'']);
+        let lower = word.to_ascii_lowercase();
+        let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"));
+        let host = rest.unwrap_or(&lower).split(['/', '?', '#', ':']).next().unwrap_or_default();
+        let domain = host.rsplit_once('.').is_some_and(|(name, tld)| {
+            !name.is_empty() && !host.contains('@') && tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic)
+        });
+        if domain || rest.is_some_and(|_| host.contains('.')) {
+            return Some(word.to_owned());
+        }
+    }
+    None
+}
 const DIALOG_TYPING_TTL: Duration = Duration::from_secs(6);
 const PINNED_LIMIT: usize = 100;
 
@@ -3606,7 +3650,10 @@ pub(crate) enum Request {
         send_as_id: Option<i64>,
         /// "Enviar sem som": the one-shot composer toggle at request time.
         silent: bool,
+        link_preview: bool,
     },
+    /// The preview of a link typed in the composer.
+    LinkPreview(String),
     SendPoll {
         peer: i64,
         topic: Option<i32>,
@@ -3646,6 +3693,7 @@ pub(crate) enum Request {
         peer: i64,
         id: i32,
         text: String,
+        link_preview: bool,
     },
     // Cloud draft sync feature: messages.saveDraft request.
     /// `text` in composer markers; empty clears the server draft.
@@ -4480,6 +4528,7 @@ struct TextSend {
     schedule_date: Option<i32>,
     send_as_id: Option<i64>,
     silent: bool,
+    link_preview: bool,
     /// The live update showed the real message before the acknowledgement.
     landed: bool,
     /// Slow mode deadline this send started, undone if it is refused.
@@ -4498,6 +4547,7 @@ impl TextSend {
             schedule_date: None,
             send_as_id,
             silent: false,
+            link_preview: true,
             landed: false,
             slowmode_until: None,
         }
@@ -4513,6 +4563,7 @@ impl TextSend {
             schedule_date: self.schedule_date,
             send_as_id: self.send_as_id,
             silent: self.silent,
+            link_preview: self.link_preview,
         }
     }
 
@@ -4819,6 +4870,7 @@ pub(crate) enum Update {
         result: Result<MessageRow, String>,
     },
     TextSent { id: u64, result: Result<MessageRow, String> },
+    LinkPreview { url: String, preview: Option<chats::WebPreview> },
     EditSent { peer: i64, id: i32, result: Result<(), String> },
     PollSent {
         peer: i64,
@@ -5317,12 +5369,23 @@ fn composer_preview_text(row: &MessageRow) -> String {
     excerpt.map_or(media.clone(), |caption| format!("{media} · {caption}"))
 }
 
+/// Title and text of the link preview strip over the field.
+fn web_preview_lines(web: &chats::WebPreview) -> (String, String) {
+    let mut lines = [&web.site, &web.title, &web.description]
+        .into_iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| compact_preview(line, 120));
+    let title = lines.next().unwrap_or_else(|| "Prévia do link".into());
+    (title, lines.next().unwrap_or_else(|| web.url.clone()))
+}
+
 fn composer_preview(
     ui: &mut Ui,
     id: i32,
     editing: bool,
     row: Option<&MessageRow>,
     thumbnail: Option<&TextureHandle>,
+    web: Option<&chats::WebPreview>,
 ) -> bool {
     let theme = crate::theme::current(ui.ctx());
     let missing = "Mensagem indisponível no histórico carregado.";
@@ -5348,7 +5411,9 @@ fn composer_preview(
             } else {
                 rect.left() + 4.0
             };
-            let title = if editing {
+            let title = if let Some(web) = web {
+                web_preview_lines(web).0
+            } else if editing {
                 "Editando mensagem".to_owned()
             } else if let Some(row) = row {
                 if row.sender_name.trim().is_empty() {
@@ -5359,7 +5424,8 @@ fn composer_preview(
             } else {
                 "Respondendo".to_owned()
             };
-            let summary = row.map(composer_preview_text).unwrap_or_else(|| missing.into());
+            let summary = web.map(|web| web_preview_lines(web).1)
+                .unwrap_or_else(|| row.map(composer_preview_text).unwrap_or_else(|| missing.into()));
             let close_rect = Rect::from_min_size(
                 pos2(rect.right() - 28.0, rect.top() + 9.0),
                 vec2(24.0, 30.0),
@@ -5398,7 +5464,7 @@ fn composer_preview(
                 theme.colors.window_fg,
             );
             close = close_response
-                .on_hover_text("Fechar e manter o rascunho")
+                .on_hover_text(if web.is_some() { "Enviar sem prévia do link" } else { "Fechar e manter o rascunho" })
                 .clicked();
         });
     close
@@ -5622,6 +5688,7 @@ fn composer_preview_v2(
     editing: bool,
     row: Option<&MessageRow>,
     thumbnail: Option<&TextureHandle>,
+    web: Option<&chats::WebPreview>,
 ) -> bool {
     let theme = crate::theme::current(ui.ctx());
     let colors = theme.colors;
@@ -5630,7 +5697,7 @@ fn composer_preview_v2(
         pos2(pill_rect.left(), top_y),
         vec2(pill_rect.width(), V2_COMPOSER_PREVIEW_HEIGHT),
     );
-    let icon = if editing { Icon::Edit } else { Icon::Reply };
+    let icon = if web.is_some() { Icon::Link } else if editing { Icon::Edit } else { Icon::Reply };
     crate::icons::draw(
         ui.painter(),
         pos2(banner.left() + 24.0, banner.center().y),
@@ -5653,7 +5720,9 @@ fn composer_preview_v2(
     } else {
         bar_x + 12.0
     };
-    let title = if editing {
+    let title = if let Some(web) = web {
+                web_preview_lines(web).0
+            } else if editing {
         "Editando mensagem".to_owned()
     } else if let Some(row) = row {
         if row.sender_name.trim().is_empty() {
@@ -5664,7 +5733,8 @@ fn composer_preview_v2(
     } else {
         "Respondendo".to_owned()
     };
-    let summary = row.map(composer_preview_text).unwrap_or_else(|| missing.into());
+    let summary = web.map(|web| web_preview_lines(web).1)
+                .unwrap_or_else(|| row.map(composer_preview_text).unwrap_or_else(|| missing.into()));
     let close_rect = Rect::from_center_size(
         pos2(banner.right() - 24.0, banner.center().y),
         vec2(32.0, 32.0),
@@ -8087,6 +8157,7 @@ fn worker(
                 | Request::SubmitLoginPassword(_)
                 | Request::BackToPhone(_)
                 | Request::Send { .. }
+                | Request::LinkPreview(_)
                 | Request::Mcp(_)
                 | Request::SendPoll { .. }
                 | Request::PrepareVoice { .. }
@@ -9557,15 +9628,16 @@ fn online_worker(
                 schedule_date,
                 send_as_id,
                 silent,
+                link_preview,
             } => {
                 let result = runtime.block_on(async {
                     if let Some(topic) = topic {
                         if schedule_date.is_some() {
                             return Err(rustgram_core::error::UiError::new("TOPIC_SEND_UNSUPPORTED", "scheduled sending is not available in forum topics"));
                         }
-                        online::send_topic_message(&telegram, peer, topic, &text, reply, send_as_id, silent).await
+                        online::send_topic_message(&telegram, peer, topic, &text, reply, send_as_id, silent, link_preview).await
                     } else {
-                        online::send_message(&telegram, peer, &text, reply, schedule_date, send_as_id, silent).await
+                        online::send_message(&telegram, peer, &text, reply, schedule_date, send_as_id, silent, link_preview).await
                     }
                 });
                 if let Err(error) = &result
@@ -9652,11 +9724,19 @@ fn online_worker(
                     sink.publish(Update::Transcribed { peer, id, result });
                 });
             }
-            Request::Edit { peer, id, text } => sink.publish(Update::EditSent {
+            Request::LinkPreview(url) => {
+                let sink = sink.clone();
+                let telegram = telegram.clone();
+                runtime.spawn(async move {
+                    let preview = online::link_preview(&telegram, &url).await.ok().flatten();
+                    sink.publish(Update::LinkPreview { url, preview });
+                });
+            }
+            Request::Edit { peer, id, text, link_preview } => sink.publish(Update::EditSent {
                 peer,
                 id,
                 result: runtime
-                    .block_on(actions::edit_message(&telegram, peer, id, &text))
+                    .block_on(actions::edit_message(&telegram, peer, id, &text, link_preview))
                     .map(|_| ())
                     .map_err(live_error),
             }),
@@ -15632,6 +15712,7 @@ pub struct CacheChat {
     topic_draft_acked: HashMap<(i64, i32), u64>,
     /// Open chat's unsynced snapshot and when it last changed (debounce).
     draft_pending: Option<(i64, (String, Option<i32>), Instant)>,
+    composer_link: Option<ComposerLink>,
     sending: Option<i64>,
     /// Texts sending or refused, in send order, across every chat.
     text_sends: Vec<TextSend>,
@@ -17043,6 +17124,7 @@ impl CacheChat {
             topic_draft_inflight: HashMap::new(),
             topic_draft_acked: HashMap::new(),
             draft_pending: None,
+            composer_link: None,
             sending: None,
             text_sends: Vec::new(),
             text_menu: None,
@@ -23333,6 +23415,11 @@ impl CacheChat {
                     }
                 }
                 Update::TextSent { id, result } => self.finish_text_send(id, result),
+                Update::LinkPreview { url, preview } => {
+                    if let Some(link) = self.composer_link.as_mut().filter(|link| link.url == url) {
+                        link.preview = preview;
+                    }
+                }
                 Update::EditSent { peer, id, result } => {
                     self.sending = None;
                     match result {
@@ -23922,6 +24009,7 @@ impl CacheChat {
         let topic = self.active_topic.as_ref().filter(|topic| topic.peer == peer).map(|topic| topic.id);
         let mut send = TextSend::new(peer, topic, text, reply, send_as_id);
         send.silent = self.send_silent;
+        send.link_preview = self.link_preview_wanted();
         if self.send_text(send) {
             self.send_silent = false;
             self.clear_sent_composer(peer);
@@ -23936,6 +24024,7 @@ impl CacheChat {
             self.drafts.remove(&peer);
         }
         self.composing = None;
+        self.composer_link = None;
         self.composer_focus_pending = true;
         self.draft_sent(peer);
     }
@@ -26463,7 +26552,12 @@ impl CacheChat {
             self.stop_voice(None);
         }
         let voice_active = self.voice.as_ref().is_some_and(|voice| voice.peer == peer);
-        if let Some((id, edit)) = self.composing {
+        if let Some(web) = self.composer_web().cloned() {
+            if composer_preview(ui, 0, false, None, None, Some(&web)) {
+                if let Some(link) = &mut self.composer_link { link.dismissed = true; }
+                self.composer_focus_pending = true;
+            }
+        } else if let Some((id, edit)) = self.composing {
             let row = self
                 .history
                 .iter()
@@ -26471,7 +26565,7 @@ impl CacheChat {
             let thumbnail = row
                 .and_then(|_| self.pictures.cached((peer, id)))
                 .cloned();
-            if composer_preview(ui, id, edit, row, thumbnail.as_ref()) {
+            if composer_preview(ui, id, edit, row, thumbnail.as_ref(), None) {
                 if edit {
                     self.closed_edit_drafts
                         .insert(peer, self.editing_draft.clone());
@@ -26480,6 +26574,7 @@ impl CacheChat {
                 self.composer_focus_pending = true;
             }
         }
+        let link_preview = self.link_preview_wanted();
         let editing = self.composing.is_some_and(|(_, edit)| edit);
         let (send_as_id, send_as_ready) = self.composer_send_as(ui, peer, editing);
         self.voice_bar(ui, peer, send_as_id, send_as_ready);
@@ -27522,7 +27617,7 @@ impl CacheChat {
                 let wire_text = draft.markdown_text();
                 if let Some((id, true)) = self.composing {
                     // An edit keeps its text until the server confirms it.
-                    if self.request.send(Request::Edit { peer, id, text: wire_text }).is_ok() {
+                    if self.request.send(Request::Edit { peer, id, text: wire_text, link_preview }).is_ok() {
                         self.sending = Some(peer);
                         self.send_silent = false;
                         // Keep the composer keyboard-focused after sending, like
@@ -27609,7 +27704,7 @@ impl CacheChat {
         } else {
             ("", &[][..], (0, 0), false)
         };
-        let has_preview = self.composing.is_some();
+        let has_preview = self.composing.is_some() || self.composer_web().is_some();
         let has_voice = self
             .voice
             .as_ref()
@@ -27774,7 +27869,13 @@ impl CacheChat {
         crate::visual_v2::paint_glass(ui.painter(), pill_rect, v2.composer_radius);
 
         let mut cursor_y = pill_rect.top();
-        if let Some((id, edit)) = self.composing {
+        if let Some(web) = self.composer_web().cloned() {
+            if composer_preview_v2(ui, pill_rect, cursor_y, 0, false, None, None, Some(&web)) {
+                if let Some(link) = &mut self.composer_link { link.dismissed = true; }
+                self.composer_focus_pending = true;
+            }
+            cursor_y += V2_COMPOSER_PREVIEW_HEIGHT + 1.0;
+        } else if let Some((id, edit)) = self.composing {
             let row = self
                 .history
                 .iter()
@@ -27782,7 +27883,7 @@ impl CacheChat {
             let thumbnail = row
                 .and_then(|_| self.pictures.cached((peer, id)))
                 .cloned();
-            if composer_preview_v2(ui, pill_rect, cursor_y, id, edit, row, thumbnail.as_ref()) {
+            if composer_preview_v2(ui, pill_rect, cursor_y, id, edit, row, thumbnail.as_ref(), None) {
                 if edit {
                     self.closed_edit_drafts
                         .insert(peer, self.editing_draft.clone());
@@ -27792,6 +27893,7 @@ impl CacheChat {
             }
             cursor_y += V2_COMPOSER_PREVIEW_HEIGHT + 1.0;
         }
+        let link_preview = self.link_preview_wanted();
         let editing = self.composing.is_some_and(|(_, edit)| edit);
         let (send_as_id, send_as_ready) = if layout.has_send_as {
             let send_as_rect = Rect::from_min_size(
@@ -28819,7 +28921,7 @@ impl CacheChat {
             let wire_text = draft.markdown_text();
             if let Some((id, true)) = self.composing {
                 // An edit keeps its text until the server confirms it.
-                if self.request.send(Request::Edit { peer, id, text: wire_text }).is_ok() {
+                if self.request.send(Request::Edit { peer, id, text: wire_text, link_preview }).is_ok() {
                     self.sending = Some(peer);
                     self.send_silent = false;
                     // Keep the composer keyboard-focused after sending, like
@@ -30446,6 +30548,7 @@ impl CacheChat {
                     schedule.send_as_id,
                 );
                 send.schedule_date = schedule_date;
+                send.link_preview = self.link_preview_wanted();
                 if self.send_text(send) {
                     self.clear_sent_composer(schedule.peer);
                     return;
@@ -43288,7 +43391,7 @@ impl CacheChat {
                 } else {
                     0.0
                 };
-                let preview_height = if self.composing.is_some() { 60.0 } else { 0.0 };
+                let preview_height = if self.composing.is_some() || self.composer_web().is_some() { 60.0 } else { 0.0 };
                 let selecting = self.selection_active();
                 let panel_height = if selecting {
                     // The selection strip replaces the whole composer block at
@@ -46481,6 +46584,54 @@ impl CacheChat {
         self.synced_drafts.insert(peer, current);
     }
 
+    /// Follows the first link of the composer and asks for its preview once
+    /// the typing pauses; returns the wait left.
+    fn sync_composer_link(&mut self, now: Instant) -> Option<Duration> {
+        let found = self.peer.and_then(|peer| {
+            let draft = match self.composing {
+                // Only a text message can gain a preview, not a caption.
+                Some((id, true)) => self
+                    .history
+                    .iter()
+                    .any(|row| row.id == id && row.kind == "text")
+                    .then_some(&self.editing_draft),
+                _ => self.closed_edit_drafts.get(&peer).or_else(|| self.drafts.get(&peer)),
+            }?;
+            Some((peer, first_link(&draft.text, &draft.entities)?))
+        });
+        let Some((peer, url)) = found else {
+            self.composer_link = None;
+            return None;
+        };
+        if self.composer_link.as_ref().is_none_or(|link| link.peer != peer || link.url != url) {
+            self.composer_link = Some(ComposerLink { peer, url, since: now, requested: false, dismissed: false, preview: None });
+        }
+        let link = self.composer_link.as_mut()?;
+        if link.requested || !self.connected {
+            return None;
+        }
+        let due = link.since + LINK_PREVIEW_DEBOUNCE;
+        if now < due {
+            return Some(due - now);
+        }
+        link.requested = self.request.send(Request::LinkPreview(link.url.clone())).is_ok();
+        None
+    }
+
+    /// The preview shown over the field, in the place of a reply or an edit.
+    fn composer_web(&self) -> Option<&chats::WebPreview> {
+        self.composer_link
+            .as_ref()
+            .filter(|link| !link.dismissed && self.peer == Some(link.peer))?
+            .preview
+            .as_ref()
+    }
+
+    /// False once the user closed the preview of the current link.
+    fn link_preview_wanted(&self) -> bool {
+        self.composer_link.as_ref().is_none_or(|link| !link.dismissed)
+    }
+
     /// Debounced cloud save of the open chat's draft; returns the wait left.
     fn sync_draft(&mut self, now: Instant) -> Option<Duration> {
         let peer = self.peer?;
@@ -46669,6 +46820,7 @@ impl eframe::App for CacheChat {
             self.applied_chat_theme_peer = self.peer;
         }
         if let Some(wait) = self.sync_draft(Instant::now()) { ctx.request_repaint_after(wait); }
+        if let Some(wait) = self.sync_composer_link(Instant::now()) { ctx.request_repaint_after(wait); }
         if let Some((peer, at, landed)) = self.open_probe
             && at.elapsed() > Duration::from_millis(50)
             && self.pictures.pending.is_empty()
@@ -54694,6 +54846,82 @@ mod tests {
             assert_eq!(d.draft(), "fica", "v2={v2}");
             assert_eq!(d.app.composing, Some((12, false)), "v2={v2}");
             assert!(bubbles(&d.app).is_empty(), "v2={v2}");
+        }
+    }
+
+    #[test]
+    fn first_link_skips_code_and_plain_text() {
+        let link = |text: &str| super::first_link(text, &[]);
+        assert_eq!(link("veja (https://www.youtube.com/watch?v=zaH34nnJvG_), ok").as_deref(), Some("https://www.youtube.com/watch?v=zaH34nnJvG_"));
+        assert_eq!(link("é em youtube.com/x.").as_deref(), Some("youtube.com/x"));
+        for text in ["", "oi. tudo bem?", "versão 0.9.2", "eu@site.com", "https://", "..."] {
+            assert_eq!(link(text), None, "{text}");
+        }
+        let entity = |kind: &str, target: Option<&str>| chats::Entity { kind: kind.into(), offset: 3, length: 5, target: target.map(Into::into) };
+        assert_eq!(super::first_link("é: a.com", &[entity("code", None)]), None);
+        assert_eq!(super::first_link("é: texto", &[entity("textUrl", Some("https://a.com"))]).as_deref(), Some("https://a.com"));
+    }
+
+    #[test]
+    fn a_pasted_link_shows_its_preview_and_can_go_without_it() {
+        const URL: &str = "https://www.youtube.com/watch?v=zaH34nnJvGk";
+        for (v2, editing, dismiss) in [(false, false, false), (false, false, true), (true, false, false), (true, false, true), (false, true, true), (true, true, false)] {
+            let case = format!("v2={v2} editing={editing} dismiss={dismiss}");
+            let mut d = ComposerDriver::ready(v2);
+            if editing {
+                let row = d.app.history.iter().find(|row| row.kind == "text").expect("text row").id;
+                d.app.composing = Some((row, true));
+                d.app.editing_draft = ComposerDraft::default();
+            }
+            d.focus_editor();
+            d.frame(vec![egui::Event::Paste(URL.into())]);
+            d.frames(2);
+            let now = Instant::now();
+            assert!(d.app.sync_composer_link(now).is_some(), "waits for the typing to pause, {case}");
+            d.app.sync_composer_link(now + Duration::from_secs(1));
+            d.app.sync_composer_link(now + Duration::from_secs(2));
+            let asked: Vec<_> = d.requests.try_iter().filter_map(|request| match request {
+                Request::LinkPreview(url) => Some(url),
+                _ => None,
+            }).collect();
+            assert_eq!(asked, [URL], "{case}");
+
+            let (updates, receiver) = mpsc::channel();
+            d.app.updates = receiver;
+            let preview = |title: &str| Some(chats::WebPreview { url: URL.into(), site: "YouTube".into(), title: title.into(), description: String::new(), video: true });
+            updates.send(Update::LinkPreview { url: "https://outro.com".into(), preview: preview("atrasada") }).unwrap();
+            updates.send(Update::LinkPreview { url: URL.into(), preview: preview("Título do vídeo") }).unwrap();
+            d.app.receive(&d.ctx.clone());
+            d.frames(2);
+            let texts = d.texts();
+            assert!(texts.iter().any(|text| text == "Título do vídeo") && !texts.iter().any(|text| text == "atrasada"), "{case}: {texts:?}");
+
+            if dismiss {
+                let y = d.frame_output(vec![]).shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Título do vídeo" => Some(text.pos.y),
+                    _ => None,
+                }).unwrap();
+                for x in (0..320).rev().map(|x| x as f32 * 4.0) {
+                    let press = |pressed| egui::Event::PointerButton { pos: pos2(x, y), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+                    d.frame(vec![egui::Event::PointerMoved(pos2(x, y))]);
+                    d.frame(vec![press(true), press(false)]);
+                    if !d.app.link_preview_wanted() { break; }
+                }
+                assert!(!d.app.link_preview_wanted(), "the X closes it, {case}");
+                d.frames(3);
+                d.app.sync_composer_link(now + Duration::from_secs(3));
+                assert!(!d.texts().iter().any(|text| text == "Título do vídeo"), "{case}");
+                assert_eq!(d.app.composing.is_some(), editing, "the edit stays, {case}");
+            }
+            d.focus_editor();
+            d.key(egui::Key::Enter, egui::Modifiers::NONE);
+            let sent: Vec<_> = d.requests.try_iter().filter_map(|request| match request {
+                Request::Send { text, link_preview, .. } if !editing => Some((text, link_preview)),
+                Request::Edit { text, link_preview, .. } if editing => Some((text, link_preview)),
+                _ => None,
+            }).collect();
+            assert_eq!(sent, [(URL.to_owned(), !dismiss)], "{case}");
+            assert!(editing || d.app.composer_link.is_none(), "{case}");
         }
     }
 

@@ -2269,8 +2269,8 @@ discussion false "Resolve a post to its discussion chat and root ID" {peer:i64,i
 who_reacted false "List reactions to a message" {peer:i64,id:i32} => c::who_reacted(tg,peer,id);
 seen_by false "List readers of an outgoing message" {peer:i64,id:i32} => c::read_participants(tg,peer,id);
 bot_commands false "List bot commands" {peer:i64} => c::bot_commands(tg,peer);
-send_message true "Send, reply or schedule (Unix seconds)" {peer:i64,text:String,reply:Option<i32>,schedule_date:Option<i32>,send_as:Option<i64>} => c::send_message(tg,peer,&text,reply,schedule_date,send_as,false);
-edit_message true "Edit a message" {peer:i64,id:i32,text:String} => a::edit_message(tg,peer,id,&text);
+send_message true "Send, reply or schedule (Unix seconds)" {peer:i64,text:String,reply:Option<i32>,schedule_date:Option<i32>,send_as:Option<i64>} => c::send_message(tg,peer,&text,reply,schedule_date,send_as,false,true);
+edit_message true "Edit a message" {peer:i64,id:i32,text:String} => a::edit_message(tg,peer,id,&text,true);
 delete_messages true "Delete messages. Channel deletions affect everyone" {peer:i64,ids:Vec<i32>,for_everyone:bool} => delete_messages_verified(tg,peer,&ids,for_everyone);
 delete_scheduled true "Delete scheduled messages" {peer:i64,ids:Vec<i32>} => c::delete_scheduled_messages(tg,peer,&ids);
 forward true "Forward selected messages" {peer:i64,ids:Vec<i32>,target:i64,drop_author:bool} => a::forward_with_options(tg,peer,&ids,target,drop_author,false);

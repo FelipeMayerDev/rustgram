@@ -588,6 +588,7 @@ pub async fn send_scheduled_now(
         .text(raw.message.clone())
         .fmt_entities(raw.entities.clone().unwrap_or_default())
         .reply_to(scheduled_reply(&raw))
+        .link_preview(matches!(raw.media, Some(tl::enums::MessageMedia::WebPage(_))))
         .schedule_date(schedule_time);
     if let Some(media) = raw.media.as_ref()
         && let Some(input) = scheduled_input_media(media)?
@@ -1159,6 +1160,7 @@ pub async fn send_message(
     schedule_date: Option<i32>,
     send_as_id: Option<i64>,
     silent: bool,
+    link_preview: bool,
 ) -> Result<MessageRow, UiError> {
     let text = text.trim();
     if text.is_empty() {
@@ -1189,6 +1191,7 @@ pub async fn send_message(
             .reply_to(reply_to)
             .schedule_date(schedule_time)
             .silent(silent)
+            .link_preview(link_preview)
             .clear_draft(true);
         let sent = handles.client.send_message(peer, message).await?;
         let mut row = message_row(&sent, peer_id);
@@ -1209,7 +1212,7 @@ pub async fn send_message(
     let updates = handles
         .client
         .invoke(&tl::functions::messages::SendMessage {
-            no_webpage: false,
+            no_webpage: !link_preview,
             silent,
             background: false,
             clear_draft: true,
@@ -1267,6 +1270,7 @@ pub async fn send_topic_message(
     reply_to: Option<i32>,
     send_as_id: Option<i64>,
     silent: bool,
+    link_preview: bool,
 ) -> Result<MessageRow, UiError> {
     let text = text.trim();
     if topic_id <= 0 { return Err(UiError::new("FORUM_TOPIC_INVALID", "invalid forum topic")); }
@@ -1283,7 +1287,7 @@ pub async fn send_topic_message(
     let random_id = random_message_id()?;
     let target = reply_to.unwrap_or(topic_id);
     let updates = handles.client.invoke(&tl::functions::messages::SendMessage {
-        no_webpage: false,
+        no_webpage: !link_preview,
         silent,
         background: false,
         clear_draft: false,
@@ -3973,6 +3977,74 @@ pub fn entities(list: &[tl::enums::MessageEntity]) -> Vec<cache::Entity> {
         .collect()
 }
 
+/// The preview Telegram would attach to `link`, for the composer. A page the
+/// server is still fetching is asked for again for a few seconds.
+pub async fn link_preview(tg: &Telegram, link: &str) -> Result<Option<cache::WebPreview>, UiError> {
+    let handles = tg.handles().await?;
+    for attempt in 0..6 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let tl::enums::messages::WebPagePreview::Preview(found) = handles
+            .client
+            .invoke(&tl::functions::messages::GetWebPagePreview { message: link.to_owned(), entities: None })
+            .await?;
+        match found.media {
+            tl::enums::MessageMedia::WebPage(media) => match media.webpage {
+                tl::enums::WebPage::Pending(_) => {}
+                page => return Ok(web_preview(&page)),
+            },
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Messages whose link preview the server is still fetching, by page id.
+static PENDING_PAGES: std::sync::Mutex<Vec<(i64, Message)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_pending_page(message: &Message) {
+    let tl::enums::Message::Message(raw) = &message.raw else { return };
+    let Some(tl::enums::MessageMedia::WebPage(media)) = &raw.media else { return };
+    let tl::enums::WebPage::Pending(page) = &media.webpage else { return };
+    let mut pending = PENDING_PAGES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    pending.retain(|(_, old)| old.id() != message.id() || old.peer_id() != message.peer_id());
+    // Pages that never resolve are dropped oldest first.
+    if pending.len() >= 64 {
+        pending.remove(0);
+    }
+    pending.push((page.id, message.clone()));
+}
+
+/// An edited or deleted message no longer waits for its old preview.
+/// Without a peer the ids belong to private chats and basic groups.
+pub(crate) fn forget_pending_pages(peer_id: Option<i64>, ids: &[i32]) {
+    PENDING_PAGES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|(_, message)| {
+        !ids.contains(&message.id()) || peer_id.is_some_and(|peer| peer != dialog_id(message.peer_id()))
+    });
+}
+
+/// The messages that were waiting for `page`, now carrying it.
+pub(crate) fn resolve_pending_page(page: &tl::enums::WebPage) -> Vec<Message> {
+    let id = match page {
+        tl::enums::WebPage::Page(page) => page.id,
+        tl::enums::WebPage::Empty(page) => page.id,
+        _ => return Vec::new(),
+    };
+    let mut pending = PENDING_PAGES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    pending
+        .extract_if(.., |(waiting, _)| *waiting == id)
+        .map(|(_, mut message)| {
+            if let tl::enums::Message::Message(raw) = &mut message.raw
+                && let Some(tl::enums::MessageMedia::WebPage(media)) = &mut raw.media
+            {
+                media.webpage = page.clone();
+            }
+            message
+        })
+        .collect()
+}
+
 fn web_preview(page: &tl::enums::WebPage) -> Option<cache::WebPreview> {
     let tl::enums::WebPage::Page(page) = page else {
         return None;
@@ -4375,6 +4447,7 @@ pub fn is_protected(message: &Message) -> bool {
 }
 
 pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
+    note_pending_page(message);
     let is_saved_chat = message
         .peer()
         .is_some_and(|peer| matches!(peer, Peer::User(user) if user.is_self()));
@@ -4977,5 +5050,48 @@ mod forum_topic_send_tests {
         let tl::enums::InputReplyTo::Message(reply) = topic_reply_header(71, 71) else { panic!("message reply expected") };
         assert_eq!(reply.top_msg_id, Some(71));
         assert_eq!(reply.reply_to_msg_id, 71);
+    }
+}
+
+#[cfg(test)]
+mod link_preview_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_finished_page_updates_only_the_messages_waiting_for_it() {
+        let session = std::sync::Arc::new(grammers_session::storages::MemorySession::default());
+        let pool = grammers_client::SenderPool::new(session, 1);
+        let client = Client::new(pool.handle);
+        let peer = PeerId::user_unchecked(70_001);
+        let sent = |id: i32| {
+            let updates = tl::types::UpdateShortSentMessage {
+                out: true,
+                id,
+                pts: 0,
+                pts_count: 0,
+                date: 1,
+                media: Some(tl::enums::MessageMedia::WebPage(tl::types::MessageMediaWebPage {
+                    force_large_media: false,
+                    force_small_media: false,
+                    manual: false,
+                    safe: false,
+                    webpage: tl::types::WebPagePending { id: 9_001, url: None, date: 1 }.into(),
+                })),
+                entities: None,
+                ttl_period: None,
+            };
+            let peer = PeerRef { id: peer, auth: Default::default() };
+            Message::from_raw_short_updates(&client, updates, "a.com".into(), peer)
+        };
+        for id in [1, 2, 3] {
+            assert!(message_row(&sent(id), 70_001).web.is_none());
+        }
+        forget_pending_pages(None, &[2]);
+        forget_pending_pages(Some(-1), &[3]);
+        let page = |id| -> tl::enums::WebPage { tl::types::WebPageEmpty { id, url: None }.into() };
+        assert!(resolve_pending_page(&page(9_002)).is_empty());
+        let found = resolve_pending_page(&page(9_001));
+        assert_eq!(found.iter().map(Message::id).collect::<Vec<_>>(), [1, 3]);
+        assert!(resolve_pending_page(&page(9_001)).is_empty(), "each message is updated once");
     }
 }

@@ -260,7 +260,7 @@ fn send_text(text: SharedString) {
         Compose::Edit(id) => {
             let edited = text.trim().to_owned();
             run(
-                async move { actions::edit_message(tg(), peer, id, &text).await },
+                async move { actions::edit_message(tg(), peer, id, &text, true).await },
                 move |done| {
                     with_app(|app| match done {
                         Ok(()) => app.set_edited(peer, id, edited),
@@ -276,7 +276,7 @@ fn send_text(text: SharedString) {
             };
             run(
                 async move {
-                    chats::send_message(tg(), peer, &text, reply_to, None, None, false).await
+                    chats::send_message(tg(), peer, &text, reply_to, None, None, false, true).await
                 },
                 move |sent| {
                     with_app(|app| match sent {

@@ -762,6 +762,9 @@ async fn apply(client: &Client, ui: &Arc<UiSink>, db: &Db, root: &std::path::Pat
                 tl::enums::Update::EditChannelMessage(raw) => forum_root_id(&raw.message),
                 _ => None,
             };
+            // The media cache would keep showing the message as it was.
+            recent.lock().expect("recent messages").remove(&(peer_id, message.id()));
+            chats::forget_pending_pages(Some(peer_id), &[message.id()]);
             let row = chats::message_row(&message, peer_id);
             if topic_id.is_none() {
                 store(db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)));
@@ -778,8 +781,35 @@ async fn apply(client: &Client, ui: &Arc<UiSink>, db: &Db, root: &std::path::Pat
                 .map(chats::dialog_id);
             let ids = deletion.into_messages();
             chats::purge_deleted_media(root, recent, peer_id, &ids);
+            chats::forget_pending_pages(peer_id, &ids);
             store(db, |conn| cache::delete_messages(conn, peer_id, &ids));
             Some(UiEvent::Deleted { peer_id, ids })
+        }
+        Update::Raw(raw) if matches!(raw.raw, tl::enums::Update::WebPage(_) | tl::enums::Update::ChannelWebPage(_)) => {
+            let page = match &raw.raw {
+                tl::enums::Update::WebPage(update) => &update.webpage,
+                tl::enums::Update::ChannelWebPage(update) => &update.webpage,
+                _ => return None,
+            };
+            let events: Vec<_> = chats::resolve_pending_page(page)
+                .into_iter()
+                .map(|message| {
+                    let peer_id = chats::dialog_id(message.peer_id());
+                    recent.lock().expect("recent messages").remove(&(peer_id, message.id()));
+                    let row = chats::message_row(&message, peer_id);
+                    match forum_root_id(&message.raw) {
+                        Some(topic_id) => UiEvent::TopicEdited { message: row, topic_id },
+                        None => {
+                            store(db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)));
+                            UiEvent::Edited { message: row }
+                        }
+                    }
+                })
+                .collect();
+            if !events.is_empty() {
+                ui.send(events);
+            }
+            None
         }
         Update::Raw(raw) => raw_event(client, Arc::clone(ui), db, calls, raw.raw).await,
         _ => None,

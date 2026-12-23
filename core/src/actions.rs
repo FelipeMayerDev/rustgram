@@ -386,6 +386,7 @@ pub async fn edit_message(
     peer_id: i64,
     message_id: i32,
     text: &str,
+    link_preview: bool,
 ) -> Result<(), UiError> {
     let text = text.trim();
     if text.is_empty() {
@@ -396,7 +397,8 @@ pub async fn edit_message(
     let (plain, entities) = crate::markup::parse(text);
     let message = grammers_client::message::InputMessage::new()
         .text(plain)
-        .fmt_entities(entities);
+        .fmt_entities(entities)
+        .link_preview(link_preview);
     handles.client.edit_message(peer, message_id, message).await?;
     Ok(())
 }
