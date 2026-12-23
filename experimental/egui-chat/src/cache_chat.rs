@@ -90,6 +90,8 @@ const TOAST_FOR: Duration = Duration::from_millis(2_500);
 const REPLY_JUMP_HIGHLIGHT_FOR: Duration = Duration::from_millis(1_500);
 const GLOBAL_SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(1_500);
+/// tdesktop's `historyToDownShownAfter`.
+const GO_DOWN_SHOWN_AFTER: f32 = 480.0;
 const LINK_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// The link in the composer and the preview Telegram gives it.
@@ -15507,6 +15509,8 @@ pub struct CacheChat {
     topic_layout_stashes: HashMap<(i64, i32), (Vec<Bubble>, Vec<f32>)>,
     revealed_spoilers: HashSet<MediaKey>,
     at_bottom: bool,
+    /// Too close to the end for the "go down" button to be worth showing.
+    near_bottom: bool,
     force_latest: bool,
     /// Unread boundary captured when the chat opened (`mark_read` zeroes the
     /// dialog counter right away); keeps the divider like Web A until the chat changes.
@@ -16882,6 +16886,7 @@ impl CacheChat {
             topic_layout_stashes: HashMap::new(),
             revealed_spoilers: HashSet::new(),
             at_bottom: true,
+            near_bottom: false,
             force_latest: !(new_messages_fixture || history_date_pill_fixture),
             open_unread: None,
             open_probe: None,
@@ -25200,7 +25205,7 @@ impl CacheChat {
         // tdesktop `historyUnreadMentions`: bottom-right, stacked above the
         // go-down button when that one shows, with the count badge on top.
         let colors = theme.colors;
-        let down_visible = !(self.at_bottom || self.history.is_empty());
+        let down_visible = self.go_down_wanted();
         let position = pos2(
             (history_rect.right() - 42.0 - 16.0).max(history_rect.left() + 8.0),
             (history_rect.bottom() - 42.0 - 12.0 - if down_visible { 42.0 + 10.0 } else { 0.0 })
@@ -40051,6 +40056,11 @@ impl CacheChat {
         self.conversation(ui, show_back, can_open_info);
     }
 
+    fn go_down_wanted(&self) -> bool {
+        self.reading_return.is_some_and(|(peer, _)| Some(peer) == self.peer)
+            || !(self.at_bottom || self.history.is_empty() || self.near_bottom && self.new_message_count == 0)
+    }
+
     fn jump_to_latest_control(&mut self, ctx: &egui::Context, history_rect: Rect) {
         if crate::theme::is_visual_v2(ctx) {
             self.jump_to_latest_v2(ctx, history_rect);
@@ -40059,7 +40069,7 @@ impl CacheChat {
         let return_to_source = self
             .reading_return
             .is_some_and(|(peer, _)| Some(peer) == self.peer);
-        if (self.at_bottom || self.history.is_empty()) && !return_to_source {
+        if !self.go_down_wanted() {
             return;
         }
         let theme = crate::theme::current(ctx);
@@ -40143,7 +40153,7 @@ impl CacheChat {
 
     fn jump_to_latest_v2(&mut self, ctx: &egui::Context, history_rect: Rect) {
         let return_to_source = self.reading_return.is_some_and(|(peer, _)| Some(peer) == self.peer);
-        let wanted = return_to_source || !(self.at_bottom || self.history.is_empty());
+        let wanted = self.go_down_wanted();
         let anim = crate::motion::menu_progress(
             ctx,
             egui::Id::new(("go-down-anim", self.peer)),
@@ -45248,6 +45258,21 @@ impl CacheChat {
         let top = scroll_output.state.clamped_offset().y;
         self.at_bottom = self.newer_cursor.is_none() && self.jump_motion.is_none()
             && top >= max_scroll - 1.0;
+        self.near_bottom = self.newer_cursor.is_none() && self.jump_motion.is_none()
+            && top >= max_scroll - GO_DOWN_SHOWN_AFTER;
+        if self.at_bottom {
+            self.new_message_count = 0;
+            self.new_message_ids.clear();
+        }
+        // Like tdesktop, the way back to a reply ends at the bottom or once
+        // the reply is in the upper half of the view.
+        if let Some((_, id)) = self.reading_return
+            && self.pending_jump.is_none() && self.scroll_to_message.is_none() && self.jump_motion.is_none()
+            && (self.at_bottom || self.history.binary_search_by_key(&id, |row| row.id)
+                .is_ok_and(|index| self.offsets[index] < top + scroll_output.inner_rect.height() / 2.0))
+        {
+            self.reading_return = None;
+        }
         if let Some(cursor) = self.newer_cursor
             // Topics have no newer pages; the button reloads the last one.
             && self.active_topic.is_none()
@@ -59181,6 +59206,44 @@ mod side_panel_slide_tests {
                 if width == 420.0 || !contacts { assert_eq!(places(&texts), chat, "{label}"); }
                 assert!(d.delay >= idle, "{label}: still repainting");
             }
+        }
+    }
+
+    #[test]
+    fn the_go_down_button_is_gone_at_the_end() {
+        for v2 in [false, true] {
+            let mut d = Driver::new(v2, 1200.0, 300);
+            let texts = d.settle();
+            let over = texts.iter().find(|text| text.text.contains("palavra comum") && text.pos.y > 300.0).unwrap().pos;
+            d.frame(DT, vec![Event::PointerMoved(over)]);
+            let wheel = |d: &mut Driver, y: f32| {
+                d.frame(DT, vec![Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, y),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown, modifiers: Modifiers::NONE,
+                }]);
+                d.settle();
+            };
+            assert!(!d.app.go_down_wanted(), "v2={v2}");
+            wheel(&mut d, 60.0);
+            assert!(!d.app.at_bottom && !d.app.go_down_wanted(), "v2={v2}: a nudge");
+            d.app.new_message_count = 1;
+            assert!(d.app.go_down_wanted(), "v2={v2}: unseen message");
+            wheel(&mut d, -300.0);
+            assert_eq!((d.app.at_bottom, d.app.new_message_count), (true, 0), "v2={v2}: seen by scrolling");
+            for _ in 0..12 { wheel(&mut d, 300.0); }
+            assert!(d.app.go_down_wanted(), "v2={v2}: far up");
+
+            // Following a reply offers the way back until the end is reached.
+            let peer = d.app.peer.unwrap();
+            let last = d.app.history.last().unwrap().id;
+            d.app.jump_to_replied((peer, last), d.app.history[20].id, &d.ctx.clone());
+            d.settle();
+            for _ in 0..60 { d.frame(DT, vec![]); }
+            assert!(d.app.reading_return.is_some() && d.app.go_down_wanted(), "v2={v2}: way back");
+            for _ in 0..40 { wheel(&mut d, -2000.0); }
+            assert!(d.app.at_bottom, "v2={v2}");
+            assert!(d.app.reading_return.is_none() && !d.app.go_down_wanted(), "v2={v2}: at the end");
         }
     }
 
