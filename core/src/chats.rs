@@ -2187,6 +2187,42 @@ fn purge_only_deleted_message_files() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Gives a copy of a message (a forward) the media already downloaded for the
+/// original: files are keyed by message, so it would be fetched again. Best
+/// effort, as whatever is not linked here still downloads on demand.
+pub(crate) fn link_cached_media(root: &Path, from: (i64, i32), to: (i64, i32)) {
+    let link = |dir: &str, suffix: &str| {
+        let path = |(peer, id): (i64, i32)| root.join(dir).join(format!("{peer}_{id}{suffix}"));
+        // Cached files are only ever replaced by a rename, never rewritten.
+        let _ = std::fs::hard_link(path(from), path(to));
+    };
+    for suffix in [".jpg", ".webp", "_full.jpg"] {
+        link("messages", suffix);
+    }
+    if let Some(ext) = cached_message_file(root, from.0, from.1).as_deref().and_then(|path| path.extension()?.to_str()) {
+        link("files", &format!(".{ext}"));
+    }
+}
+
+#[test]
+fn a_forward_reuses_the_downloaded_media() {
+    let root = std::env::temp_dir().join(format!("rg-link-{}", std::process::id()));
+    for file in ["messages/7_5.jpg", "messages/7_5_full.jpg", "files/7_5.mp4", "files/7_6.part"] {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, file).unwrap();
+    }
+    link_cached_media(&root, (7, 5), (-9, 80));
+    link_cached_media(&root, (7, 6), (-9, 81));
+    assert_eq!(cached_message_file(&root, -9, 80), Some(root.join("files/-9_80.mp4")));
+    assert!(photo_full_path(&root, -9, 80).is_file());
+    assert!(!root.join("files/-9_81.part").exists(), "half a download is not reused");
+    // Deleting the original leaves the forward's media alone.
+    purge_deleted_media(&root, &Default::default(), Some(7), &[5]);
+    assert_eq!(std::fs::read(root.join("messages/-9_80.jpg")).unwrap(), b"messages/7_5.jpg");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Stashes a fetched message so thumbnail downloads skip the per-image
 /// refetch; the file reference stays valid long enough for the visible page.
 pub(crate) fn remember_message(tg: &Telegram, peer_id: i64, message: &Message) {

@@ -142,6 +142,10 @@ fn bubble_corners(
     }
 }
 
+const FORWARD_PREFIX: &str = "Encaminhada de ";
+/// Side of the original author's photo in the "Encaminhada de" line.
+const FORWARD_AVATAR: f32 = 18.0;
+
 fn sender_avatar_size(visual_v2: bool, theme: Theme) -> f32 {
     if visual_v2 {
         WebV2Metrics::from_theme(&theme).avatar_bubble
@@ -654,6 +658,8 @@ pub struct PaintOutput {
     pub media_rect: Option<Rect>,
     pub video_controls_rect: Option<Rect>,
     pub reply_rect: Option<Rect>,
+    /// Where the forwarded message's author photo goes, over the initials.
+    pub forward_avatar_rect: Option<Rect>,
     /// Screen rect of the "↩ N" replies chip, when present (opens the
     /// discussion group or jumps to the replied-to message).
     pub comments_chip: Option<Rect>,
@@ -2125,21 +2131,25 @@ impl Bubble {
             // tdesktop paints "Forwarded from" in the chat's link color; the
             // name resolves from the dialog list upstream when Telegram only
             // carried an id.
-            let label = format!(
-                "Encaminhada de {}",
-                if row.forward_from.is_empty() { "…" } else { row.forward_from.as_str() },
-            );
+            let name = if row.forward_from.is_empty() { "…" } else { row.forward_from.as_str() };
             let color = if row.outgoing {
                 colors.history_link_out_fg
             } else {
                 colors.history_link_in_fg
             };
-            layout_plain(
-                &label,
+            let format = egui::TextFormat::simple(
                 appearance::themed_font(ui.ctx(), appearance::STYLE_SENDER_NAME),
                 color,
-                inner,
-            )
+            );
+            // The original author's photo sits in the gap before the name.
+            let gap = if row.forward_id != 0 { FORWARD_AVATAR + 5.0 } else { 0.0 };
+            let mut job = egui::text::LayoutJob {
+                wrap: egui::text::TextWrapping::truncate_at_width(inner),
+                ..Default::default()
+            };
+            job.append(FORWARD_PREFIX, 0.0, format.clone());
+            job.append(name, gap, format);
+            ui.painter().layout_job(job)
         });
         let sender = show_sender.then(|| {
             let name_color = if row.outgoing {
@@ -2275,6 +2285,7 @@ impl Bubble {
             && !preview_large
             && matches!(row.kind.as_str(), "photo" | "gif" | "video");
         let classic_media_at_top = classic_aspect_media
+            && forward.is_none()
             && sender.is_none()
             && reply_name.is_none();
         let special_media_card = SpecialMediaCard::measure(ui, row, inner, theme, replies.dialogs);
@@ -2511,6 +2522,7 @@ impl Bubble {
             && single_emoji(&row.text);
         let standalone_media = ((has_media && body.is_none()) || standalone_emoji)
             && reply_name.is_none()
+            && forward.is_none()
             && sender.is_none()
             && preview.is_empty()
             && reactions.is_empty();
@@ -2588,9 +2600,9 @@ impl Bubble {
         let width = if let Some(card) = &poll_card {
             (card.width + pad_x * 2.0).min(limit).ceil()
         } else if bare_sticker && !standalone_media {
-            if sticker_reply_stacked {
+            if sticker_reply_stacked || (forward.is_some() && reply_name.is_none()) {
                 let side = if is_sticker { sticker_size(row, limit).x } else { ROUND_VIDEO_SIDE };
-                let label_width = if is_v2 { sender_line_w.max(forward_line_w) + 16.0 } else { 0.0 };
+                let label_width = if is_v2 || forward.is_some() { sender_line_w.max(forward_line_w) + 16.0 } else { 0.0 };
                 content_max_w.max(label_width).max(side).min(limit).ceil()
             } else {
                 v1_bare_sticker_width(content_max_w, bare_media_reserve(row, limit), limit)
@@ -2739,7 +2751,7 @@ impl Bubble {
         };
 
         let height = if bare_sticker && !standalone_media {
-            let header_padding = if is_v2 && (sender.is_some() || forward.is_some()) { 10.0 } else { 0.0 };
+            let header_padding = if forward.is_some() || (is_v2 && sender.is_some()) { 10.0 } else { 0.0 };
             let reply_trim = if is_v2 && reply_name.is_some() { 5.0 } else { 0.0 };
             let sender_height = sender.as_ref().map_or(0.0, |s| s.size().y + 3.0);
             let reply_h = reply_height(reply_name.as_ref(), reply_text.as_ref(), reply_thumb);
@@ -3059,6 +3071,7 @@ impl Bubble {
         let frameless = album_frameless(
             theme::is_visual_v2(ui.ctx()),
             bubble.body.is_none()
+                && bubble.forward.is_none()
                 && bubble.sender.is_none()
                 && bubble.reply_name.is_none()
                 && bubble.voice_message.is_none()
@@ -3356,6 +3369,7 @@ impl Bubble {
                 media_rect: None,
                 video_controls_rect: None,
                 reply_rect: None,
+                forward_avatar_rect: None,
                 comments_chip: None,
                 reactions: Vec::new(),
                 buttons: Vec::new(),
@@ -3427,6 +3441,7 @@ impl Bubble {
         }
 
         let mut reply_rect = None;
+        let mut forward_avatar_rect = None;
         let mut card_links: Vec<(Rect, String)> = Vec::new();
         let mut add_contact_rect = None;
         let mut comments_chip = None;
@@ -3517,13 +3532,14 @@ impl Bubble {
                 && matches!(row.kind.as_str(), "photo" | "gif" | "video")
                 && !self.preview_large;
             let classic_media_at_top = classic_aspect_media
+                && self.forward.is_none()
                 && self.sender.is_none()
                 && self.reply_name.is_none();
             let inner_x = x + if bare_sticker { 0.0 } else { self.pad_x };
             let inner_w = rect.width() - if bare_sticker { 0.0 } else { self.pad_x * 2.0 };
             let mut y = top + if bare_sticker || classic_media_at_top { 0.0 } else { self.pad_y };
 
-            let compact_header = is_v2 && bare_sticker && (self.sender.is_some() || self.forward.is_some());
+            let compact_header = bare_sticker && (self.forward.is_some() || (is_v2 && self.sender.is_some()));
             let label_x = if compact_header {
                 let height = self.sender.as_ref().map_or(0.0, |g| g.size().y + 3.0)
                     + self.forward.as_ref().map_or(0.0, |g| g.size().y + 3.0);
@@ -3543,6 +3559,17 @@ impl Bubble {
             };
             if let Some(forward) = &self.forward {
                 p.galley(pos2(label_x, y), forward.clone(), colors.window_active_text_fg);
+                if row.forward_id != 0 {
+                    // The cursor before the name's first letter ends the gap.
+                    let name = egui::text::CCursor::new(FORWARD_PREFIX.chars().count());
+                    let right = label_x + forward.pos_from_cursor(name).left() - 4.0;
+                    let area = Rect::from_center_size(
+                        pos2(right - FORWARD_AVATAR * 0.5, y + forward.size().y * 0.5),
+                        egui::Vec2::splat(FORWARD_AVATAR),
+                    );
+                    appearance::draw_initials_avatar(p, area.center(), FORWARD_AVATAR * 0.5, row.forward_id, &row.forward_from);
+                    forward_avatar_rect = Some(area);
+                }
                 y += forward.size().y + 3.0;
             }
             if let Some(sender) = &self.sender {
@@ -3697,6 +3724,7 @@ impl Bubble {
                     // Web K: captioned media sits flush at the bubble top.
                     let flush = is_v2
                         && row.kind != "sticker"
+                        && self.forward.is_none()
                         && self.sender.is_none()
                         && self.reply_name.is_none()
                         && self.body.is_some()
@@ -4542,6 +4570,7 @@ impl Bubble {
             media_rect,
             video_controls_rect: None,
             reply_rect,
+            forward_avatar_rect,
             comments_chip,
             reactions: reaction_rects,
             buttons: button_rects,
@@ -5641,6 +5670,23 @@ mod tests {
                 )
             };
             assert!(plain.forward.is_none());
+            // A photo without a caption keeps the line too, above the picture.
+            let mut photo = rows[0].clone();
+            photo.kind = "photo".into();
+            photo.text.clear();
+            (photo.image_w, photo.image_h) = (800, 450);
+            photo.forward_id = 77;
+            let photos = [photo];
+            let bubble = Bubble::measure(
+                ui, &photos, 0, 520.0, false, false, false, theme, 1.0, false, None, None,
+                &Default::default(),
+            );
+            assert!(!bubble.standalone_media);
+            let output = bubble.paint(ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)), 0.0, &photos[0], None, None, 0, 0.0, theme, AudioDisplay::default(), None, None, false, false);
+            let (avatar, media) = (output.forward_avatar_rect.unwrap(), output.media_rect.unwrap());
+            assert!(avatar.top() > output.bounds.top() + 2.0 && avatar.bottom() <= media.top());
+            assert!(avatar.left() > output.bounds.left() + 60.0, "after the prefix");
+            assert!((media.bottom() - output.bounds.bottom()).abs() < 1.0);
             assert!(bubble.height > plain.height);
         });
         result.textures_delta.clear();

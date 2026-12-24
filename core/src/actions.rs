@@ -606,15 +606,18 @@ pub async fn forward_with_options(
     };
     let sent_ids: Vec<i32> = random_ids
         .iter()
-        .filter_map(|random_id| {
-            updates.iter().find_map(|update| match update {
+        .zip(ids)
+        .filter_map(|(random_id, original)| {
+            let sent = updates.iter().find_map(|update| match update {
                 tl::enums::Update::MessageId(message_id)
                     if message_id.random_id == *random_id =>
                 {
                     Some(message_id.id)
                 }
                 _ => None,
-            })
+            })?;
+            chats::link_cached_media(&tg.cache_dir, (from_peer_id, *original), (to_peer_id, sent));
+            Some(sent)
         })
         .collect();
     let sent = if sent_ids.is_empty() {

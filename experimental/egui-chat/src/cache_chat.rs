@@ -31375,74 +31375,7 @@ impl CacheChat {
                 self.confirm_delete = None;
             }
         }
-        if let Some((source, ids)) = self.forward.clone() {
-            let mut open = true;
-            let mut cancel = false;
-            egui::Window::new("Encaminhar mensagem")
-                .order(egui::Order::Foreground)
-                .collapsible(false)
-                .default_width(340.0)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.forward_query)
-                            .hint_text("Buscar conversa"),
-                    );
-                    ui.checkbox(&mut self.forward_hide_sender, "Ocultar nome do remetente");
-                    let query = self.forward_query.trim().to_lowercase();
-                    let destinations: Vec<_> = self
-                        .dialogs
-                        .iter()
-                        .filter(|row| {
-                            (row.can_post || row.can_send_media)
-                                && dialog_title(row).to_lowercase().contains(&query)
-                        })
-                        .take(80)
-                        .collect();
-                    retain_visible_forward_target(&mut self.forward_target, &destinations);
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            for row in destinations {
-                                if ui
-                                    .selectable_label(
-                                        self.forward_target == Some(row.id),
-                                        dialog_title(row),
-                                    )
-                                    .clicked()
-                                {
-                                    self.forward_target = Some(row.id);
-                                }
-                            }
-                        });
-                    if let Some(target) = self.forward_target
-                        && ui.button("Encaminhar").clicked()
-                    {
-                        if self.request.send(Request::Forward {
-                            source,
-                            ids,
-                            target,
-                            drop_author: self.forward_hide_sender,
-                        }).is_ok() {
-                            reset_forward_picker(
-                                &mut self.forward,
-                                &mut self.forward_query,
-                                &mut self.forward_target,
-                                &mut self.forward_hide_sender,
-                            );
-                        }
-                    }
-                    cancel = ui.button("Cancelar").clicked();
-                });
-            if !open || cancel {
-                reset_forward_picker(
-                    &mut self.forward,
-                    &mut self.forward_query,
-                    &mut self.forward_target,
-                    &mut self.forward_hide_sender,
-                );
-            }
-        }
+        self.forward_window(ctx);
         self.report_window(ctx);
         self.media_viewer(ctx);
         {
@@ -31451,6 +31384,176 @@ impl CacheChat {
             viewer.paint(ctx, &theme, request);
         }
         self.shortcuts_window(ctx);
+    }
+
+    /// The status line under a chat in the forward picker.
+    fn forward_subtitle(&self, row: &DialogRow) -> String {
+        match row.kind.as_str() {
+            "saved" => "Encaminhe mensagens aqui para acesso rápido".into(),
+            "user" if row.bot => "bot".into(),
+            "user" => row.presence.as_ref().map_or_else(String::new, |presence| self.presence_label(row.id, presence)),
+            kind => member_subtitle(kind, self.peer_info.get(&row.id).and_then(|info| info.members), None),
+        }
+    }
+
+    /// tdesktop's "Forward to…" box: every chat that takes messages, with its
+    /// photo and status. Picking one brings up the send button.
+    fn forward_window(&mut self, ctx: &egui::Context) {
+        let Some((source, ids)) = self.forward.clone() else {
+            return;
+        };
+        let theme = crate::theme::current(ctx);
+        let colors = theme.colors;
+        let radius = theme.sidebar_icons.special_avatar_radius;
+        let row_height = radius * 2.0 + 14.0;
+        let screen = ctx.content_rect();
+        let frame = egui::Frame::popup(&ctx.global_style())
+            .fill(colors.window_bg)
+            .inner_margin(egui::Margin::ZERO)
+            .corner_radius(8)
+            .stroke(egui::Stroke::new(1.0, colors.border));
+        let mut cancel = false;
+        let mut send = false;
+        let modal = egui::Modal::new(egui::Id::unique("forward_messages"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(150))
+            .show(ctx, |ui| {
+                ui.set_width(400.0_f32.min(screen.width() - 32.0));
+                ui.spacing_mut().item_spacing.y = 0.0;
+                egui::Frame::NONE.inner_margin(egui::Margin { left: 22, right: 22, top: 16, bottom: 10 }).show(ui, |ui| {
+                    ui.heading("Encaminhar para…");
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let (icon, _) = ui.allocate_exact_size(vec2(20.0, 24.0), egui::Sense::hover());
+                        crate::icons::draw(ui.painter(), icon.center(), Icon::Search, 16.0, colors.window_sub_text_fg);
+                        let search = ui.add(
+                            egui::TextEdit::singleline(&mut self.forward_query)
+                                .hint_text("Buscar")
+                                .background_color(Color32::TRANSPARENT)
+                                .frame(egui::Frame::NONE)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if ui.memory(|memory| memory.focused().is_none()) {
+                            search.request_focus();
+                        }
+                    });
+                });
+                let line = |ui: &mut Ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 0, colors.border);
+                };
+                line(ui);
+
+                let query = self.forward_query.trim().to_lowercase();
+                let mut destinations: Vec<_> = self
+                    .dialogs
+                    .iter()
+                    .filter(|row| {
+                        (row.can_post || row.can_send_media)
+                            && dialog_title(row).to_lowercase().contains(&query)
+                    })
+                    .collect();
+                destinations.sort_by_key(|row| row.kind != "saved");
+                retain_visible_forward_target(&mut self.forward_target, &destinations);
+                let destinations: Vec<i64> = destinations.iter().map(|row| row.id).collect();
+                egui::ScrollArea::vertical()
+                    .id_salt("forward-destinations")
+                    .max_height((screen.height() - 220.0).clamp(row_height * 2.0, 640.0))
+                    .auto_shrink([false, true])
+                    .show_rows(ui, row_height, destinations.len().max(1), |ui, visible| {
+                        if destinations.is_empty() {
+                            ui.centered_and_justified(|ui| ui.weak("Nenhuma conversa encontrada"));
+                        }
+                        for id in destinations.get(visible).unwrap_or_default() {
+                            if let Some(row) = self.dialogs.iter().find(|row| row.id == *id).cloned() {
+                                self.forward_row(ui, &row, row_height, radius);
+                            }
+                        }
+                    });
+
+                line(ui);
+                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+                    if self.forward_target.is_some() {
+                        ui.checkbox(&mut self.forward_hide_sender, "Ocultar nome do remetente");
+                        ui.add_space(8.0);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        let button = |label: &str| {
+                            egui::Button::new(egui::RichText::new(label).color(colors.window_active_text_fg))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE)
+                        };
+                        send = self.forward_target.is_some() && ui.add(button("Encaminhar")).clicked();
+                        cancel = ui.add(button("Cancelar")).clicked();
+                    });
+                });
+            });
+        if send && let Some(target) = self.forward_target {
+            cancel = self
+                .request
+                .send(Request::Forward { source, ids, target, drop_author: self.forward_hide_sender })
+                .is_ok();
+        }
+        if cancel || modal.should_close() {
+            reset_forward_picker(
+                &mut self.forward,
+                &mut self.forward_query,
+                &mut self.forward_target,
+                &mut self.forward_hide_sender,
+            );
+        }
+    }
+
+    fn forward_row(&mut self, ui: &mut Ui, row: &DialogRow, height: f32, radius: f32) {
+        let colors = crate::theme::current(ui.ctx()).colors;
+        let selected = self.forward_target == Some(row.id);
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, selected, dialog_title(row))
+        });
+        if response.hovered() || response.has_focus() || selected {
+            ui.painter().rect_filled(rect, 0, colors.dialogs_bg_over);
+        }
+        let center = pos2(rect.left() + 18.0 + radius, rect.center().y);
+        if row.kind == "saved" {
+            appearance::draw_folder_avatar(ui.painter(), center, appearance::FolderAvatar::Saved);
+        } else if let Some(texture) = self.request_avatar(row) {
+            let area = Rect::from_center_size(center, egui::Vec2::splat(radius * 2.0));
+            egui::Image::new((texture.id(), area.size()))
+                .corner_radius(radius.round() as u8)
+                .paint_at(ui, area);
+        } else {
+            appearance::draw_initials_avatar(ui.painter(), center, radius, row.id, &row.title);
+        }
+        let mut text_right = rect.right() - 18.0;
+        if selected {
+            let mark = pos2(text_right - 10.0, rect.center().y);
+            ui.painter().circle_filled(mark, 10.0, colors.active_button_bg);
+            ui.painter().text(mark, Align2::CENTER_CENTER, "✓", egui::FontId::proportional(13.0), colors.selection_bar_fg);
+            text_right -= 28.0;
+        }
+        let x = center.x + radius + 16.0;
+        let line = |text: &str, style, color| {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                text.replace('\n', " "), appearance::themed_font(ui.ctx(), style), color,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width((text_right - x).max(20.0));
+            ui.painter().layout_job(job)
+        };
+        let title = line(dialog_title(row), appearance::STYLE_DIALOG_NAME, colors.window_fg);
+        let subtitle = self.forward_subtitle(row);
+        let status = (!subtitle.is_empty())
+            .then(|| line(&subtitle, appearance::STYLE_CAPTION, colors.window_sub_text_fg));
+        let block = title.size().y + status.as_ref().map_or(0.0, |status| status.size().y + 3.0);
+        let top = rect.center().y - block * 0.5;
+        let title_height = title.size().y;
+        ui.painter().galley(pos2(x, top), title, colors.window_fg);
+        if let Some(status) = status {
+            ui.painter().galley(pos2(x, top + title_height + 3.0), status, colors.window_sub_text_fg);
+        }
+        if response.clicked() {
+            self.forward_target = (!selected).then_some(row.id);
+        }
     }
 
     fn report_window(&mut self, ctx: &egui::Context) {
@@ -44320,6 +44423,30 @@ impl CacheChat {
                     selection_active,
                     self.selection.contains(&row.id),
                 );
+                if let Some(area) = output.forward_avatar_rect {
+                    let author = row.forward_id;
+                    let photo = self.dialogs.iter().find(|dialog| dialog.id == author)
+                        .and_then(|dialog| dialog.photo_id.as_deref())
+                        .or_else(|| self.history.iter().rev().filter(|row| row.sender_id == Some(author))
+                            .find_map(|row| row.sender_photo.as_deref()))
+                        .and_then(|photo| photo.parse().ok());
+                    if let Some(photo) = photo {
+                        queue_avatar_request(
+                            &self.request,
+                            &mut self.avatars,
+                            &mut self.pending_avatars,
+                            &mut self.avatar_failed_until,
+                            author,
+                            photo,
+                        );
+                    }
+                    let texture = photo.and_then(|photo| self.avatars.get(&(author, photo))?.as_ref());
+                    if let Some(texture) = texture {
+                        egui::Image::new((texture.id(), area.size()))
+                            .corner_radius((area.width() * 0.5).round() as u8)
+                            .paint_at(ui, area);
+                    }
+                }
                 ui.set_opacity(1.0);
                 let mut targets = if grouped_end > layout_index + 1 {
                     let caption_index = bubble
@@ -57963,6 +58090,7 @@ mod main_menu_drawer_tests {
                 app.navigation_drawer(ui.ctx());
                 app.settings_window(ui.ctx());
                 app.local_records_window(ui.ctx());
+                app.forward_window(ui.ctx());
             });
             output.textures_delta.clear();
             output
@@ -58215,6 +58343,38 @@ mod main_menu_drawer_tests {
             assert!(d.app.local_records_prompt.is_none());
         }
         assert!(!d.app.estimate_activity, "each option asks on its own");
+    }
+
+    #[test]
+    fn forward_picker_lists_chats_with_status_and_sends_to_the_picked_one() {
+        let mut d = Driver::new();
+        let mut saved = folder_fixture_dialog(901, "saved", "Eu", 0, false, false, false, 0);
+        saved.can_post = true;
+        let mut bot = folder_fixture_dialog(902, "user", "Robô de teste", 0, false, false, false, 0);
+        (bot.can_post, bot.bot) = (true, true);
+        d.app.dialogs = vec![bot, saved].into();
+        // The chat list behind shows the same names.
+        let in_box = |texts: Vec<(String, Pos2)>| {
+            let start = texts.iter().position(|(text, _)| text == "Encaminhar para…").unwrap();
+            texts[start..].to_vec()
+        };
+        d.app.start_forward(5, vec![1, 2]);
+        let texts = in_box(d.settle());
+        assert!(at(&texts, "Mensagens salvas").y < at(&texts, "Robô de teste").y, "saved comes first");
+        at(&texts, "bot");
+        assert!(!texts.iter().any(|(text, _)| text == "Encaminhar"), "nothing picked yet");
+        let texts = in_box(d.click(at(&texts, "Robô de teste")));
+        d.requests.try_iter().count();
+        d.click(at(&texts, "Encaminhar"));
+        assert!(d.requests.try_iter().any(|request| matches!(
+            request,
+            Request::Forward { source: 5, ref ids, target: 902, drop_author: false } if *ids == [1, 2]
+        )));
+        assert!(d.app.forward.is_none());
+        d.app.start_forward(5, vec![1]);
+        d.settle();
+        d.escape();
+        assert!(d.app.forward.is_none(), "Escape closes it");
     }
 
     #[test]
