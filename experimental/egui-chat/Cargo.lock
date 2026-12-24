@@ -5036,7 +5036,7 @@ dependencies = [
 
 [[package]]
 name = "rustgram-egui-chat"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "base64",
  "chrono",
