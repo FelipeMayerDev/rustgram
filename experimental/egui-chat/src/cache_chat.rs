@@ -643,10 +643,10 @@ fn take_composer_image_paste(
             .events
             .iter()
             .position(|event| matches!(event, egui::Event::PasteImage(_)))?;
-        match input.events.remove(event_index) {
-            egui::Event::PasteImage(image) => Some((*image).clone()),
-            _ => None,
-        }
+        let egui::Event::PasteImage(image) = input.events.remove(event_index) else { return None };
+        // The same clipboard's text (a browser adds the picture's URL).
+        input.events.retain(|event| !matches!(event, egui::Event::Paste(_)));
+        Some((*image).clone())
     })
 }
 
@@ -2202,6 +2202,25 @@ fn composer_focus_allowed(
     modal_open: bool,
 ) -> bool {
     !modal_open && focused.is_none_or(|focused| focused == editor_id)
+}
+
+/// tdesktop routes typing (and pasting) anywhere in the chat window to the
+/// composer. Focusing the editor before it is drawn lets it read this same
+/// frame's events. Another text field keeps the keyboard; a focused button only
+/// keeps Space, which activates it.
+fn focus_composer_on_typing(ctx: &egui::Context, editor_id: egui::Id) {
+    if ctx.text_edit_focused() {
+        return;
+    }
+    let button_focused = ctx.memory(|memory| memory.focused().is_some());
+    let typed = ctx.input(|input| input.events.iter().any(|event| match event {
+        egui::Event::Text(text) => !(button_focused && text == " "),
+        egui::Event::Paste(_) | egui::Event::PasteImage(_) => true,
+        _ => false,
+    }));
+    if typed {
+        ctx.memory_mut(|memory| memory.request_focus(editor_id));
+    }
 }
 
 fn restore_v2_drawer_focus(ctx: &egui::Context, focus_return: &mut Option<egui::Id>) {
@@ -27003,6 +27022,11 @@ impl CacheChat {
             ui.ctx(),
             ui.make_persistent_id("composer-picker"),
         );
+        if self.sending != Some(peer) && !voice_active && !self.overlay_owns_shortcuts(ui.ctx())
+            && !self.composer_modal_open() && !self.drawer_open
+        {
+            focus_composer_on_typing(ui.ctx(), editor_id);
+        }
         let editor_has_focus = !menu_open
             && ui.ctx().memory(|memory| memory.focused() == Some(editor_id));
         let latest_editable = (draft_before.text.trim().is_empty()
@@ -27101,31 +27125,6 @@ impl CacheChat {
             self.drafts.entry(peer).or_default()
         };
         let mut refocus_editor = focus_pending || shortcut_edit_started;
-
-        // tdesktop routes any typing anywhere in the chat window to the
-        // composer: a printable key focuses the editor and lands the text.
-        // Only when no other field owns the keyboard (search, dialogs) and
-        // the editor itself is not focused, or the TextEdit would double it.
-        if !editing && self.search.is_empty() && !self.search_open {
-            let typed: String = ui.input(|input| {
-                input
-                    .events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::Text(text) => Some(text.clone()),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            let focused = ui.ctx().memory(|m| m.focused());
-            if !typed.is_empty() && focused.is_none() {
-                let len = draft.text.chars().count();
-                let added = typed.chars().count();
-                draft.text.push_str(&typed);
-                draft.selection = (len + added, len + added);
-                refocus_editor = true;
-            }
-        }
 
         if classic_format_bar(draft) {
             ui.horizontal(|ui| {
@@ -28299,6 +28298,11 @@ impl CacheChat {
             ui.ctx(),
             ui.make_persistent_id("composer-picker"),
         );
+        if self.sending != Some(peer) && !voice_active && !self.overlay_owns_shortcuts(ui.ctx())
+            && !self.composer_modal_open() && !self.drawer_open
+        {
+            focus_composer_on_typing(ui.ctx(), editor_id);
+        }
         let editor_has_focus = !menu_open
             && ui.ctx().memory(|memory| memory.focused() == Some(editor_id));
         let latest_editable = (draft_before.text.trim().is_empty()
@@ -47231,6 +47235,15 @@ impl eframe::App for CacheChat {
         // In the photo viewer the same gesture zooms.
         let glide = self.media_viewer.is_none() && crate::power::effects_allowed(ctx);
         self.kinetic_scroll.update(input, glide);
+        // egui-winit only looks for an image when the clipboard has no text, but
+        // browsers copy a picture along with its URL. Offer both: the composer
+        // takes the image, text fields take the text.
+        if input.events.iter().any(|event| matches!(event, egui::Event::Paste(_)))
+            && let Ok(image) = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_image())
+        {
+            let image = egui::ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.bytes);
+            input.events.push(egui::Event::PasteImage(Arc::new(image)));
+        }
         if !self.live
             && let Some((x, y)) = std::env::args()
                 .find_map(|arg| arg.strip_prefix("--fixture-pointer=")?.split_once(',').map(|(x, y)| (x.parse(), y.parse())))
@@ -55833,6 +55846,74 @@ mod tests {
         }
     }
 
+    /// Runs the whole app: opens a chat with a real click, then types.
+    #[test]
+    fn typing_after_opening_a_chat_lands_in_its_composer() {
+        let click = |at: Pos2| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            [vec![egui::Event::PointerMoved(at)], vec![press(true)], vec![press(false)]]
+        };
+        let mut failures = Vec::new();
+        for visual_v2 in [false, true] {
+            for case in ["open", "history click", "filtered list", "stale focus"] {
+                let ctx = egui::Context::default();
+                ctx.global_style_mut(|style| style.animation_time = 0.0);
+                let mut app = make_visual_v2_test_app(&ctx, visual_v2, true);
+                app.connected = true;
+                app.settings_open = false;
+                app.dialogs = vec![
+                    super::folder_fixture_dialog(7, "user", "Ana", 0, false, false, true, 0),
+                    super::folder_fixture_dialog(8, "supergroup", "Equipe", 0, false, false, true, 0),
+                ];
+                app.peer = Some(7);
+                if case == "filtered list" { app.search = "Equipe".into(); }
+                app.filter();
+                let mut time = 0.0;
+                let mut frame = |app: &mut CacheChat, events: Vec<egui::Event>| {
+                    time += 0.05;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                        events, time: Some(time), focused: true, ..Default::default()
+                    }, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
+                    out.textures_delta.clear();
+                    out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                        egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos + text.galley.size() * 0.5)),
+                        _ => None,
+                    }).collect::<Vec<_>>()
+                };
+                for _ in 0..4 { frame(&mut app, vec![]); }
+                let texts = frame(&mut app, vec![]);
+                // Last match: the filtered case also paints the query itself.
+                let row = texts.iter().rfind(|(text, _)| text == "Equipe").expect("chat row").1;
+                for events in click(row) { frame(&mut app, events); }
+                for _ in 0..3 { frame(&mut app, vec![]); }
+                assert_eq!(app.peer, Some(8), "v2={visual_v2} {case}");
+                if case != "open" {
+                    for events in click(pos2(800.0, 400.0)) { frame(&mut app, events); }
+                    frame(&mut app, vec![]);
+                }
+                if case == "stale focus" {
+                    // An arrow key with nothing focused lands on some button.
+                    for key in [egui::Key::Tab, egui::Key::ArrowDown] {
+                        frame(&mut app, vec![egui::Event::Key {
+                            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+                        }]);
+                        frame(&mut app, vec![]);
+                    }
+                }
+                for text in ["o", "i"] {
+                    frame(&mut app, vec![egui::Event::Text(text.into())]);
+                    frame(&mut app, vec![]);
+                }
+                let draft = app.drafts.get(&8).map(|d| d.text.clone()).unwrap_or_default();
+                if draft != "oi" { failures.push(format!("v2={visual_v2} {case}: {draft:?}")); }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     #[test]
     fn opening_a_conversation_requests_composer_focus() {
         let mut d = ComposerDriver::new(false);
@@ -56129,7 +56210,11 @@ mod attachment_caption_tests {
                 assert_eq!(self.draft(), typed);
             }
             let image = egui::ColorImage::filled([2, 2], Color32::RED);
-            self.frame(vec![egui::Event::PasteImage(Arc::new(image))]);
+            // A browser's clipboard: the picture plus its URL as text.
+            self.frame(vec![
+                egui::Event::Paste("https://example.com/a.jpg".into()),
+                egui::Event::PasteImage(Arc::new(image)),
+            ]);
             self.frames(3);
             assert!(self.box_open(), "the paste opens the attachment box");
         }

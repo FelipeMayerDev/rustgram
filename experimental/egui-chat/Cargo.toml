@@ -26,6 +26,7 @@ eframe = { version = "0.37", default-features = false, features = ["glow", "wayl
 # Keep clipboard support through arboard. A second wl_data_device from
 # smithay-clipboard intercepts file drags on Hyprland before our receiver.
 egui-winit = { version = "0.37", default-features = false, features = ["arboard"] }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 raw-window-handle = "0.6"
 egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
 epaint = { version = "0.37", default-features = false, features = ["color_fonts"] }

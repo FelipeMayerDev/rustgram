@@ -5038,6 +5038,7 @@ dependencies = [
 name = "rustgram-egui-chat"
 version = "0.9.5"
 dependencies = [
+ "arboard",
  "base64",
  "chrono",
  "cpal",
