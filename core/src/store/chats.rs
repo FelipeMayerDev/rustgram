@@ -70,11 +70,12 @@ impl DialogRow {
     }
 
     /// A reloaded list (DB cache, or a page fetched before a live read
-    /// receipt landed) never lowers the read marker already known.
+    /// receipt landed) never lowers the read markers already known.
     pub fn keep_read_outbox(old: &[DialogRow], new: &mut [DialogRow]) {
         for row in new {
             if let Some(old) = old.iter().find(|old| old.id == row.id) {
                 row.read_outbox = row.read_outbox.max(old.read_outbox);
+                row.read_inbox = row.read_inbox.max(old.read_inbox);
             }
         }
     }
@@ -911,8 +912,10 @@ pub fn set_unread_mark(conn: &Connection, peer_id: i64, unread: bool) -> rusqlit
     Ok(())
 }
 
+/// This device read the whole chat. Telegram does not echo that back as an
+/// update, so the read marker advances here too.
 pub fn clear_unread(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
-    conn.execute("UPDATE dialogs SET unread = 0 WHERE peer_id = ?1", [peer_id])?;
+    conn.execute("UPDATE dialogs SET unread = 0, read_inbox = MAX(COALESCE(read_inbox, 0), last_id) WHERE peer_id = ?1", [peer_id])?;
     Ok(())
 }
 
@@ -1440,6 +1443,7 @@ mod tests {
 
         clear_unread(&conn, 2).unwrap();
         assert_eq!(load_dialogs(&conn).unwrap()[0].unread, 0);
+        assert_eq!(read_inbox_limit(&conn, 2), Some(dialog(2, "b").last_id));
 
         // A new first page goes on top and keeps the chats it does not name.
         save_dialogs(&mut conn, 0, &[dialog(9, "z")]).unwrap();

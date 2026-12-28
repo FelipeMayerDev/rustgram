@@ -95,6 +95,71 @@ const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(1_500);
 const GO_DOWN_SHOWN_AFTER: f32 = 480.0;
 const LINK_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(300);
 
+/// What the user saw of a chat in ghost mode. Telegram is not told, so its
+/// counter still includes these messages; the badge leaves them out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct GhostSeen {
+    /// Last message on screen when the chat was seen.
+    id: i32,
+    /// How many of the server's unread messages were seen.
+    count: i32,
+    /// Marked as unread by hand: shows until a newer message is seen.
+    marked: bool,
+}
+
+/// Takes the messages already seen in ghost mode out of fresh server counts.
+fn hide_ghost_seen(seen: &mut HashMap<i64, GhostSeen>, rows: &mut [DialogRow]) {
+    if seen.is_empty() {
+        return;
+    }
+    for row in rows {
+        let Some(entry) = seen.get_mut(&row.id) else { continue };
+        if row.read_inbox.is_some_and(|read| read >= entry.id) {
+            // Really read since, here or on another device.
+            seen.remove(&row.id);
+        } else if entry.marked {
+            // Shows in full.
+        } else if row.last_id <= entry.id {
+            // A cached list can hold an older count than the live one.
+            entry.count = entry.count.max(row.unread);
+            row.unread = 0;
+        } else {
+            row.unread = (row.unread - entry.count).max(0);
+        }
+    }
+}
+
+/// Telegram still counts unread messages here, shown in the badge or not.
+fn unread_on_server(row: &DialogRow, seen: &HashMap<i64, GhostSeen>) -> bool {
+    row.unread > 0 || seen.get(&row.id).is_some_and(|entry| entry.count > 0)
+}
+
+/// The menu's "mark as read" and "mark as unread".
+fn toggle_read_state(row: &DialogRow, seen: &mut HashMap<i64, GhostSeen>, request: &mpsc::Sender<Request>) {
+    if unread_on_server(row, seen) {
+        seen.remove(&row.id);
+        let _ = request.send(Request::Read(row.id));
+    } else {
+        send_mark_unread(row.id, seen, request);
+    }
+}
+
+fn send_mark_unread(peer: i64, seen: &mut HashMap<i64, GhostSeen>, request: &mpsc::Sender<Request>) {
+    if let Some(entry) = seen.get_mut(&peer) {
+        entry.count = 0;
+        entry.marked = true;
+    }
+    let _ = request.send(Request::Unread(peer));
+}
+
+/// The server's archive count without the chats ghost mode shows as seen.
+fn archived_unread_shown(server: Option<i32>, dialogs: &[DialogRow], seen: &HashMap<i64, GhostSeen>) -> Option<i32> {
+    let hidden = dialogs.iter()
+        .filter(|row| row.archived && row.unread == 0 && unread_on_server(row, seen))
+        .count();
+    server.map(|count| count.saturating_sub(hidden as i32))
+}
+
 /// The link in the composer and the preview Telegram gives it.
 struct ComposerLink {
     peer: i64,
@@ -145,6 +210,8 @@ const PINNED_LIMIT: usize = 100;
 const SEARCH_RECENTS_KEY: &str = "cache-chat-global-search-recents";
 /// eframe storage key for per-chat composer drafts (`peer → text`), separate
 /// from [`crate::layout::PREFERENCES_KEY`] like [`SEARCH_RECENTS_KEY`].
+/// eframe storage key for what ghost mode hides from the badges.
+const GHOST_SEEN_KEY: &str = "cache-chat-ghost-seen";
 const DRAFTS_KEY: &str = "cache-chat-composer-drafts";
 const TOPIC_DRAFTS_KEY: &str = "cache-chat-forum-topic-drafts-v1";
 const COMPOSER_CHARACTER_LIMIT: usize = 255;
@@ -15531,6 +15598,7 @@ pub struct CacheChat {
     /// User → last sign of activity, filled only while `estimate_activity`.
     last_activity: HashMap<i64, i64>,
     ghost_mode: bool,
+    ghost_seen: HashMap<i64, GhostSeen>,
     keep_deleted_messages: bool,
     estimate_activity: bool,
     local_records_prompt: Option<LocalRecordsPrompt>,
@@ -16951,6 +17019,7 @@ impl CacheChat {
             peer_presence_requested: HashSet::new(),
             last_activity: HashMap::new(),
             ghost_mode: preferences.ghost_mode,
+            ghost_seen: HashMap::new(),
             keep_deleted_messages: preferences.keep_deleted_messages,
             estimate_activity: preferences.estimate_activity,
             local_records_prompt: None,
@@ -18816,7 +18885,7 @@ impl CacheChat {
                     let peers: Vec<i64> = self
                         .dialogs
                         .iter()
-                        .filter_map(|row| (row.unread > 0).then_some(row.id))
+                        .filter_map(|row| unread_on_server(row, &self.ghost_seen).then_some(row.id))
                         .collect();
                     peers.into_iter().for_each(|peer| self.mark_read(peer));
                 }
@@ -19889,7 +19958,7 @@ impl CacheChat {
             .dialogs
             .iter()
             .find(|row| row.id == peer && row.unread > 0)
-            .and_then(|row| row.read_inbox);
+            .and_then(|row| self.read_boundary(row));
         if let Some(boundary) = unread_boundary {
             self.open_unread = Some((peer, boundary));
             self.scroll_to_unread = true;
@@ -20319,8 +20388,43 @@ impl CacheChat {
         // Mentions are their own count on Telegram: reading the chat keeps
         // the "@" until each mention is visited (only `jump_next_mention`
         // acknowledges those).
+        self.ghost_seen.remove(&peer);
+        let newest = last_sent_id(&self.history).filter(|_| self.peer == Some(peer) && self.active_topic.is_none());
         if let Some(row) = self.dialogs.iter_mut().find(|row| row.id == peer) {
             row.unread = 0;
+            if self.connected {
+                row.read_inbox = row.read_inbox.max(Some(row.last_id)).max(newest);
+            }
+        }
+    }
+
+    /// The open chat's newest messages are in front of the user right now.
+    fn viewing(&self, peer: i64) -> bool {
+        self.peer == Some(peer) && self.active_topic.is_none() && self.at_bottom && self.window_focused
+    }
+
+    /// Up to where the user has read, on Telegram or in ghost mode.
+    fn read_boundary(&self, row: &DialogRow) -> Option<i32> {
+        row.read_inbox.max(self.ghost_seen.get(&row.id).filter(|seen| !seen.marked).map(|seen| seen.id))
+    }
+
+    /// Reads what arrives while the chat is in view, as tdesktop does, not
+    /// only what was there when it opened. Ghost mode only hides the badge.
+    fn read_viewed_chat(&mut self) {
+        let Some(peer) = self.peer.filter(|peer| self.viewing(*peer)) else { return };
+        let Some(row) = self.dialogs.iter_mut().find(|row| row.id == peer) else { return };
+        if self.ghost_mode {
+            let Some(id) = last_sent_id(&self.history) else { return };
+            let seen = self.ghost_seen.entry(peer).or_default();
+            if id > seen.id {
+                *seen = GhostSeen { id, count: seen.count.saturating_add(row.unread), marked: false };
+                row.unread = 0;
+            }
+        } else if self.connected
+            && let Some(id) = self.history.iter().rev().find(|row| !row.outgoing && row.send_state.is_sent()).map(|row| row.id)
+            && row.read_inbox.is_none_or(|read| id > read)
+        {
+            self.mark_read(peer);
         }
     }
 
@@ -21401,6 +21505,11 @@ impl CacheChat {
         if self.live {
             online::set_ghost_mode(on);
         }
+        if !on && !self.ghost_seen.is_empty() {
+            // Back to Telegram's own counts.
+            self.ghost_seen.clear();
+            self.request_dialogs();
+        }
         self.save_now = true;
     }
 
@@ -21796,6 +21905,7 @@ impl CacheChat {
     fn replace_dialogs(&mut self, mut dialogs: Vec<DialogRow>) {
         keep_fresh_details(&self.dialogs, &mut dialogs);
         DialogRow::keep_read_outbox(&self.dialogs, &mut dialogs);
+        hide_ghost_seen(&mut self.ghost_seen, &mut dialogs);
         let kept = self.peer.filter(|peer| !dialogs.iter().any(|dialog| dialog.id == *peer))
             .and_then(|peer| self.dialogs.iter().position(|dialog| dialog.id == peer))
             .map(|index| self.dialogs.swap_remove(index));
@@ -21813,6 +21923,7 @@ impl CacheChat {
             .filter_map(|row| Some((row.id, row.details.draft.take()?))).collect();
         for (peer, draft) in cloud { self.apply_cloud_draft(peer, draft); }
         DialogRow::keep_read_outbox(&self.dialogs, &mut rows);
+        hide_ghost_seen(&mut self.ghost_seen, &mut rows);
         let mut index: HashMap<i64, usize> =
             self.dialogs.iter().enumerate().map(|(index, row)| (row.id, index)).collect();
         for row in rows {
@@ -21854,14 +21965,16 @@ impl CacheChat {
         else {
             return;
         };
+        let viewing = self.viewing(peer_id);
         let dialog = &mut self.dialogs[index];
         set_dialog_preview(dialog, message);
-        // Ghost mode reads nothing, so the open chat keeps counting too.
-        if (self.peer != Some(peer_id) || self.ghost_mode)
-            && !message.outgoing
-            && dialog.read_inbox.is_none_or(|read| message.id > read)
-        {
-            dialog.unread = dialog.unread.saturating_add(1);
+        if !message.outgoing && dialog.read_inbox.is_none_or(|read| message.id > read) {
+            if !viewing {
+                dialog.unread = dialog.unread.saturating_add(1);
+            } else if self.ghost_mode {
+                // Seen at once, but Telegram counts it.
+                self.ghost_seen.entry(peer_id).or_default().count += 1;
+            }
         }
         bump_dialog(&mut self.dialogs, index);
         self.filter();
@@ -23482,6 +23595,8 @@ impl CacheChat {
                     Ok(()) => {
                         self.dialogs_loaded = false;
                         self.folders_loaded = false;
+                        // Message IDs mean something else in the next account.
+                        self.ghost_seen.clear();
                         self.revoke_mcp(
                             Some("Sessão encerrada: conexões MCP foram revogadas."),
                             false,
@@ -25274,7 +25389,17 @@ impl CacheChat {
             UiEvent::ReadInbox { peer_id, unread, max_id } => {
                 let mut boundary_changed = false;
                 if let Some(dialog) = self.dialogs.iter_mut().find(|row| row.id == peer_id) {
-                    dialog.unread = unread;
+                    // Read elsewhere, oldest first: what is left are the newest.
+                    match self.ghost_seen.get_mut(&peer_id).filter(|seen| !seen.marked) {
+                        Some(seen) if max_id < seen.id => {
+                            dialog.unread = dialog.unread.min(unread);
+                            seen.count = unread - dialog.unread;
+                        }
+                        _ => {
+                            self.ghost_seen.remove(&peer_id);
+                            dialog.unread = unread;
+                        }
+                    }
                     // Mentions survive the chat being read: Telegram only
                     // clears them per mention (ReadContents) or per chat via
                     // the read-mentions flow, never as a side of `unread`.
@@ -35875,7 +36000,7 @@ impl CacheChat {
                             self.open_shortcut_chat(0);
                         }
                         let archived_unread = crate::rich_text::archived_badge_count(
-                            self.archived_unread_server,
+                            archived_unread_shown(self.archived_unread_server, &self.dialogs, &self.ghost_seen),
                             crate::rich_text::archived_unread_count(&self.dialogs),
                         ) as i32;
                         let archived_resp = v2_row(
@@ -38652,18 +38777,13 @@ impl CacheChat {
                                     }
                                 }
                                 if show_actions || self.read_state_menu_fixture {
-                                    let (icon, label) = if row.unread > 0 {
+                                    let (icon, label) = if unread_on_server(row, &self.ghost_seen) {
                                         (Icon::Read, "Marcar como lida")
                                     } else {
                                         (Icon::Unread, "Marcar como não lida")
                                     };
                                     if items.item_enabled(icon, label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
-                                        let request = if row.unread > 0 {
-                                            Request::Read(row.id)
-                                        } else {
-                                            Request::Unread(row.id)
-                                        };
-                                        let _ = self.request.send(request);
+                                        toggle_read_state(row, &mut self.ghost_seen, &self.request);
                                     }
                                 }
                                 if show_actions && let Some(pick) = dialog_parity_menu(items, row, &self.folders, context_blocked, connected) {
@@ -39083,7 +39203,7 @@ impl CacheChat {
             colors.dialogs_name_fg,
         );
         let unread = crate::rich_text::archived_badge_count(
-            self.archived_unread_server,
+            archived_unread_shown(self.archived_unread_server, &self.dialogs, &self.ghost_seen),
             crate::rich_text::archived_unread_count(&self.dialogs),
         );
         let mut preview_right = rect.right() - ROW_PAD;
@@ -39435,7 +39555,7 @@ impl CacheChat {
                 colors.window_fg,
             );
             let unread = crate::rich_text::archived_badge_count(
-                self.archived_unread_server,
+                archived_unread_shown(self.archived_unread_server, &self.dialogs, &self.ghost_seen),
                 local_unread,
             )
             .min(i32::MAX as usize) as i32;
@@ -39989,18 +40109,13 @@ impl CacheChat {
                                 }
                             }
                             if show_actions || self.read_state_menu_fixture {
-                                let (icon, label) = if row.unread > 0 {
+                                let (icon, label) = if unread_on_server(row, &self.ghost_seen) {
                                     (Icon::Read, "Marcar como lida")
                                 } else {
                                     (Icon::Unread, "Marcar como não lida")
                                 };
                                 if items.item_enabled(icon, label, connected, OFFLINE_CHAT_ACTIONS_HINT) {
-                                    let request = if row.unread > 0 {
-                                        Request::Read(row.id)
-                                    } else {
-                                        Request::Unread(row.id)
-                                    };
-                                    let _ = self.request.send(request);
+                                    toggle_read_state(row, &mut self.ghost_seen, &self.request);
                                 }
                             }
                             if show_actions && let Some(pick) = dialog_parity_menu(items, row, &self.folders, context_blocked, connected) {
@@ -43896,7 +44011,7 @@ impl CacheChat {
         let opened_unread = self.open_unread.filter(|(peer, _)| Some(*peer) == self.peer);
         let read_inbox = opened_unread
             .map(|(_, boundary)| boundary)
-            .or_else(|| dialog.and_then(|row| row.read_inbox));
+            .or_else(|| dialog.and_then(|row| self.read_boundary(row)));
         let history_oldest_id = self.history.first().map(|row| row.id);
         let unread_history_is_complete = read_inbox.is_some_and(|boundary| {
             !self.more || history_oldest_id.is_some_and(|oldest_id| oldest_id <= boundary)
@@ -45724,6 +45839,7 @@ impl CacheChat {
         if self.at_bottom {
             self.new_message_count = 0;
             self.new_message_ids.clear();
+            self.read_viewed_chat();
         }
         // Like tdesktop, the way back to a reply ends at the bottom or once
         // the reply is in the upper half of the view.
@@ -47399,6 +47515,10 @@ impl eframe::App for CacheChat {
         {
             self.global_recents = eframe::get_value(storage, SEARCH_RECENTS_KEY).unwrap_or_default();
             self.load_drafts(storage);
+            if self.ghost_mode {
+                self.ghost_seen = eframe::get_value(storage, GHOST_SEEN_KEY).unwrap_or_default();
+                hide_ghost_seen(&mut self.ghost_seen, &mut self.dialogs);
+            }
             self.recents_loaded = true;
         }
         if !self.window_position_checked {
@@ -47647,7 +47767,7 @@ impl eframe::App for CacheChat {
             && self.consume_shortcut(ui.ctx(), crate::shortcuts::ShortcutAction::MarkUnread);
         if mark_unread && let Some(peer) = self.peer {
             if self.connected {
-                let _ = self.request.send(Request::Unread(peer));
+                send_mark_unread(peer, &mut self.ghost_seen, &self.request);
             } else {
                 self.notify("Connect to mark this conversation as unread.");
             }
@@ -48524,6 +48644,7 @@ impl eframe::App for CacheChat {
         }
         eframe::set_value(storage, crate::layout::PREFERENCES_KEY, &preferences);
         eframe::set_value(storage, SEARCH_RECENTS_KEY, &self.global_recents);
+        eframe::set_value(storage, GHOST_SEEN_KEY, &self.ghost_seen);
         // ponytail: local copy is text-only, unordered 50 cap; formatting/reply come back from the cloud draft on the next dialogs load. Flush on exit is best-effort (worker may stop first).
         let mut drafts: Vec<(i64, String)> = self
             .drafts
@@ -56812,6 +56933,58 @@ mod attachment_caption_tests {
     }
 
     #[test]
+    fn messages_seen_in_the_open_chat_leave_no_badge() {
+        for ghost in [false, true] {
+            let mut d = BoxDriver::new(false, true);
+            let peer = d.peer;
+            d.app.ghost_mode = ghost;
+            d.app.at_bottom = true;
+            d.app.force_latest = true;
+            d.frames(5);
+            assert!(d.app.at_bottom);
+            let reads = |d: &BoxDriver| d.requests.try_iter().filter(|request| matches!(request, Request::Read(_))).count();
+            reads(&d);
+            let unread = |d: &BoxDriver| d.app.dialogs.iter().find(|row| row.id == peer).unwrap().unread;
+            let arrive = |d: &mut BoxDriver| {
+                let mut row = d.app.history.last().unwrap().clone();
+                row.id = row.id.max(d.app.dialogs.iter().find(|row| row.id == peer).unwrap().last_id) + 1;
+                row.outgoing = false;
+                let summary = online::PeerSummary { kind: "user".into(), is_group: false, title: String::new(), photo_id: None, verified: false };
+                d.app.event(UiEvent::Message { message: row, peer: summary });
+                d.frames(5);
+            };
+            arrive(&mut d);
+            assert_eq!((unread(&d), reads(&d)), (0, usize::from(!ghost)), "in view, ghost={ghost}");
+
+            // Telegram's list still counts it in ghost mode.
+            let mut fresh = d.app.dialogs.clone();
+            fresh.iter_mut().find(|row| row.id == peer).unwrap().unread = i32::from(ghost);
+            d.app.replace_dialogs(fresh.clone());
+            assert_eq!(unread(&d), 0, "ghost={ghost}");
+
+            // Another window in front: the message waits for the user.
+            d.app.window_focused = false;
+            arrive(&mut d);
+            assert_eq!((unread(&d), reads(&d)), (1, 0), "unfocused, ghost={ghost}");
+            let mut fresh = d.app.dialogs.clone();
+            fresh.iter_mut().find(|row| row.id == peer).unwrap().unread = 1 + i32::from(ghost);
+            d.app.replace_dialogs(fresh);
+            assert_eq!(unread(&d), 1, "only the new one, ghost={ghost}");
+            d.app.window_focused = true;
+            d.frames(3);
+            assert_eq!((unread(&d), reads(&d)), (0, usize::from(!ghost)), "back, ghost={ghost}");
+
+            if ghost {
+                let row = d.app.dialogs.iter().find(|row| row.id == peer).unwrap().clone();
+                assert!(super::unread_on_server(&row, &d.app.ghost_seen), "the menu can still send the receipt");
+                d.app.mark_read(peer);
+                assert_eq!(reads(&d), 1);
+                assert!(!d.app.ghost_seen.contains_key(&peer));
+            }
+        }
+    }
+
+    #[test]
     fn unknown_username_link_resolves_instead_of_browser() {
         let mut d = BoxDriver::new(false, true);
         d.app.follow_message_link(&d.ctx, "https://t.me/someunknownchan/5".into(), false);
@@ -58947,7 +59120,16 @@ mod smart_power_saving_tests {
         assert_eq!(app.repaint_diagnostics.batched_events(), 4);
         assert!(app.repaint_diagnostics.suspended_skips() >= 1);
         // Applying the queued messages can legitimately request the paint
-        // that displays them. A following idle frame must leave no timer.
+        // that displays them, and the unread notice one more to settle.
+        // A following idle frame must leave no timer.
+        let mut settling = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest()),
+        );
+        settling.textures_delta.clear();
         let mut suspended_idle = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
