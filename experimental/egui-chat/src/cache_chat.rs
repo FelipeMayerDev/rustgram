@@ -24383,6 +24383,41 @@ impl CacheChat {
         }
     }
 
+    /// A click on a `/command` in a message sends it at once, like tdesktop.
+    /// The draft and the reply in the composer stay.
+    fn send_bot_command(&mut self, command: &str, sender: Option<i64>) {
+        let Some(peer) = self.peer else { return };
+        let Some(dialog) = self.dialogs.iter().find(|dialog| dialog.id == peer) else { return };
+        let group = matches!(dialog.kind.as_str(), "group" | "supergroup");
+        // Nobody answers commands elsewhere, and a channel would publish them.
+        if !self.connected || !(dialog.bot || group) {
+            return;
+        }
+        if !dialog.can_send_text || self.active_topic.as_ref().is_some_and(|topic| topic.closed) {
+            self.notify("O envio de texto está restrito nesta conversa.");
+            return;
+        }
+        if let Some(left) = self.slowmode_left(peer) {
+            self.notify(format!("Modo lento: aguarde {}.", slowmode_label(left)));
+            return;
+        }
+        let mut text = command.to_owned();
+        // In a group the command names the bot that wrote it.
+        // ponytail: members carry no bot flag, but bot usernames end in "bot".
+        if group
+            && !text.contains('@')
+            && let Some(bot) = self.group_members.get(&peer).into_iter().flatten().find(|member| {
+                Some(member.id) == sender && member.username.to_ascii_lowercase().ends_with("bot")
+            })
+        {
+            text = format!("{text}@{}", bot.username);
+        }
+        let topic = self.active_topic.as_ref().filter(|topic| topic.peer == peer).map(|topic| topic.id);
+        if !self.send_text(TextSend::new(peer, topic, text, None, None)) {
+            self.notify("Não foi possível enviar a mensagem. Tente novamente.");
+        }
+    }
+
     fn clear_sent_composer(&mut self, peer: i64) {
         // The field shows a closed edit's text before the chat's own draft.
         if self.closed_edit_drafts.remove(&peer).is_none() {
@@ -32704,7 +32739,10 @@ impl CacheChat {
                             egui::Sense::click(),
                         );
                         if response.clicked() {
-                            if masked_text_url(&link.url, &row.text, &row.entities)
+                            if let Some(command) = link.url.strip_prefix(crate::rich_text::COMMAND_SCHEME) {
+                                self.close_media_viewer();
+                                self.send_bot_command(command, row.sender_id);
+                            } else if masked_text_url(&link.url, &row.text, &row.entities)
                                 && self.internal_telegram_target(&link.url).is_none()
                                 && !(self.connected && parse_telegram_link(&link.url).is_some())
                             {
@@ -44526,6 +44564,7 @@ impl CacheChat {
             let mut transcript_hit = false;
             let mut cancel_document_download = None;
             let mut clicked_link = None;
+            let mut clicked_command = None;
             let mut open_add_contact = None;
             let selectable: Vec<_> = interaction_targets
                 .iter()
@@ -44769,7 +44808,11 @@ impl CacheChat {
                         )
                         .clicked()
                     {
-                        clicked_link = Some((url.clone(), masked_text_url(url, &row.text, &row.entities)));
+                        if let Some(command) = url.strip_prefix(crate::rich_text::COMMAND_SCHEME) {
+                            clicked_command = Some((command.to_owned(), row.sender_id));
+                        } else {
+                            clicked_link = Some((url.clone(), masked_text_url(url, &row.text, &row.entities)));
+                        }
                     }
                 }
                 if let Some(rect) = output.add_contact_rect
@@ -45512,6 +45555,9 @@ impl CacheChat {
                 && ui.input(|input| input.pointer.any_click())
             {
                 self.transcript_open = None;
+            }
+            if let Some((command, sender)) = clicked_command {
+                self.send_bot_command(&command, sender);
             }
             if let Some((url, masked)) = clicked_link {
                 self.follow_message_link(ui.ctx(), url, masked);
@@ -56713,6 +56759,56 @@ mod attachment_caption_tests {
         d.app.connected = true;
         d.frames(1);
         assert_eq!(attach_jobs(&d).len(), 1);
+    }
+
+    #[test]
+    fn clicking_a_bot_command_sends_it_and_keeps_the_draft() {
+        for visual_v2 in [false, true] {
+            for (kind, bot, expected) in [
+                ("user", true, Some("/rate533")),
+                ("supergroup", false, Some("/rate533@games_bot")),
+                ("user", false, None),
+                ("channel", false, None),
+            ] {
+                let case = format!("v2={visual_v2} {kind} bot={bot}");
+                let mut d = BoxDriver::new(visual_v2, true);
+                let peer = d.peer;
+                let dialog = d.app.dialogs.iter_mut().find(|dialog| dialog.id == peer).unwrap();
+                (dialog.kind, dialog.bot, dialog.can_send_text) = (kind.into(), bot, true);
+                d.app.group_members.insert(peer, vec![online::GroupMember {
+                    id: 501,
+                    name: "Games".into(),
+                    username: "games_bot".into(),
+                    rank: String::new(),
+                    administrator: false,
+                    creator: false,
+                    is_self: false,
+                    photo_id: None,
+                    presence: rustgram_core::store::chats::Presence { kind: "recently", at: 0 },
+                }]);
+                let mut row = d.app.history.last().unwrap().clone();
+                row.id += 1;
+                row.kind = "text".into();
+                row.outgoing = false;
+                row.sender_id = Some(501);
+                row.text = "/rate533".into();
+                row.entities = vec![chats::Entity { kind: "command".into(), offset: 0, length: 8, target: None }];
+                d.app.upsert(row);
+                d.app.force_latest = true;
+                d.app.drafts.insert(peer, ComposerDraft { text: "rascunho".into(), ..Default::default() });
+                d.frames(5);
+                d.requests.try_iter().for_each(drop);
+                // The time is laid out in the same text, so match the start.
+                let label = d.texts.iter().map(|(text, _)| text).find(|text| text.starts_with("/rate533")).unwrap().clone();
+                d.click_label(&label);
+                let sent: Vec<_> = d.requests.try_iter().filter_map(|request| match request {
+                    Request::Send { text, reply, .. } => Some((text, reply)),
+                    _ => None,
+                }).collect();
+                assert_eq!(sent, expected.map(|text| (text.to_owned(), None)).into_iter().collect::<Vec<_>>(), "{case}");
+                assert_eq!(d.app.drafts[&peer].text, "rascunho", "{case}");
+            }
+        }
     }
 
     #[test]

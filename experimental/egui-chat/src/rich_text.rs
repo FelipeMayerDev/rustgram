@@ -629,6 +629,9 @@ fn message_fmt(font_id: FontId, color: Color32) -> TextFormat {
 /// URL prefix of a mentionName link, handled in-app (see `mention_user_id`).
 pub const MENTION_NAME_SCHEME: &str = "tg://user?id=";
 
+/// URL prefix of a bot command link; a click sends the command to the chat.
+pub const COMMAND_SCHEME: &str = "oxi-command:";
+
 pub fn mention_user_id(url: &str) -> Option<i64> {
     url.strip_prefix(MENTION_NAME_SCHEME)?.parse().ok()
 }
@@ -646,6 +649,7 @@ fn entity_url(text: &str, span: &Span<'_>) -> Option<String> {
             format!("https://{slice}")
         }),
         "mention" => Some(format!("https://t.me/{}", slice.trim_start_matches('@'))),
+        "command" => Some(format!("{COMMAND_SCHEME}{slice}")),
         // The target is the user's dialog ID; the history opens that chat.
         "mentionName" => span.target.map(|id| format!("{MENTION_NAME_SCHEME}{id}")),
         _ => None,
@@ -1118,6 +1122,16 @@ mod tests {
         assert_eq!(mention_user_id(&links[0].url), Some(42));
         assert_eq!(&job.text[links[0].start..links[0].end], "João");
         assert_eq!(mention_user_id("https://t.me/x"), None);
+    }
+
+    #[test]
+    fn bot_command_entity_is_a_clickable_command() {
+        let (a, b, c, d) = (FontId::proportional(13.0), strong(13.0), FontId::monospace(12.0), DEFAULT_THEME.colors);
+        let entity = Entity { kind: "command".into(), offset: 9, length: 8, target: None };
+        let (job, links, _, _, _) = build("Avaliar: /rate533", &[entity], false, true, 400.0, d, a, b, c, false);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "oxi-command:/rate533");
+        assert_eq!(&job.text[links[0].start..links[0].end], "/rate533");
     }
 
     #[test]

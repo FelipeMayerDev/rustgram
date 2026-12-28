@@ -34,6 +34,13 @@ pub fn parse(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
     if let Some(source) = text.strip_prefix(ARTICLE) {
         return crate::markdown::convert(source);
     }
+    // A lone bot command may hold `__` as part of its name (`/get_a__b__c`).
+    if text.strip_prefix('/').is_some_and(|command| {
+        command.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && command.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '@'))
+    }) {
+        return (text.to_owned(), Vec::new());
+    }
     let mut out = String::with_capacity(text.len());
     let mut units: i32 = 0; // UTF-16 length of `out`
     let mut open: Vec<(Kind, i32)> = Vec::new();
@@ -490,6 +497,13 @@ mod tests {
             E::MentionName(entity)
                 if entity.offset == 3 && entity.length == 3 && entity.user_id == 123
         )));
+    }
+
+    #[test]
+    fn a_lone_bot_command_keeps_its_underscores() {
+        let (text, entities) = parse("/get_a__b__c@some_bot");
+        assert_eq!(text, "/get_a__b__c@some_bot");
+        assert!(entities.is_empty());
     }
 
     #[test]
