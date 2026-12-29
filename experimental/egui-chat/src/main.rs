@@ -30,6 +30,7 @@ mod visual_v2;
 mod icons;
 mod layout;
 mod notifications;
+mod notification_popup;
 mod photo_menu;
 mod stories_viewer;
 mod voice_call_ui;
@@ -583,6 +584,10 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let ctx = &cc.egui_ctx;
             ctx.set_visuals(egui::Visuals::dark());
+            ctx.on_end_pass("cursor", std::sync::Arc::new(|ui| appearance::point_at_clickable(ui.ctx())));
+            if std::env::args().any(|arg| arg == "--fixture-notification-popup") {
+                notification_popup::push_samples(ctx);
+            }
             let mut fonts = fonts;
             if cached {
                 appearance::configure(ctx, &mut fonts);

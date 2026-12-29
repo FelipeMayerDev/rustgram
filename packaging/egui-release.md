@@ -21,7 +21,15 @@ new build directory, then repeat the Cargo and AppImage commands.
 
 ## Windows x64
 
-The standalone no-backend executable can be cross-built with cargo-zigbuild and Zig 0.14.1 for `x86_64-pc-windows-gnu`, or built natively on Windows with the MSVC x64 toolchain. Linux media backends and the Unix-only Lottie renderer are unavailable in this build.
+The standalone executable is cross-built on Linux with cargo-zigbuild, Zig 0.14.1, nasm, cmake, clang and Noto Color Emoji:
+
+```sh
+packaging/egui-windows.sh
+```
+
+The script builds static libvpx, FFmpeg (LGPL, demuxing, decoding and scaling only) and rlottie once, in `target/windows-media`, and enables `lottie` (animated stickers and emoji), `webm-stickers` (video stickers and moving GIF previews) and `bundled-emoji` (the same colour emoji as on Linux). Publish `target/windows-media/THIRD-PARTY-LICENSES.txt` with the executable. Extra arguments go to cargo, for example `--tests`. To relink with a modified FFmpeg, replace its archives in `target/windows-media/prefix/lib` and run the script again.
+
+Without those features the client still builds, with still previews and the system's emoji:
 
 ```sh
 RUSTGRAM_PACKAGE=1 cargo zigbuild --release --locked --no-default-features --target x86_64-pc-windows-gnu --manifest-path experimental/egui-chat/Cargo.toml

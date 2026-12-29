@@ -273,6 +273,9 @@ pub struct Preferences {
     #[serde(default)]
     pub language: String,
     pub info_open: bool,
+    /// The emoji button opens the picker as a side column, not a popup.
+    pub picker_docked: bool,
+    pub picker_open: bool,
     pub message_text_size: MessageTextSize,
     pub large_emoji: bool,
     pub wallpaper_pattern: bool,
@@ -369,6 +372,8 @@ impl Default for Preferences {
         Self {
             language: String::new(),
             info_open: false,
+            picker_docked: false,
+            picker_open: false,
             message_text_size: MessageTextSize::Normal,
             large_emoji: false,
             // tdesktop ships with the doodle-pattern wallpaper on.

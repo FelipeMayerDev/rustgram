@@ -1922,29 +1922,7 @@ fn picker_tile(
                 egui::Sense::hover()
             },
         );
-        if !ui.is_rect_visible(rect) && caption.is_none() {
-            return response;
-        }
-        // tdesktop's sticker grids (picker and set box) only tint the hovered cell.
-        if response.hovered() {
-            ui.painter().rect_filled(rect, 8.0, theme.colors.dialogs_bg_over);
-        }
-        if let Some(texture) = load(ui.ctx()) {
-            ui.painter().image(
-                texture.id(),
-                Rect::from_center_size(rect.center(), preview_size(texture.size_vec2(), size - 6.0)),
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        } else {
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                placeholder,
-                FontId::proportional(29.0),
-                theme.colors.window_fg,
-            );
-        }
+        paint_picker_tile(ui, rect, response.hovered(), load(ui.ctx()), placeholder, size);
         if let Some(caption) = caption {
             ui.add_sized(
                 [72.0, 17.0],
@@ -1957,6 +1935,37 @@ fn picker_tile(
         response
     })
     .inner
+}
+
+fn paint_picker_tile(
+    ui: &Ui,
+    rect: Rect,
+    hovered: bool,
+    texture: Option<TextureHandle>,
+    placeholder: &str,
+    size: f32,
+) {
+    let colors = crate::theme::current(ui.ctx()).colors;
+    // tdesktop's sticker grids (picker and set box) only tint the hovered cell.
+    if hovered {
+        ui.painter().rect_filled(rect, 8.0, colors.dialogs_bg_over);
+    }
+    if let Some(texture) = texture {
+        ui.painter().image(
+            texture.id(),
+            Rect::from_center_size(rect.center(), preview_size(texture.size_vec2(), size - 6.0)),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            placeholder,
+            FontId::proportional(29.0),
+            colors.window_fg,
+        );
+    }
 }
 
 fn set_picker_bounds(ui: &mut Ui, v2: bool) {
@@ -10082,7 +10091,7 @@ fn online_worker(
                         sink.publish(Update::PickerThumbnail(media.id, image));
                     }
                     if animate {
-                        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+                        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
                         let _permit = SLOTS.acquire().await;
                         if let Ok(path) = actions::composer_gif_file(&telegram, &media).await
                             && let Ok(Some(frames)) = tokio::task::spawn_blocking(move || {
@@ -11528,7 +11537,7 @@ fn database<'a>(
     Ok(connection.as_ref().unwrap())
 }
 
-fn avatar(root: &Path, peer: i64, photo: i64) -> Option<ColorImage> {
+pub fn avatar(root: &Path, peer: i64, photo: i64) -> Option<ColorImage> {
     let path = root.join("avatars").join(format!("{peer}_{photo}.jpg"));
     if !path
         .metadata()
@@ -14485,7 +14494,23 @@ struct PickerState {
     emoji_jump: Option<usize>,
     manage_sticker_sets: bool,
     gifs: GifSearch,
+    /// The emoji button opens the side column instead of the popup.
+    docked: bool,
+    /// The side column is open (Info and Contacts go in front of it).
+    side_open: bool,
+    /// The window and the chat have room for the side column now.
+    can_dock: bool,
+    /// Drawing in the side column, not in the popup.
+    in_side: bool,
+    /// The side column has asked for its collections since it opened.
+    side_loaded: bool,
+    /// Clicks for the layout, which runs before the composer.
+    dock_clicked: bool,
+    side_clicked: bool,
 }
+
+/// tdesktop's row of GIF searches (`gif_search_emojies`).
+const GIF_EMOJIS: [&str; 10] = ["👍", "😘", "😍", "😡", "🥳", "😂", "😮", "🙄", "😎", "👎"];
 
 /// The online GIF search behind the picker's field and the composer's `@gif`.
 #[derive(Default)]
@@ -14718,6 +14743,13 @@ impl PickerState {
             emoji_jump: None,
             manage_sticker_sets: false,
             gifs: GifSearch::default(),
+            docked: false,
+            side_open: false,
+            can_dock: false,
+            in_side: false,
+            side_loaded: false,
+            dock_clicked: false,
+            side_clicked: false,
         }
     }
 
@@ -14749,6 +14781,11 @@ impl PickerState {
         self.sets_pending
     }
 
+    /// Whether the emoji button works the side column.
+    fn uses_side(&self) -> bool {
+        self.docked && self.can_dock
+    }
+
     fn open(&mut self, connected: bool, request: &mpsc::Sender<Request>) {
         // Packs change on other devices and their file references expire.
         if connected && self.sets_at.is_some_and(|at| at.elapsed() > STICKER_SETS_AGE) {
@@ -14777,7 +14814,9 @@ impl PickerState {
         let mut chosen_set_action = None;
         let connected = connected || self.fixture_connected;
         let v2 = crate::theme::is_visual_v2(ui.ctx());
-        set_picker_bounds(ui, v2);
+        if !self.in_side {
+            set_picker_bounds(ui, v2);
+        }
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         self.show_tab_bar(ui, connected, request);
         let hint = match self.tab {
@@ -14951,7 +14990,9 @@ impl PickerState {
                     record_emoji_use(emoji_recents, &emoji);
                     draft.insert_at_selection(&emoji);
                     *refocus_editor = true;
-                    ui.close();
+                    if !self.in_side {
+                        ui.close();
+                    }
                 }
                 if sections.iter().all(|(_, emojis, _)| emojis.is_empty()) {
                     ui.label(
@@ -15066,7 +15107,8 @@ impl PickerState {
                     ui.label(error);
                 } else if tab == PickerTab::Stickers {
                     // Grouped under one titled section per installed set.
-                    let sets = self.sticker_sets.clone().unwrap_or_default();
+                    // Moved out while drawing, not cloned on every frame.
+                    let sets = self.sticker_sets.take().unwrap_or_default();
                     if sets.is_empty() {
                         ui.label("Nenhum sticker salvo");
                     } else {
@@ -15089,7 +15131,15 @@ impl PickerState {
                                     ));
                                     // tdesktop shows the favorites row untitled.
                                     if set.title.as_deref() != Some("Favoritos") {
-                                    ui.horizontal(|ui| {
+                                    let (header, _) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 20.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    if ui.is_rect_visible(header) {
+                                    let row = egui::UiBuilder::new()
+                                        .max_rect(header)
+                                        .layout(egui::Layout::left_to_right(egui::Align::Center));
+                                    ui.scope_builder(row, |ui| {
                                         ui.label(
                                             egui::RichText::new(
                                                 set.title
@@ -15118,11 +15168,11 @@ impl PickerState {
                                         }
                                     });
                                     }
-                                    let assets = set.items.clone();
+                                    }
                                     self.media_tiles(
                                         ui,
                                         request,
-                                        &assets,
+                                        &set.items,
                                         tab,
                                         connected,
                                         send_as_id,
@@ -15138,7 +15188,11 @@ impl PickerState {
                             self.sticker_section = first_visible;
                         }
                     }
+                    self.sticker_sets = Some(sets);
                 } else {
+                    let grid = vec2(ui.available_width(), (ui.available_height() - 40.0).max(60.0));
+                    ui.allocate_ui(grid, |ui| {
+                    ui.set_min_size(grid);
                     let matching = self.media.get(&tab).cloned().unwrap_or_default();
                     if !query.is_empty() {
                         self.gif_results(ui, request, &query, connected, send_as_id, sending, peer, composing);
@@ -15163,19 +15217,21 @@ impl PickerState {
                                 );
                             });
                     }
+                    });
+                    self.show_gif_footer(ui);
                 }
             }
         }
         if self.tab == PickerTab::Stickers {
-            let sets = self.sticker_sets.clone().unwrap_or_default();
-            self.show_sticker_nav(ui, request, connected, &sets);
+            let sets = self.sticker_sets.take();
+            self.show_sticker_nav(ui, request, connected, sets.as_deref().unwrap_or_default());
+            self.sticker_sets = sets;
         }
         chosen_set_action
     }
 
     /// The sticker/GIF tile grid with its click-to-send handling. Tiles are
     /// caption-free like tdesktop's panel; the label shows on hover.
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn media_tiles(
         &mut self,
@@ -15253,27 +15309,40 @@ impl PickerState {
             }
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            for (index, asset) in assets.iter().enumerate() {
-                let label = if asset.label.is_empty() {
+        // One rectangle for the whole pack, and widgets only for the tiles in
+        // view: a collection has thousands.
+        let gap = ui.spacing().item_spacing;
+        let width = ui.available_width();
+        let columns = (((width + gap.x) / (size + gap.x) + 0.01) as usize).max(1);
+        let cell = vec2((width + gap.x) / columns as f32, size + gap.y);
+        let rows = assets.len().div_ceil(columns);
+        let (grid, _) =
+            ui.allocate_exact_size(vec2(width, (rows as f32 * cell.y - gap.y).max(0.0)), egui::Sense::hover());
+        let clip = ui.clip_rect();
+        let row_at = |y: f32| (((y - grid.top()) / cell.y).max(0.0) as usize).min(rows);
+        let visible = row_at(clip.top()) * columns..((row_at(clip.bottom()) + 1) * columns).min(assets.len());
+        for index in visible {
+            let asset = &assets[index];
+            let corner = grid.min + vec2((index % columns) as f32 * cell.x, (index / columns) as f32 * cell.y);
+            let rect = Rect::from_min_size(corner, vec2(size, size));
+            let response = ui.interact(
+                rect,
+                ui.id().with(("picker-sticker", asset.id)),
+                if enabled { egui::Sense::click() } else { egui::Sense::hover() },
+            );
+            let texture = self.tile_texture(ui.ctx(), request, asset, tab, size);
+            paint_picker_tile(ui, rect, response.hovered(), texture, "✨", size);
+            if response.clicked() {
+                self.send_tile(ui, request, asset, tab, send_as_id, sending, peer, composing);
+            }
+            response.on_hover_ui(|ui| {
+                ui.label(if asset.label.is_empty() {
                     format!("{} {}", tab.label(), index + 1)
                 } else {
                     asset.label.clone()
-                };
-                let response = picker_tile(
-                    ui,
-                    |ctx| self.tile_texture(ctx, request, asset, tab, size),
-                    if tab == PickerTab::Stickers { "✨" } else { "GIF" },
-                    enabled,
-                    size,
-                    None,
-                )
-                .on_hover_text(&label);
-                if response.clicked() {
-                    self.send_tile(ui, request, asset, tab, send_as_id, sending, peer, composing);
-                }
-            }
-        });
+                });
+            });
+        }
     }
 
     /// Asks for a tile's still picture unless it is here or on its way.
@@ -15372,7 +15441,9 @@ impl PickerState {
             if reply.is_some() {
                 *composing = None;
             }
-            ui.close();
+            if !self.in_side {
+                ui.close();
+            }
         }
     }
 
@@ -15380,8 +15451,24 @@ impl PickerState {
     /// under the active tab, instead of selectable-label chips.
     fn show_tab_bar(&mut self, ui: &mut Ui, connected: bool, request: &mpsc::Sender<Request>) {
         let theme = crate::theme::current(ui.ctx());
-        let (bar, _) =
+        let (mut bar, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), 33.0), egui::Sense::hover());
+        if self.can_dock || self.in_side {
+            let (icon, hint) = if self.in_side {
+                (Icon::Unpin, "Voltar para a janela")
+            } else {
+                (Icon::Pin, "Fixar na lateral")
+            };
+            let pin = Rect::from_center_size(bar.right_center() - vec2(15.0, 0.0), vec2(30.0, 30.0));
+            if crate::widgets::icon_button_with_hint(ui, pin, "picker-dock", icon, 18.0, true, hint).clicked() {
+                self.dock_clicked = true;
+                ui.ctx().request_repaint();
+                if !self.in_side {
+                    ui.close();
+                }
+            }
+            bar.max.x -= 34.0;
+        }
         let segment = bar.width() / 3.0;
         for (index, tab) in [PickerTab::Emoji, PickerTab::Stickers, PickerTab::Gifs]
             .into_iter()
@@ -15428,6 +15515,25 @@ impl PickerState {
                     2.0,
                     theme.colors.slider_bg_active,
                 );
+            }
+        }
+    }
+
+    /// The saved GIFs and tdesktop's emoji searches.
+    fn show_gif_footer(&mut self, ui: &mut Ui) {
+        let colors = crate::theme::current(ui.ctx()).colors;
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), egui::Sense::hover());
+        let cell = vec2(bar.width() / (GIF_EMOJIS.len() + 1) as f32, bar.height());
+        for (index, search) in std::iter::once("").chain(GIF_EMOJIS).enumerate() {
+            let rect = Rect::from_min_size(bar.min + vec2(index as f32 * cell.x, 0.0), cell);
+            let response = ui.interact(rect, ui.id().with(("gif-search", index)), egui::Sense::click());
+            if self.query == search || response.hovered() {
+                ui.painter().rect_filled(rect.shrink(1.0), 8.0, colors.dialogs_bg_over);
+            }
+            let (icon, hint) = if search.is_empty() { ("🕘", "GIFs salvos") } else { (search, "Buscar GIFs") };
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(18.0), colors.window_fg);
+            if response.on_hover_text(hint).clicked() {
+                self.query = search.to_owned();
             }
         }
     }
@@ -15537,6 +15643,48 @@ impl PickerState {
             }
         });
     }
+}
+
+#[test]
+fn a_big_sticker_collection_lays_out_only_the_visible_tiles() {
+    let ctx = egui::Context::default();
+    let mut picker = PickerState::new(&ctx);
+    picker.tab = PickerTab::Stickers;
+    picker.fixture_connected = true;
+    picker.sticker_sets = Some(
+        (0..60)
+            .map(|set| PickerStickerSet {
+                title: Some(format!("Pacote {set}")),
+                short_name: format!("pacote{set}"),
+                archived: false,
+                items: (0..50).map(|item| Arc::new(actions::preview_sticker(set * 50 + item + 1, "Sol"))).collect(),
+            })
+            .collect(),
+    );
+    let (request, _requests) = mpsc::channel();
+    let mut widgets = 0;
+    let mut spent = Duration::ZERO;
+    for _ in 0..12 {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 700.0))),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let mut output = ctx.run_ui(input, |ui| {
+            picker.show(
+                ui, &request, true, None, &mut None, 1, &mut None, &mut ComposerDraft::default(),
+                &mut false, &mut Vec::new(), &mut 0,
+            );
+            widgets = ui.ctx().viewport(|viewport| {
+                viewport.this_pass.widgets.layers().map(|(_, widgets)| widgets.len()).sum::<usize>()
+            });
+        });
+        output.textures_delta.clear();
+        spent = started.elapsed();
+    }
+    println!("{widgets} widgets, {spent:?} a frame");
+    // It was 6262; the packs' headers and icons are most of what is left.
+    assert!(widgets < 800, "{widgets} widgets for 3000 stickers");
 }
 
 pub struct CacheChat {
@@ -15961,12 +16109,14 @@ pub struct CacheChat {
     /// The right column (Info or Contacts) and the profile box sliding in and out.
     side_slide: crate::motion::Slide,
     info_modal_slide: crate::motion::Slide,
-    /// `(contacts_open, info_open)` of the last frame: only a change here
-    /// animates the column, never a window resize or a chat switch.
-    side_flags: (bool, bool),
+    /// Contacts, Info and the picker's column open in the last frame: only a
+    /// change here animates the column, never a window resize or a chat switch.
+    side_flags: (bool, bool, bool),
     /// Whether the column last held Contacts, and the profile and media page
     /// last shown, so that they stay drawn while they leave.
     side_contacts: bool,
+    /// The same for the emoji, sticker and GIF panel.
+    side_picker: bool,
     info_shown: (Option<i64>, Option<SharedMediaTab>),
     topics_open: bool,
     shortcuts_open: bool,
@@ -16959,6 +17109,8 @@ impl CacheChat {
             chats::set_local_records(preferences.keep_deleted_messages, preferences.estimate_activity);
         }
         let power_saving = preferences.power_saving.normalized();
+        // With --fixture-sticker-manage: `--fixture-picker-side[=gifs|=emoji]`.
+        let picker_side_fixture = std::env::args().find(|arg| arg.starts_with("--fixture-picker-side"));
         let mut app = Self {
             viewer_fullscreen_restore: None,
             window_focused: true,
@@ -17078,8 +17230,9 @@ impl CacheChat {
             info_modal: false,
             side_slide: Default::default(),
             info_modal_slide: Default::default(),
-            side_flags: (false, false),
+            side_flags: (false, false, false),
             side_contacts: false,
+            side_picker: false,
             info_shown: (None, None),
             shared_media_pending: HashMap::new(),
             shared_media: HashMap::new(),
@@ -17439,7 +17592,11 @@ impl CacheChat {
             pending_previews: HashMap::new(),
             attachment_thumbnails: HashMap::new(),
             attachment_media: crate::attachment_media::AttachmentMediaCache::default(),
-            picker: PickerState::new(ctx),
+            picker: PickerState {
+                docked: preferences.picker_docked || picker_side_fixture.is_some(),
+                side_open: preferences.picker_open || picker_side_fixture.is_some(),
+                ..PickerState::new(ctx)
+            },
             emoji_recents: preferences.emoji_recents.clone(),
             emoji_skin_tone: preferences.emoji_skin_tone.min(5),
             picker_fixture_popup: false,
@@ -18455,7 +18612,19 @@ impl CacheChat {
                 },
             ]);
             app.picker.fixture_connected = true;
-            app.picker_fixture_popup = true;
+            app.picker_fixture_popup = picker_side_fixture.is_none();
+            match picker_side_fixture.as_deref() {
+                Some(arg) if arg.ends_with("=emoji") => app.picker.tab = PickerTab::Emoji,
+                Some(arg) if arg.ends_with("=gifs") => {
+                    app.picker.tab = PickerTab::Gifs;
+                    let gifs = (910..922).map(|id| Arc::new(actions::preview_sticker(id, "GIF"))).collect();
+                    app.picker.media.insert(PickerTab::Gifs, gifs);
+                    let frames = picker_frames(crate::GIF.to_vec()).unwrap_or_default();
+                    let frames: Vec<_> = frames.into_iter().map(Arc::new).collect();
+                    app.picker.loops.extend((910..922).map(|id| (id, (frames.clone(), usize::MAX))));
+                }
+                _ => {}
+            }
         } else if italic_entities_fixture {
             let (dialog, history, pinned) = italic_entities_fixture_data();
             app.peer = Some(dialog.id);
@@ -22285,7 +22454,11 @@ impl CacheChat {
         self.attachment_options.clear();
         self.attachment_thumbnails.clear();
         self.clear_attachment_jobs();
-        self.picker = PickerState::new(ctx);
+        self.picker = PickerState {
+            docked: self.picker.docked,
+            side_open: self.picker.side_open,
+            ..PickerState::new(ctx)
+        };
         self.media_viewer = None;
         self.viewer_transition_at = None;
         self.viewer_closing_at = None;
@@ -27992,7 +28165,12 @@ impl CacheChat {
                 "Emoji, stickers e GIFs",
             );
             if emoji_button.clicked() {
-                self.picker.open(self.connected && send_as_ready, &self.request);
+                if self.picker.uses_side() {
+                    self.picker.side_clicked = true;
+                    ui.ctx().request_repaint();
+                } else {
+                    self.picker.open(self.connected && send_as_ready, &self.request);
+                }
             }
             let picker_popup_id = ui.make_persistent_id("composer-picker");
             if self.picker_fixture_popup {
@@ -28001,8 +28179,11 @@ impl CacheChat {
                 self.picker_fixture_popup = false;
             }
             let v2_picker = crate::theme::is_visual_v2(ui.ctx());
-            let picker_popup = egui::Popup::menu(&emoji_button)
-                .id(picker_popup_id)
+            let mut picker_popup = egui::Popup::menu(&emoji_button).id(picker_popup_id);
+            if self.picker.uses_side() {
+                picker_popup = picker_popup.open_memory(None);
+            }
+            let picker_popup = picker_popup
                 .width(if v2_picker {
                     crate::visual_v2::WebV2Metrics::DEFAULT.emoji_popup_size.x
                 } else {
@@ -28851,8 +29032,13 @@ impl CacheChat {
             "Emoji, stickers e GIFs",
         );
         if emoji_button.clicked() {
-            self.picker
-                .open(self.connected && send_as_ready, &self.request);
+            if self.picker.uses_side() {
+                self.picker.side_clicked = true;
+                ui.ctx().request_repaint();
+            } else {
+                self.picker
+                    .open(self.connected && send_as_ready, &self.request);
+            }
         }
         let picker_popup_id = ui.make_persistent_id("composer-picker");
         if self.picker_fixture_popup {
@@ -28860,8 +29046,11 @@ impl CacheChat {
             self.picker_fixture_popup = false;
         }
         let picker_radius = v2.emoji_popup_radius.round() as u8;
-        egui::Popup::menu(&emoji_button)
-            .id(picker_popup_id)
+        let mut picker_popup = egui::Popup::menu(&emoji_button).id(picker_popup_id);
+        if self.picker.uses_side() {
+            picker_popup = picker_popup.open_memory(None);
+        }
+        picker_popup
             .width(v2.emoji_popup_size.x)
             .align(egui::RectAlign::TOP_END)
             .gap(8.0)
@@ -29868,6 +30057,7 @@ impl CacheChat {
                     if emoji_button.clicked() {
                         self.picker.tab = PickerTab::Emoji;
                     }
+                    let can_dock = std::mem::take(&mut self.picker.can_dock);
                     egui::Popup::menu(&emoji_button)
                         .id(egui::Id::new(("attachment-caption-emoji", peer)))
                         .width(PICKER_WIDTH)
@@ -29912,6 +30102,7 @@ impl CacheChat {
                                 ui.ctx().memory_mut(|memory| memory.request_focus(caption_id));
                             }
                         });
+                    self.picker.can_dock = can_dock;
                 }));
 
                 let line = caption_row.response.rect.bottom() + 4.0;
@@ -31278,7 +31469,7 @@ impl CacheChat {
             .constrain(false)
             .show(ctx, |ui| {
                 let (rect, response) =
-                    ui.allocate_exact_size(viewport.size(), egui::Sense::click());
+                    ui.allocate_exact_size(viewport.size(), egui::Sense::CLICK);
                 ui.painter()
                     .rect_filled(rect, 0, colors.drawer_scrim_fg.gamma_multiply(0.35));
                 if response.clicked() {
@@ -32479,7 +32670,7 @@ impl CacheChat {
                 // the dark space around the media close the viewer; with the
                 // ⋮ menu open the first click only dismisses the menu.
                 let mut surface = ui.new_child(
-                    egui::UiBuilder::new().max_rect(screen).sense(egui::Sense::click()),
+                    egui::UiBuilder::new().max_rect(screen).sense(egui::Sense::CLICK),
                 );
                 surface.set_min_size(screen.size());
                 // The scrim lives here rather than on a Modal backdrop, so it
@@ -32836,7 +33027,7 @@ impl CacheChat {
                     band.interact(
                         pill,
                         egui::Id::unique("history-viewer-caption-pill"),
-                        egui::Sense::click(),
+                        egui::Sense::CLICK,
                     );
                     band.painter()
                         .with_clip_rect(caption_rect)
@@ -35342,7 +35533,7 @@ impl CacheChat {
             .constrain(false)
             .show(ctx, |ui| {
                 let (rect, response) =
-                    ui.allocate_exact_size(viewport.size(), egui::Sense::click());
+                    ui.allocate_exact_size(viewport.size(), egui::Sense::CLICK);
                 // Black scrim whose alpha follows the slide; the per-theme
                 // alpha lives in the `drawer_scrim_fg` token.
                 ui.painter()
@@ -35812,7 +36003,7 @@ impl CacheChat {
             .fixed_pos(viewport.min)
             .constrain(false)
             .show(ctx, |ui| {
-                let (_, response) = ui.allocate_exact_size(viewport.size(), egui::Sense::click());
+                let (_, response) = ui.allocate_exact_size(viewport.size(), egui::Sense::CLICK);
                 if response.clicked() {
                     self.drawer_open = false;
                 }
@@ -42409,11 +42600,93 @@ impl CacheChat {
     }
 
     fn side_info(&mut self, ui: &mut Ui, leaving: bool) {
+        let draw = if self.side_picker { Self::picker_panel } else { Self::info_panel };
         if leaving {
-            self.leaving_panel(ui, Self::info_panel);
+            self.leaving_panel(ui, draw);
         } else {
-            self.info_panel(ui);
+            draw(self, ui);
         }
+    }
+
+    /// Follows the clicks on the emoji and pin buttons. Returns whether the
+    /// right column holds the picker, which Info and Contacts go in front of.
+    fn sync_side_picker(&mut self, room: bool, info_on: bool) -> bool {
+        let can_send = self.peer.is_some_and(|peer| {
+            self.dialogs.iter().any(|row| row.id == peer && (row.can_send_text || row.can_send_media))
+        });
+        self.picker.can_dock = room && can_send;
+        if std::mem::take(&mut self.picker.dock_clicked) {
+            self.picker.docked = !self.picker.docked;
+            self.picker.side_open = self.picker.docked;
+            self.info_open &= !self.picker.docked;
+            self.contacts_open &= !self.picker.docked;
+        }
+        if std::mem::take(&mut self.picker.side_clicked) {
+            let covered = info_on || self.contacts_open;
+            self.picker.side_open = covered || !self.picker.side_open;
+            self.info_open = false;
+            self.contacts_open = false;
+        }
+        let on = self.picker.uses_side()
+            && self.picker.side_open
+            && !self.contacts_open
+            && !(self.info_open && info_on);
+        self.picker.side_loaded &= on;
+        on
+    }
+
+    /// Emoji, stickers and GIFs as the right column.
+    fn picker_panel(&mut self, ui: &mut Ui) {
+        let Some(peer) = self.peer else { return };
+        let editing = self.composing.is_some_and(|(_, editing)| editing);
+        let send_as_id = self.send_as_selection.get(&peer).copied().filter(|_| !editing);
+        // A channel sends as the identity the composer picked, once loaded.
+        let channel = self.dialogs.iter().any(|row| row.id == peer && row.kind == "channel");
+        let connected = self.connected
+            && self.active_topic.is_none()
+            && (editing || !channel || send_as_id.is_some());
+        if connected && !std::mem::replace(&mut self.picker.side_loaded, true) {
+            self.picker.open(connected, &self.request);
+        }
+        let draft = if editing {
+            &mut self.editing_draft
+        } else if let Some(draft) = self.closed_edit_drafts.get_mut(&peer) {
+            draft
+        } else {
+            self.drafts.entry(peer).or_default()
+        };
+        self.picker.in_side = true;
+        let action = egui::Frame::new()
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                self.picker.show(
+                    ui,
+                    &self.request,
+                    connected,
+                    send_as_id,
+                    &mut self.sending,
+                    peer,
+                    &mut self.composing,
+                    draft,
+                    &mut self.composer_focus_pending,
+                    &mut self.emoji_recents,
+                    &mut self.emoji_skin_tone,
+                )
+            })
+            .inner;
+        self.picker.in_side = false;
+        use crate::photo_menu::StickerSetAction;
+        let request = match action {
+            Some(action @ StickerSetAction::Remove(_)) => {
+                self.sticker_set_confirm = Some(action);
+                self.sticker_set_confirm_pending = true;
+                return;
+            }
+            Some(StickerSetAction::Archive(short_name)) => Request::StickerSetInstall { short_name, archived: true },
+            Some(StickerSetAction::Restore(short_name)) => Request::StickerSetInstall { short_name, archived: false },
+            None => return,
+        };
+        let _ = self.request.send(request);
     }
 
     /// Contacts as the right column, or over the whole `ui` in a small window.
@@ -44838,7 +45111,9 @@ impl CacheChat {
                     pos2(ui.max_rect().left(), bounds.top()),
                     pos2(ui.max_rect().right(), bounds.bottom()),
                 );
-                let response = ui.interact(line, ui.scope_id().with(key), egui::Sense::click());
+                // Not focusable: the line is a target for the menu, not a button
+                // (see `appearance::point_at_clickable`).
+                let response = ui.interact(line, ui.scope_id().with(key), egui::Sense::CLICK);
                 let downloading_document = self.document_download.contains_key(&key);
                 if let Some(progress) = self.download_progress.get(&key)
                     && let Some(media_rect) =
@@ -45178,6 +45453,9 @@ impl CacheChat {
                         };
                         draw_round_progress(ui, media_rect, fraction, colors.msg_service_bg);
                     }
+                    if response.hovered() && over_circle {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
                     if response.clicked() && over_circle {
                         if let Some((playing, player)) = &mut self.playing {
                             if *playing == key {
@@ -45306,6 +45584,19 @@ impl CacheChat {
                             }
                         }
                     }
+                }
+                if self.selection.is_empty()
+                    && response.hover_pos().is_some_and(|pointer| {
+                        let media = (viewable_media(row) || v2_video_viewable(ui.ctx(), row))
+                            && output.media_rect.is_some_and(|rect| rect.contains(pointer));
+                        let document = !row.protected
+                            && document_click_saves(row)
+                            && self.connected
+                            && bounds.contains(pointer);
+                        media || document
+                    })
+                {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if !row.protected
                     && document_click_saves(row)
@@ -47359,6 +47650,7 @@ impl eframe::App for CacheChat {
         self.initialize_tray(ctx);
         self.handle_tray_actions(ctx);
         self.handle_notification_clicks(ctx);
+        crate::notification_popup::wake_hidden(ctx);
         self.handle_instance_messages(ctx);
         if !self.recents_loaded
             && let Some(storage) = frame.storage_mut()
@@ -47429,6 +47721,10 @@ impl eframe::App for CacheChat {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx();
+        if crate::notification_popup::show(ctx) && (self.window_hidden || self.window_minimized) {
+            // Only the popups can be seen: leave the chat as it is.
+            return;
+        }
         if self.kinetic_scroll.active() {
             ctx.request_repaint();
         }
@@ -47994,17 +48290,20 @@ impl eframe::App for CacheChat {
             self.draw_v2_shell_wallpaper(ui);
         }
         let info_on = self.info_open && can_open_info && self.peer.is_some();
-        let side_on = self.contacts_open || info_on;
-        let side_flags = (self.contacts_open, self.info_open);
+        let picker_on = self.sync_side_picker(can_open_info, info_on);
+        let info_on = self.info_open && info_on;
+        let side_on = self.contacts_open || info_on || picker_on;
+        let side_flags = (self.contacts_open, self.info_open, self.picker.side_open);
         let side_toggled = std::mem::replace(&mut self.side_flags, side_flags) != side_flags;
         let side = self.side_slide.step(ui.ctx(), side_on, side_toggled);
         if side_on {
             self.side_contacts = self.contacts_open;
+            self.side_picker = picker_on && !info_on;
             self.info_shown = (self.peer, self.info_media_page);
         }
         let leaving = !side_on && side > 0.0;
         let show_contacts = self.contacts_open || (leaving && self.side_contacts);
-        let show_info = info_on || (leaving && !self.side_contacts);
+        let show_info = info_on || picker_on || (leaving && !self.side_contacts);
         // The space right of the chat list, extended past the window's right
         // edge so that a right panel of this width lands partly outside and
         // the history follows its edge. A child, because `set_max_width` would
@@ -48426,7 +48725,7 @@ impl eframe::App for CacheChat {
         }
         self.update_window_title(ui.ctx());
         // Closed or opened after its slide was stepped: start on the next frame.
-        if self.side_flags != (self.contacts_open, self.info_open)
+        if self.side_flags != (self.contacts_open, self.info_open, self.picker.side_open)
             || self.info_modal_slide.open != self.info_modal
         {
             ui.ctx().request_repaint();
@@ -48447,6 +48746,8 @@ impl eframe::App for CacheChat {
         let preferences = crate::layout::Preferences {
                 language: self.language.clone(),
                 info_open: self.info_open,
+                picker_docked: self.picker.docked,
+                picker_open: self.picker.side_open,
                 message_text_size: self.message_text_size,
                 large_emoji: self.large_emoji,
                 wallpaper_pattern: self.wallpaper_pattern,
@@ -49399,6 +49700,61 @@ mod tests {
                 !texts.iter().any(|text| text == "Grupo"),
                 "v2={visual_v2}: unexpected 'Grupo' fallback in {texts:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_docked_picker_shares_the_side_column_with_the_profile() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let peer = app.peer.expect("an open chat");
+        app.dialogs.iter_mut().find(|row| row.id == peer).unwrap().can_send_text = true;
+        assert!(!app.sync_side_picker(true, false) && !app.picker.uses_side());
+        app.picker.dock_clicked = true;
+        assert!(app.sync_side_picker(true, false));
+        // The profile goes in front of it, and leaves it there.
+        app.show_peer_info(true, true);
+        assert!(!app.sync_side_picker(true, true));
+        app.show_peer_info(true, true);
+        assert!(app.sync_side_picker(true, false));
+        // The emoji button brings it back from behind the profile, then closes it.
+        app.show_peer_info(true, true);
+        app.picker.side_clicked = true;
+        assert!(app.sync_side_picker(true, true) && !app.info_open);
+        app.picker.side_clicked = true;
+        assert!(!app.sync_side_picker(true, false));
+        // Without room for the column, the button has its popup.
+        app.picker.side_clicked = true;
+        assert!(app.sync_side_picker(true, false));
+        assert!(!app.sync_side_picker(false, false) && !app.picker.uses_side());
+        app.picker.dock_clicked = true;
+        assert!(!app.sync_side_picker(true, false) && !app.picker.uses_side());
+    }
+
+    #[test]
+    #[ignore = "measurement only"]
+    fn emoji_tab_first_frames() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::appearance::configure(&ctx, &mut fonts);
+        ctx.set_fonts(fonts);
+        let mut picker = super::PickerState::new(&ctx);
+        picker.in_side = true;
+        let (request, _requests) = std::sync::mpsc::channel();
+        for frame in 0..4 {
+            let started = Instant::now();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 1000.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                picker.show(
+                    ui, &request, false, None, &mut None, 1, &mut None, &mut ComposerDraft::default(),
+                    &mut false, &mut Vec::new(), &mut 0,
+                );
+            });
+            output.textures_delta.clear();
+            println!("frame {frame}: {:?}", started.elapsed());
         }
     }
 

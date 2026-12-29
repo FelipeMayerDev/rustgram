@@ -54,14 +54,24 @@ pub fn configure(ctx: &Context, fonts: &mut egui::FontDefinitions) {
         .entry(FontFamily::Proportional)
         .or_default()
         .insert(0, "Rustgram Regular".into());
-    // Colour emoji (Web K look): needs epaint's `color_fonts`. Appended last so text
-    // stays Open Sans and only emoji fall through. ponytail: system font only (Linux
-    // path); bundling a ~10 MB font or an image atlas is the upgrade if other OSes need it.
-    if let Some(bytes) = ["/usr/share/fonts/noto/NotoColorEmoji.ttf", "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", "/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf"]
-        .into_iter()
-        .find_map(|path| std::fs::read(path).ok())
-    {
-        fonts.font_data.insert("Rustgram Color Emoji".into(), egui::FontData::from_owned(bytes).into());
+    // Colour emoji (Web K look): needs epaint's `color_fonts`. Second in line, so
+    // text stays Open Sans and only emoji fall through. The Windows package
+    // carries Noto (`bundled-emoji`), so emoji look the same as on Linux; a plain
+    // Windows build has the system's Segoe.
+    #[cfg(feature = "bundled-emoji")]
+    let emoji = Some(egui::FontData::from_static(include_bytes!(env!("RUSTGRAM_EMOJI_FONT"))));
+    #[cfg(not(feature = "bundled-emoji"))]
+    let emoji = [
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf",
+        r"C:\Windows\Fonts\seguiemj.ttf",
+    ]
+    .into_iter()
+    .find_map(|path| std::fs::read(path).ok())
+    .map(egui::FontData::from_owned);
+    if let Some(emoji) = emoji {
+        fonts.font_data.insert("Rustgram Color Emoji".into(), emoji.into());
         fonts.families.entry(FontFamily::Proportional).or_default().insert(1, "Rustgram Color Emoji".into());
     }
     let mut bold = fonts.families[&FontFamily::Proportional].clone();
@@ -69,6 +79,48 @@ pub fn configure(ctx: &Context, fonts: &mut egui::FontDefinitions) {
     fonts.families.insert(FontFamily::Name(STRONG.into()), bold);
 
     apply_theme(ctx, theme::current(ctx));
+}
+
+/// Shows the pointing hand over whatever a click acts on, at the end of each
+/// pass, unless a widget chose another cursor. `Sense::click()` marks a
+/// control; surfaces that only catch clicks (popup backgrounds, scrims, the
+/// message line) use the unfocusable `Sense::CLICK`, and sliders also drag.
+pub fn point_at_clickable(ctx: &Context) {
+    if ctx.output(|output| output.cursor_icon) != egui::CursorIcon::Default {
+        return;
+    }
+    let hovered: Vec<_> =
+        ctx.viewport(|viewport| viewport.interact_widgets.hovered.iter().copied().collect());
+    let control = |id| {
+        ctx.read_response(id).is_some_and(|response| {
+            response.enabled() && response.sense == egui::Sense::click()
+        })
+    };
+    if hovered.into_iter().any(control) {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
+#[test]
+fn the_hand_shows_over_controls_only() {
+    let cursor = |sense: egui::Sense| {
+        let ctx = Context::default();
+        ctx.on_end_pass("cursor", std::sync::Arc::new(|ui| point_at_clickable(ui.ctx())));
+        let mut icon = egui::CursorIcon::Default;
+        for _ in 0..3 {
+            let events = vec![egui::Event::PointerMoved(pos2(20.0, 20.0))];
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                ui.interact(Rect::from_min_size(pos2(0.0, 0.0), vec2(50.0, 50.0)), egui::Id::unique("area"), sense);
+            });
+            output.textures_delta.clear();
+            icon = output.platform_output.cursor_icon;
+        }
+        icon
+    };
+    assert_eq!(cursor(egui::Sense::click()), egui::CursorIcon::PointingHand);
+    assert_eq!(cursor(egui::Sense::CLICK), egui::CursorIcon::Default);
+    assert_eq!(cursor(egui::Sense::click_and_drag()), egui::CursorIcon::Default);
+    assert_eq!(cursor(egui::Sense::hover()), egui::CursorIcon::Default);
 }
 
 pub fn apply_theme(ctx: &Context, theme: Theme) {

@@ -1659,9 +1659,22 @@ pub async fn composer_gif_file(tg: &Telegram, media: &ComposerMedia) -> Result<s
         "video/webm" => "webm",
         _ => return Err(UiError::new("MEDIA_EMPTY", "unsupported animation")),
     };
-    let path = tg.cache_dir.join("picker").join(format!("{}.{}", media.id, ext));
+    let dir = tg.cache_dir.join("picker");
+    let full = dir.join(format!("{}.{}", media.id, ext));
+    if full.is_file() {
+        return Ok(full);
+    }
+    // Telegram's own small MP4 of the GIF, a fraction of the document.
+    let preview = media.raw.video_thumbs.iter().flatten().find_map(|thumb| match thumb {
+        tl::enums::VideoSize::Size(size) if size.r#type == "v" => Some((size.r#type.clone(), i64::from(size.size))),
+        _ => None,
+    });
+    let (thumb_size, size, ext, path) = match preview {
+        Some((thumb, size)) => (thumb, size, "mp4", dir.join(format!("{}.preview.mp4", media.id))),
+        None => (String::new(), media.raw.size, ext, full),
+    };
     if !path.is_file() {
-        if !(1..=6 * 1024 * 1024).contains(&media.raw.size) {
+        if !(1..=6 * 1024 * 1024).contains(&size) {
             return Err(UiError::new("MEDIA_EMPTY", "animation exceeds preview budget"));
         }
         let handles = tg.handles().await?;
@@ -1670,7 +1683,7 @@ pub async fn composer_gif_file(tg: &Telegram, media: &ComposerMedia) -> Result<s
                 id: media.id,
                 access_hash: media.raw.access_hash,
                 file_reference: media.raw.file_reference.clone(),
-                thumb_size: String::new(),
+                thumb_size,
             }.into(),
             dc_id: Some(media.raw.dc_id),
             width: 0,
