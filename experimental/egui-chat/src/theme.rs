@@ -899,7 +899,7 @@ pub const DEFAULT_THEME: Theme = Theme {
         info_panel_width: 322.0,
         history_scrollbar_width: 5.0,
         style_scale: 0.74,
-        interface_scale: 150,
+        interface_scale: 100,
         history_scrollbar_idle_width: 2.0,
         menu_row_height: 34.0,
         popup_radius: 8.0,

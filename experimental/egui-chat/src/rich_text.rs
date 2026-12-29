@@ -92,7 +92,7 @@ fn format_locale_for_setting(language: &str) -> FormatLocale {
     }
 }
 
-fn system_language() -> String {
+pub fn system_language() -> String {
     ["LC_ALL", "LC_TIME", "LC_MESSAGES", "LANG"]
         .into_iter()
         .find_map(|key| std::env::var(key).ok().filter(|value| !value.trim().is_empty()))

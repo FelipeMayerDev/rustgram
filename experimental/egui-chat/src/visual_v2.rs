@@ -253,7 +253,7 @@ const WEB_V2_THEME_METRICS: Metrics = Metrics {
     info_panel_width: 360.0,
     history_scrollbar_width: 5.0,
     style_scale: 0.74,
-    interface_scale: 150,
+    interface_scale: 100,
     history_scrollbar_idle_width: 2.0,
     menu_row_height: 32.0,
     popup_radius: 16.0,

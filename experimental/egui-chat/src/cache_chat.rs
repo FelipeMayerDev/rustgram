@@ -8572,6 +8572,34 @@ fn publish_voice_call_result(
     }
 }
 
+const RECONNECT_DELAY: Duration = Duration::from_secs(20);
+
+/// The worker's next request. While reconnecting it is a new `Dialogs` attempt
+/// once `retry_at` passes: the UI may never paint (occluded window, headless
+/// MCP), so the retry cannot depend on it. Once connected, the requests that
+/// waited for the connection go first. `None` when the UI is gone.
+fn next_request(
+    requests: &mpsc::Receiver<Request>,
+    deferred: &mut VecDeque<Request>,
+    connected: bool,
+    retry_at: &mut Option<Instant>,
+) -> Option<Request> {
+    if connected {
+        *retry_at = None;
+        if let Some(request) = deferred.pop_front() {
+            return Some(request);
+        }
+    }
+    let Some(at) = *retry_at else {
+        return requests.recv().ok();
+    };
+    match requests.recv_timeout(at.saturating_duration_since(Instant::now())) {
+        Ok(request) => Some(request),
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(Request::Dialogs),
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+    }
+}
+
 fn online_worker(
     profile: Result<Profile, String>,
     ctx: egui::Context,
@@ -8776,7 +8804,10 @@ fn online_worker(
         Arc::new(Mutex::new(HashMap::new()));
     // Download of the photo open in the viewer.
     let mut viewer_fetch: Option<tokio::task::JoinHandle<()>> = None;
-    for request in requests {
+    // While the connection fails: when to try again, and what waits for it.
+    let mut retry_at: Option<Instant> = None;
+    let mut deferred = VecDeque::new();
+    while let Some(request) = next_request(&requests, &mut deferred, connected, &mut retry_at) {
         let request = match request {
             Request::CancelAttachments { job_id } => {
                 if let Ok(cancellations) = attachment_cancellations.lock()
@@ -9020,6 +9051,11 @@ fn online_worker(
                     | Request::LocalRecords { .. } | Request::ForgetDeleted { .. }
             )
         {
+            if retry_at.is_some() && !matches!(request, Request::Dialogs) {
+                // The network is down, not the account: serve it once back.
+                deferred.push_back(request);
+                continue;
+            }
             if let Request::Attach { job_id, peer, .. } = request {
                 // The queue waits for an outcome; a dropped job would stall it.
                 sink.publish(Update::SentAttachments {
@@ -9046,6 +9082,12 @@ fn online_worker(
                     Err(_) => Err("Tempo de conexão esgotado. Tente novamente.".into()),
                 }
             });
+            // Only a failed connection is retried: the sign-in steps wait for
+            // the user, whose requests this same loop must keep serving.
+            retry_at = state.is_err().then(|| Instant::now() + RECONNECT_DELAY);
+            if state.as_ref().is_ok_and(|state| !matches!(state, UiState::Ready { .. })) {
+                deferred.clear();
+            }
             match state {
                 Ok(UiState::Ready { me }) => {
                     connected = true;
@@ -9069,47 +9111,7 @@ fn online_worker(
                 Err(error) => sink.publish(Update::Connected(Err(error))),
             }
             if !connected {
-                // Headless MCP mode: the UI may never paint (occluded window,
-                // no frames to drain updates), so the connect retry cannot
-                // wait for a UI-driven `request_dialogs()`. Poll on our own
-                // until the session comes up, then resume serving requests.
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(20));
-                    let state = runtime.block_on(async {
-                        tokio::time::timeout(std::time::Duration::from_secs(15), telegram.state())
-                            .await
-                            .map(|r| r.map_err(live_error))
-                            .unwrap_or_else(|_| Err("connect timeout".into()))
-                    });
-                    match state {
-                        Ok(UiState::Ready { me }) => {
-                            connected = true;
-                            sink.publish(Update::Connected(Ok(())));
-                            sink.publish(Update::SelfPremium(me.premium));
-                            let folders_telegram = Arc::clone(&telegram);
-                            let folders_sink = sink.clone();
-                            runtime.spawn(async move {
-                                let folders = online::folders(&folders_telegram, me.id)
-                                    .await
-                                    .map_err(live_error);
-                                folders_sink.publish(Update::Folders(folders));
-                            });
-                            break;
-                        }
-                        Ok(UiState::Locked) => sink.publish(Update::Locked),
-                        Ok(UiState::NeedPhone) => sink.publish(Update::PhoneRequired),
-                        Ok(UiState::NeedKeys) => sink.publish(Update::LoginNeedsKeys),
-                        Ok(_) => sink.publish(Update::Connected(Err(
-                            "Continue signing in from the phone screen.".into(),
-                        ))),
-                        Err(error) => sink.publish(Update::Connected(Err(error))),
-                    }
-                    if connected {
-                        break;
-                    }
-                }
-                // Connected now: serve the queued `Dialogs` request below
-                // instead of dropping it (the list stayed on the stale cache).
+                continue;
             }
         }
         match request {
@@ -12945,6 +12947,40 @@ fn settings_text(source: &str, language: &str) -> String {
     let portuguese = match source {
         "Settings" => "Configurações",
         "Search settings" => "Buscar configurações",
+        "Confirm your country and enter your phone number." => "Confirme o país e informe seu número de telefone.",
+        "Choose a country" => "Escolha um país",
+        "Search countries" => "Buscar países",
+        "Phone number" => "Número de telefone",
+        "Next" => "Avançar",
+        "Sign in with QR code" => "Entrar com QR Code",
+        "Configure your Telegram API keys on this device." => "Configure suas chaves da API do Telegram neste dispositivo.",
+        "Get keys from my.telegram.org" => "Obter chaves em my.telegram.org",
+        "Save and continue" => "Salvar e continuar",
+        "Enter a positive API ID and a 32-digit hexadecimal hash." => "Informe um API ID positivo e um hash hexadecimal de 32 dígitos.",
+        "The sign-in service is unavailable." => "O serviço de login não está disponível.",
+        "On your phone, open Telegram, go to Settings > Devices > Link Desktop Device and scan this code." => "No celular, abra o Telegram, vá em Configurações > Dispositivos > Conectar dispositivo e escaneie este código.",
+        "Try again" => "Tentar novamente",
+        "Use phone number" => "Usar número de telefone",
+        "Login code" => "Código de login",
+        "We sent the code to the Telegram app on your other device." => "Enviamos o código para o app do Telegram no seu outro dispositivo.",
+        "We sent the code by SMS." => "Enviamos o código por SMS.",
+        "You will get the code in a phone call." => "Você receberá o código em uma ligação.",
+        "We sent the code to your email." => "Enviamos o código para o seu e-mail.",
+        "We sent the code to Fragment." => "Enviamos o código para o Fragment.",
+        "Enter the code Telegram sent you." => "Digite o código que o Telegram enviou.",
+        "Continue" => "Continuar",
+        "Change phone number" => "Alterar número de telefone",
+        "Two-Step Verification" => "Verificação em duas etapas",
+        "Your account is protected with an additional password." => "Sua conta está protegida por uma senha adicional.",
+        "Enter a phone number with 5 to 15 digits." => "Informe um número de telefone com 5 a 15 dígitos.",
+        "Enter a valid phone number." => "Informe um número de telefone válido.",
+        "The login code is incomplete." => "O código está incompleto.",
+        "Enter your two-step verification password." => "Digite sua senha da verificação em duas etapas.",
+        "Enter the login code." => "Digite o código de login.",
+        "That login code is incorrect. Try again." => "Código incorreto. Tente novamente.",
+        "That login code has expired. Request a new one." => "O código expirou. Peça um novo.",
+        "That two-step verification password is incorrect." => "Senha incorreta.",
+        "Could not connect to Telegram. Try again." => "Não foi possível conectar ao Telegram. Tente novamente.",
         "Appearance" => "Aparência",
         "No categories found" => "Nenhuma categoria encontrada",
         "My Account" => "Minha conta",
@@ -16652,11 +16688,7 @@ impl CacheChat {
         let phone_country_iso = if login_fixture {
             "US"
         } else {
-            ["LC_ALL", "LC_MESSAGES", "LANG"]
-                .into_iter()
-                .find_map(|key| std::env::var(key).ok())
-                .as_deref()
-                .and_then(crate::countries::from_locale)
+            crate::countries::from_locale(&crate::rich_text::system_language())
                 .map_or("US", |country| country.iso)
         }
         .to_owned();
@@ -46008,6 +46040,181 @@ fn draw_qr_placeholder(ui: &mut Ui, side: f32) {
     });
 }
 
+/// Applies the country mask to the phone field after an edit, keeping the caret
+/// (in characters) after the same digit: the mask inserts spaces, and a caret
+/// left where it was would put the next digit before the last one. A leading
+/// `+` picks the country by its code.
+fn mask_phone(text: &str, caret: usize, iso: &mut String) -> (String, usize) {
+    let mut before = crate::countries::digits(&text.chars().take(caret).collect::<String>()).len();
+    let mut digits = crate::countries::digits(text);
+    if text.trim_start().starts_with('+') {
+        let Some((country, rest)) = crate::countries::split(text) else {
+            return (format!("+{digits}"), before + 1);
+        };
+        before = before.saturating_sub(digits.len() - rest.len());
+        *iso = country.iso.to_owned();
+        digits = rest;
+    }
+    let masked = match crate::countries::by_iso(iso) {
+        Some(country) => crate::countries::format(country, &digits),
+        None => digits,
+    };
+    let caret = match before {
+        0 => 0,
+        n => masked
+            .chars()
+            .enumerate()
+            .filter(|(_, c)| c.is_ascii_digit())
+            .nth(n - 1)
+            .map_or(masked.chars().count(), |(index, _)| index + 1),
+    };
+    (masked, caret)
+}
+
+/// The centred column every sign-in step shares; it scrolls in short windows.
+/// The content height of the last frame centres it.
+fn login_page(ui: &mut Ui, step: &str, add: impl FnOnce(&mut Ui)) {
+    let theme = crate::theme::current(ui.ctx());
+    let id = egui::Id::unique(("login-page", step));
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(theme.colors.window_bg))
+        .show(ui, |ui| {
+            let available = ui.available_size();
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let height = ui.data(|data| data.get_temp::<f32>(id));
+                ui.add_space(((available.y - height.unwrap_or(480.0)) * 0.5).max(16.0));
+                let width = (available.x - 32.0).min(360.0);
+                let used = ui
+                    .vertical_centered(|ui| {
+                        ui.set_max_width(width);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.spacing_mut().interact_size.y = LOGIN_FIELD_HEIGHT;
+                        add(ui);
+                    })
+                    .response
+                    .rect
+                    .height();
+                if height.is_none_or(|height| (height - used).abs() > 0.5) {
+                    ui.data_mut(|data| data.insert_temp(id, used));
+                    ui.ctx().request_repaint();
+                }
+                ui.add_space(16.0);
+            });
+        });
+}
+
+const LOGIN_FIELD_HEIGHT: f32 = 46.0;
+
+fn login_title(ui: &mut Ui, title: &str, subtitle: &str) {
+    let theme = crate::theme::current(ui.ctx());
+    ui.label(egui::RichText::new(title).size(24.0).strong());
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(subtitle).size(14.0).color(theme.colors.dialogs_text_fg));
+    ui.add_space(24.0);
+}
+
+fn login_icon(ui: &mut Ui, icon: Option<Icon>) {
+    let theme = crate::theme::current(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(vec2(72.0, 72.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 36.0, theme.colors.active_button_bg);
+    match icon {
+        Some(icon) => crate::icons::draw(ui.painter(), rect.center(), icon, 34.0, theme.colors.active_button_fg),
+        // `Icon::Lock` is upstream's "private chats" folder glyph, a person.
+        None => {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "🔑", FontId::proportional(30.0), theme.colors.active_button_fg);
+        }
+    }
+    ui.add_space(16.0);
+}
+
+fn login_field(
+    ui: &mut Ui,
+    enabled: bool,
+    edit: egui::TextEdit<'_>,
+) -> egui::text_edit::TextEditOutput {
+    let theme = crate::theme::current(ui.ctx());
+    let size = vec2(ui.available_width(), LOGIN_FIELD_HEIGHT);
+    let output = ui
+        .add_enabled_ui(enabled, |ui| {
+            edit.font(FontId::proportional(16.0))
+                .align(Align2::LEFT_CENTER)
+                .desired_width(size.x)
+                .min_size(size)
+                .margin(egui::Margin::symmetric(14, 8))
+                .show(ui)
+        })
+        .inner;
+    let response = &output.response.response;
+    let color = if response.has_focus() {
+        theme.colors.active_button_bg
+    } else {
+        theme.colors.border
+    };
+    ui.painter().rect_stroke(
+        response.rect,
+        ui.visuals().widgets.inactive.corner_radius,
+        egui::Stroke::new(1.5, color),
+        egui::StrokeKind::Inside,
+    );
+    // Ready to type; an open list keeps its own focus.
+    if enabled
+        && ui.memory(|memory| memory.focused().is_none())
+        && !egui::Popup::is_any_open(ui.ctx())
+    {
+        response.request_focus();
+    }
+    output
+}
+
+/// Enter in a single-line field gives up its focus.
+fn login_entered(ui: &Ui, response: &egui::Response) -> bool {
+    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+}
+
+fn login_primary(ui: &mut Ui, enabled: bool, busy: bool, text: &str) -> bool {
+    let theme = crate::theme::current(ui.ctx());
+    let size = vec2(ui.available_width(), LOGIN_FIELD_HEIGHT);
+    if busy {
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        ui.put(rect, egui::Spinner::new().size(22.0));
+        return false;
+    }
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(
+            egui::RichText::new(text).size(15.0).strong().color(theme.colors.active_button_fg),
+        )
+        .fill(theme.colors.active_button_bg)
+        .corner_radius(23)
+        .min_size(size),
+    )
+    .clicked()
+}
+
+fn login_secondary(ui: &mut Ui, enabled: bool, text: &str) -> bool {
+    let theme = crate::theme::current(ui.ctx());
+    ui.add_space(8.0);
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(
+            egui::RichText::new(text).size(14.0).color(theme.colors.window_active_text_fg),
+        )
+        .fill(Color32::TRANSPARENT)
+        .corner_radius(20)
+        .min_size(vec2(ui.available_width(), 40.0)),
+    )
+    .clicked()
+}
+
+fn login_error(ui: &mut Ui, error: Option<&str>, language: &str) {
+    let theme = crate::theme::current(ui.ctx());
+    if let Some(error) = error {
+        ui.add_space(10.0);
+        ui.colored_label(theme.colors.attention_button_fg, settings_text(error, language));
+    }
+    ui.add_space(20.0);
+}
+
 impl CacheChat {
     fn open_qr_login(&mut self) {
         if self.phone_login_fixture
@@ -46047,7 +46254,7 @@ impl CacheChat {
             self.phone_login_stage = Some(PhoneLoginStage::EnterPhone);
             return;
         }
-        if self.login_request_pending || !self.qr_login_visible {
+        if !self.qr_login_visible {
             return;
         }
         self.qr_login_next_poll = None;
@@ -46127,7 +46334,7 @@ impl CacheChat {
         if let Some(length) = self.phone_code_length
             && (code.len() != length || !code.bytes().all(|byte| byte.is_ascii_digit()))
         {
-            self.phone_error = Some(format!("Enter the {length}-digit login code."));
+            self.phone_error = Some("The login code is incomplete.".into());
             return;
         }
 
@@ -46199,644 +46406,287 @@ impl CacheChat {
     }
 
     fn phone_entry_screen(&mut self, ui: &mut Ui) {
-        let theme = crate::theme::current(ui.ctx());
-        let available = ui.available_size();
-        let card_width = available.x.min(440.0).max(300.0);
-        let top_space = ((available.y - 540.0) * 0.5).max(20.0);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme.colors.window_bg))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(top_space);
-                    egui::Frame::new()
-                        .fill(theme.colors.filter_input_inactive_bg)
-                        .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                        .corner_radius(18)
-                        .inner_margin(egui::Margin::same(30))
-                        .show(ui, |ui| {
-                            ui.set_width(card_width - 60.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("✈")
-                                        .size(40.0)
-                                        .color(theme.colors.window_active_text_fg),
-                                );
-                                ui.add_space(5.0);
-                                ui.heading("Telegram");
-                                if self.phone_login_stage == Some(PhoneLoginStage::NeedsKeys) {
-                                    ui.add_space(12.0);
-                                    ui.label("Configure your Telegram API keys on this device.");
-                                    ui.hyperlink_to("Get keys from my.telegram.org", "https://my.telegram.org/apps");
-                                    ui.add_space(18.0);
-                                    ui.add(egui::TextEdit::singleline(&mut self.api_id_input)
-                                        .hint_text("API ID").char_limit(10));
-                                    ui.add_space(10.0);
-                                    ui.add(egui::TextEdit::singleline(&mut self.api_hash_input)
-                                        .hint_text("API hash").password(true).char_limit(32));
-                                    ui.add_space(12.0);
-                                    if let Some(error) = &self.phone_error {
-                                        ui.colored_label(theme.colors.attention_button_fg, error);
-                                    }
-                                    if ui.add_enabled(!self.login_request_pending,
-                                        egui::Button::new("Save and continue")).clicked()
-                                    {
-                                        let id = self.api_id_input.trim().parse::<i32>().unwrap_or_default();
-                                        if id <= 0 || self.api_hash_input.len() != 32
-                                            || !self.api_hash_input.bytes().all(|c| c.is_ascii_hexdigit())
-                                        {
-                                            self.phone_error = Some("Enter a positive API ID and a 32-digit hexadecimal hash.".into());
-                                        } else {
-                                            let hash = PasscodeSecret(std::mem::take(&mut self.api_hash_input));
-                                            self.login_request_pending = self.request.send(Request::SaveApiKeys(id, hash)).is_ok();
-                                            self.phone_error = (!self.login_request_pending).then(|| "Sign-in unavailable.".into());
-                                        }
-                                    }
-                                    return;
-                                }
-                                ui.add_space(3.0);
-                                ui.label(
-                                    egui::RichText::new("Sign in with your phone number")
-                                        .color(theme.colors.dialogs_text_fg),
-                                );
-                                if self.phone_login_fixture {
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        egui::RichText::new("PREVIEW · SYNTHETIC SAMPLE ONLY")
-                                            .small()
-                                            .strong()
-                                            .color(theme.colors.window_active_text_fg),
-                                    );
-                                }
-                                ui.add_space(28.0);
+        if self.phone_login_stage == Some(PhoneLoginStage::NeedsKeys) {
+            self.api_keys_screen(ui);
+            return;
+        }
+        let language = self.language.clone();
+        let text = |source: &str| settings_text(source, &language);
+        let idle = !self.login_request_pending;
+        let mut submit = false;
+        let mut open_qr = false;
+        let border = crate::theme::current(ui.ctx()).colors.border;
+        login_page(ui, "phone", |ui| {
+            crate::appearance::app_icon(ui, 112.0);
+            ui.add_space(12.0);
+            login_title(ui, "Rustgram", &text("Confirm your country and enter your phone number."));
 
-                                ui.with_layout(
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new("Country")
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        let country = crate::countries::by_iso(
-                                            &self.phone_country_iso,
-                                        )
-                                        .or_else(|| crate::countries::by_iso("US"));
-                                        let selected_country = country.map_or_else(
-                                            || "Choose a country".to_owned(),
-                                            |country| {
-                                                format!(
-                                                    "{}  {}  (+{})",
-                                                    country.iso,
-                                                    country.name,
-                                                    country.dial
-                                                )
-                                            },
-                                        );
-                                        let mut picked_country = None;
-                                        egui::ComboBox::from_id_salt("phone-login-country")
-                                            .selected_text(selected_country)
-                                            .width(ui.available_width())
-                                            .show_ui(ui, |ui| {
-                                                ui.add_sized(
-                                                    vec2(ui.available_width(), 34.0),
-                                                    egui::TextEdit::singleline(
-                                                        &mut self.phone_country_search,
-                                                    ).align(Align2::LEFT_CENTER)
-                                                    .hint_text("Search countries"),
-                                                );
-                                                let countries = crate::countries::search(
-                                                    &self.phone_country_search,
-                                                    |country| country.name.to_owned(),
-                                                );
-                                                egui::ScrollArea::vertical()
-                                                    .max_height(220.0)
-                                                    .show(ui, |ui| {
-                                                        for country in countries {
-                                                            let label = format!(
-                                                                "{}  {}  (+{})",
-                                                                country.iso,
-                                                                country.name,
-                                                                country.dial
-                                                            );
-                                                            if ui
-                                                                .selectable_label(
-                                                                    self.phone_country_iso
-                                                                        == country.iso,
-                                                                    label,
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                picked_country =
-                                                                    Some(country.iso.to_owned());
-                                                                ui.close();
-                                                            }
-                                                        }
-                                                    });
-                                            });
-                                        if let Some(iso) = picked_country {
-                                            self.phone_country_iso = iso;
-                                            self.phone_country_search.clear();
-                                            if let Some(country) = crate::countries::by_iso(
-                                                &self.phone_country_iso,
-                                            ) {
-                                                self.phone_number = crate::countries::format(
-                                                    country,
-                                                    &crate::countries::digits(&self.phone_number),
-                                                );
-                                            }
-                                            self.phone_error = None;
-                                        }
-
-                                        ui.add_space(16.0);
-                                        ui.label(
-                                            egui::RichText::new("Phone number")
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        let country = crate::countries::by_iso(
-                                            &self.phone_country_iso,
-                                        )
-                                        .or_else(|| crate::countries::by_iso("US"));
-                                        let phone_edit = ui.add_sized(
-                                            vec2(ui.available_width(), 46.0),
-                                            egui::TextEdit::singleline(&mut self.phone_number).align(Align2::LEFT_CENTER)
-                                                .hint_text("Phone number")
-                                                .font(FontId::proportional(18.0)),
-                                        );
-                                        if phone_edit.changed() {
-                                            if self.phone_number.trim_start().starts_with('+') {
-                                                if let Some((country, rest)) =
-                                                    crate::countries::split(&self.phone_number)
-                                                {
-                                                    self.phone_country_iso =
-                                                        country.iso.to_owned();
-                                                    self.phone_number =
-                                                        crate::countries::format(country, &rest);
-                                                } else {
-                                                    self.phone_number = format!(
-                                                        "+{}",
-                                                        crate::countries::digits(
-                                                            &self.phone_number
-                                                        )
-                                                    );
-                                                }
-                                            } else if let Some(country) = country {
-                                                self.phone_number = crate::countries::format(
-                                                    country,
-                                                    &crate::countries::digits(&self.phone_number),
-                                                );
-                                            } else {
-                                                self.phone_number = crate::countries::digits(
-                                                    &self.phone_number,
-                                                );
-                                            }
-                                            self.phone_error = None;
-                                        }
-
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "We’ll send a login code to this number.",
-                                            )
-                                            .small()
-                                            .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        if let Some(error) = &self.phone_error {
-                                            ui.add_space(8.0);
-                                            ui.colored_label(theme.colors.attention_button_fg, error);
-                                        }
-                                        if self.login_request_pending {
-                                            ui.add_space(12.0);
-                                            ui.horizontal(|ui| {
-                                                ui.spinner();
-                                                ui.label("Requesting login code…");
-                                            });
-                                        }
-                                        ui.add_space(22.0);
-                                        let can_request = !self.phone_login_fixture
-                                            && self.phone_login_stage
-                                                == Some(PhoneLoginStage::EnterPhone)
-                                            && !self.login_request_pending
-                                            && !self.phone_number.is_empty();
-                                        let next = ui.add_enabled(
-                                            can_request,
-                                            egui::Button::new("Next")
-                                                .fill(theme.colors.active_button_bg)
-                                                .min_size(vec2(ui.available_width(), 46.0)),
-                                        );
-                                        if next.clicked() {
-                                            self.request_phone_code();
-                                        }
-                                        ui.add_space(10.0);
-                                        ui.label(
-                                            egui::RichText::new("or")
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        ui.add_space(6.0);
-                                        let can_start_qr = !self.phone_login_fixture
-                                            && !self.login_request_pending
-                                            && self.phone_login_stage
-                                                == Some(PhoneLoginStage::EnterPhone);
-                                        let qr = ui.add_enabled(
-                                            can_start_qr,
-                                            egui::Button::new("Sign in with QR code")
-                                                .min_size(vec2(ui.available_width(), 40.0)),
-                                        );
-                                        if qr.clicked() {
-                                            self.open_qr_login();
-                                        }
-                                        if self.phone_login_fixture {
-                                            ui.add_space(12.0);
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "This preview is inert. No login request will be sent.",
-                                                )
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                            );
-                                        }
-                                    },
-                                );
-                            });
+            let selected = crate::countries::by_iso(&self.phone_country_iso)
+                .map_or_else(|| text("Choose a country"), |c| format!("{}  +{}", c.name, c.dial));
+            let mut picked = None;
+            let list_id = egui::Id::unique("login-country-list-open");
+            let was_open = ui.data(|data| data.get_temp::<bool>(list_id)).unwrap_or(false);
+            let mut open = false;
+            ui.add_enabled_ui(idle, |ui| {
+                ui.spacing_mut().button_padding.x = 14.0;
+                ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.5, border);
+                egui::ComboBox::from_id_salt("phone-login-country")
+                    .selected_text(egui::RichText::new(selected).size(16.0))
+                    .width(ui.available_width())
+                    // The search field is inside: a click on it must not close the list.
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show_ui(ui, |ui| {
+                        ui.spacing_mut().interact_size.y = 32.0;
+                        let search = ui.add(
+                            egui::TextEdit::singleline(&mut self.phone_country_search)
+                                .desired_width(ui.available_width())
+                                .hint_text(text("Search countries")),
+                        );
+                        open = true;
+                        if !was_open {
+                            search.request_focus();
+                        }
+                        ui.add_space(4.0);
+                        let found = crate::countries::search(&self.phone_country_search, |country| {
+                            country.name.to_owned()
                         });
-                });
+                        if login_entered(ui, &search) {
+                            picked = found.first().map(|country| country.iso);
+                        }
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            for country in found {
+                                let label = format!("{}  +{}", country.name, country.dial);
+                                let current = self.phone_country_iso == country.iso;
+                                if ui.selectable_label(current, label).clicked() {
+                                    picked = Some(country.iso);
+                                }
+                            }
+                        });
+                        if picked.is_some() {
+                            ui.close();
+                        }
+                    });
             });
+            ui.data_mut(|data| data.insert_temp(list_id, open));
+            if let Some(iso) = picked {
+                self.phone_country_iso = iso.to_owned();
+                self.phone_country_search.clear();
+                let digits = crate::countries::digits(&self.phone_number);
+                self.phone_number = mask_phone(&digits, 0, &mut self.phone_country_iso).0;
+                self.phone_error = None;
+            }
+
+            ui.add_space(12.0);
+            let hint = text("Phone number");
+            let mut output = login_field(
+                ui,
+                idle,
+                egui::TextEdit::singleline(&mut self.phone_number)
+                    .id(egui::Id::unique("rustgram-login-phone"))
+                    .hint_text(hint),
+            );
+            let response = output.response.response.clone();
+            if response.changed() {
+                let caret = output
+                    .cursor_range
+                    .map_or(usize::MAX, |range| range.primary.index.into());
+                let (masked, caret) =
+                    mask_phone(&self.phone_number, caret, &mut self.phone_country_iso);
+                self.phone_number = masked;
+                output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(caret),
+                )));
+                output.state.store(ui.ctx(), response.id);
+                self.phone_error = None;
+            }
+            submit = login_entered(ui, &response);
+            login_error(ui, self.phone_error.as_deref(), &language);
+            submit |= login_primary(ui, !self.phone_number.is_empty(), !idle, &text("Next"));
+            open_qr = login_secondary(ui, idle, &text("Sign in with QR code"));
+        });
+        if submit {
+            self.request_phone_code();
+        } else if open_qr {
+            self.open_qr_login();
+        }
+    }
+
+    fn api_keys_screen(&mut self, ui: &mut Ui) {
+        let language = self.language.clone();
+        let text = |source: &str| settings_text(source, &language);
+        let idle = !self.login_request_pending;
+        let mut submit = false;
+        login_page(ui, "keys", |ui| {
+            crate::appearance::app_icon(ui, 112.0);
+            ui.add_space(12.0);
+            login_title(ui, "Rustgram", &text("Configure your Telegram API keys on this device."));
+            ui.hyperlink_to(text("Get keys from my.telegram.org"), "https://my.telegram.org/apps");
+            ui.add_space(12.0);
+            login_field(
+                ui,
+                idle,
+                egui::TextEdit::singleline(&mut self.api_id_input).hint_text("API ID").char_limit(10),
+            );
+            ui.add_space(12.0);
+            let hash = login_field(
+                ui,
+                idle,
+                egui::TextEdit::singleline(&mut self.api_hash_input)
+                    .hint_text("API hash")
+                    .password(true)
+                    .char_limit(32),
+            );
+            submit = login_entered(ui, &hash.response.response);
+            login_error(ui, self.phone_error.as_deref(), &language);
+            submit |= login_primary(ui, true, !idle, &text("Save and continue"));
+        });
+        if !submit || !idle {
+            return;
+        }
+        let id = self.api_id_input.trim().parse::<i32>().unwrap_or_default();
+        if id <= 0
+            || self.api_hash_input.len() != 32
+            || !self.api_hash_input.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            self.phone_error =
+                Some("Enter a positive API ID and a 32-digit hexadecimal hash.".into());
+        } else {
+            let hash = PasscodeSecret(std::mem::take(&mut self.api_hash_input));
+            self.login_request_pending = self.request.send(Request::SaveApiKeys(id, hash)).is_ok();
+            self.phone_error = (!self.login_request_pending)
+                .then(|| "The sign-in service is unavailable.".into());
+        }
     }
 
     fn qr_login_screen(&mut self, ui: &mut Ui) {
+        const SIDE: f32 = 220.0;
+        let language = self.language.clone();
+        let text = |source: &str| settings_text(source, &language);
         let theme = crate::theme::current(ui.ctx());
-        let available = ui.available_size();
-        let card_width = available.x.min(480.0).max(320.0);
-        let top_space = ((available.y - 700.0) * 0.5).max(12.0);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        let remaining = self.qr_login_expires.map(|expires| expires - now);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme.colors.window_bg))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(top_space);
-                    egui::Frame::new()
-                        .fill(theme.colors.filter_input_inactive_bg)
-                        .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                        .corner_radius(18)
-                        .inner_margin(egui::Margin::same(20))
-                        .show(ui, |ui| {
-                            ui.set_width(card_width - 52.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("▦")
-                                        .size(38.0)
-                                        .color(theme.colors.window_active_text_fg),
-                                );
-                                ui.add_space(5.0);
-                                ui.heading("Sign in with QR code");
-                                ui.add_space(5.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Scan with Telegram on your phone",
-                                    )
-                                    .color(theme.colors.dialogs_text_fg),
-                                );
-                                if self.phone_login_fixture {
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        egui::RichText::new("PREVIEW · SYNTHETIC SAMPLE ONLY")
-                                            .small()
-                                            .strong()
-                                            .color(theme.colors.window_active_text_fg),
-                                    );
-                                }
-
-                                ui.add_space(10.0);
-                                if self.phone_login_fixture {
-                                    draw_qr_placeholder(ui, 168.0);
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new("NONFUNCTIONAL QR PLACEHOLDER")
-                                            .small()
-                                            .strong()
-                                            .color(theme.colors.attention_button_fg),
-                                    );
-                                } else if remaining.is_some_and(|seconds| seconds > 0)
-                                    && let Some(path) = &self.qr_login_path
-                                {
-                                    draw_qr_path(ui, 168.0, path, self.qr_login_size);
-                                } else {
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        egui::RichText::new(if self.login_request_pending {
-                                            "Creating a QR code…"
-                                        } else {
-                                            "Your QR code has expired."
-                                        })
-                                        .color(theme.colors.dialogs_text_fg),
-                                    );
-                                    ui.add_space(12.0);
-                                }
-
-                                ui.add_space(6.0);
-                                if let Some(error) = &self.qr_login_error {
-                                    ui.colored_label(theme.colors.attention_button_fg, error);
-                                } else if self.phone_login_fixture {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "This preview is inert. No QR token or login request was created.",
-                                        )
-                                        .small()
-                                        .color(theme.colors.dialogs_text_fg),
-                                    );
-                                } else if let Some(seconds) = remaining {
-                                    if seconds > 0 {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "QR code expires in {seconds} seconds"
-                                            ))
-                                            .small()
-                                            .color(theme.colors.dialogs_text_fg),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            egui::RichText::new("QR code expired")
-                                                .small()
-                                                .color(theme.colors.attention_button_fg),
-                                        );
-                                    }
-                                } else if self.login_request_pending {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label("Requesting a QR code…");
-                                    });
-                                }
-
-                                ui.add_space(10.0);
-                                let refresh = ui.add_enabled(
-                                    !self.phone_login_fixture && !self.login_request_pending,
-                                    egui::Button::new(if remaining.is_some_and(|s| s <= 0) {
-                                        "Get a new QR code"
-                                    } else {
-                                        "Refresh QR code"
-                                    })
-                                    .fill(theme.colors.active_button_bg)
-                                    .min_size(vec2(ui.available_width(), 44.0)),
-                                );
-                                if refresh.clicked() {
-                                    self.request_qr_login();
-                                }
-                                ui.add_space(6.0);
-                                let back = ui.add_enabled(
-                                    self.phone_login_fixture || !self.login_request_pending,
-                                    egui::Button::new("Use phone number")
-                                        .min_size(vec2(ui.available_width(), 40.0)),
-                                );
-                                if back.clicked() {
-                                    self.return_to_phone_from_qr();
-                                }
-                            });
-                        });
-                });
-            });
+        // The code renews itself on every poll; it only runs out when that fails.
+        let valid = self.qr_login_expires.is_some_and(|expires| expires > now);
+        let mut retry = false;
+        let mut back = false;
+        login_page(ui, "qr", |ui| {
+            if self.phone_login_fixture {
+                draw_qr_placeholder(ui, SIDE);
+            } else if valid && let Some(path) = &self.qr_login_path {
+                draw_qr_path(ui, SIDE, path, self.qr_login_size);
+            } else {
+                let (rect, _) = ui.allocate_exact_size(vec2(SIDE, SIDE), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 12.0, theme.colors.filter_input_inactive_bg);
+                if self.login_request_pending {
+                    ui.put(rect, egui::Spinner::new().size(32.0));
+                }
+            }
+            ui.add_space(20.0);
+            login_title(
+                ui,
+                &text("Sign in with QR code"),
+                &text("On your phone, open Telegram, go to Settings > Devices > Link Desktop Device and scan this code."),
+            );
+            if let Some(error) = self.qr_login_error.as_deref() {
+                login_error(ui, Some(error), &language);
+                retry = login_primary(ui, true, self.login_request_pending, &text("Try again"));
+            }
+            back = login_secondary(ui, true, &text("Use phone number"));
+        });
+        if back {
+            self.return_to_phone_from_qr();
+        } else if retry {
+            self.request_qr_login();
+        }
     }
 
     fn login_code_screen(&mut self, ui: &mut Ui) {
-        let theme = crate::theme::current(ui.ctx());
-        let available = ui.available_size();
-        let card_width = available.x.min(440.0).max(300.0);
-        let top_space = ((available.y - 500.0) * 0.5).max(20.0);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme.colors.window_bg))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(top_space);
-                    egui::Frame::new()
-                        .fill(theme.colors.filter_input_inactive_bg)
-                        .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                        .corner_radius(18)
-                        .inner_margin(egui::Margin::same(30))
-                        .show(ui, |ui| {
-                            ui.set_width(card_width - 60.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("✉")
-                                        .size(38.0)
-                                        .color(theme.colors.window_active_text_fg),
-                                );
-                                ui.add_space(8.0);
-                                ui.heading("Enter login code");
-                                ui.add_space(6.0);
-                                let sent_to = self.phone_sent.as_ref().map_or_else(
-                                    || "Enter the code sent to your phone.".to_owned(),
-                                    |(phone, via)| {
-                                        format!("We sent a code to {phone} via {via}.")
-                                    },
-                                );
-                                ui.label(
-                                    egui::RichText::new(sent_to)
-                                        .color(theme.colors.dialogs_text_fg),
-                                );
-                                if self.phone_login_fixture {
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        egui::RichText::new("PREVIEW · SYNTHETIC SAMPLE ONLY")
-                                            .small()
-                                            .strong()
-                                            .color(theme.colors.window_active_text_fg),
-                                    );
-                                }
-                                ui.add_space(26.0);
-                                ui.with_layout(
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new("Login code")
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        let code_edit = ui.add_sized(
-                                            vec2(ui.available_width(), 46.0),
-                                            egui::TextEdit::singleline(&mut self.phone_code).align(Align2::LEFT_CENTER)
-                                                .hint_text("Code")
-                                                .char_limit(12)
-                                                .font(FontId::proportional(20.0)),
-                                        );
-                                        if code_edit.changed() {
-                                            self.phone_error = None;
-                                        }
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            egui::RichText::new("Check your Telegram messages.")
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        if let Some(error) = &self.phone_error {
-                                            ui.add_space(10.0);
-                                            ui.colored_label(theme.colors.attention_button_fg, error);
-                                        }
-                                        if self.login_request_pending {
-                                            ui.add_space(12.0);
-                                            ui.horizontal(|ui| {
-                                                ui.spinner();
-                                                ui.label("Checking code…");
-                                            });
-                                        }
-                                        ui.add_space(22.0);
-                                        let can_submit = !self.phone_login_fixture
-                                            && !self.login_request_pending;
-                                        let submit = ui.add_enabled(
-                                            can_submit,
-                                            egui::Button::new("Continue")
-                                                .fill(theme.colors.active_button_bg)
-                                                .min_size(vec2(ui.available_width(), 46.0)),
-                                        );
-                                        if submit.clicked() {
-                                            self.submit_login_code();
-                                        }
-                                        ui.add_space(8.0);
-                                        let back = ui.add_enabled(
-                                            !self.phone_login_fixture
-                                                && !self.login_request_pending,
-                                            egui::Button::new("Change phone number")
-                                                .min_size(vec2(ui.available_width(), 40.0)),
-                                        );
-                                        if back.clicked() {
-                                            self.return_to_phone_entry();
-                                        }
-                                        if self.phone_login_fixture {
-                                            ui.add_space(12.0);
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "This preview is inert. No code will be submitted.",
-                                                )
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                            );
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                });
+        let language = self.language.clone();
+        let text = |source: &str| settings_text(source, &language);
+        let idle = !self.login_request_pending;
+        let mut submit = false;
+        let mut back = false;
+        login_page(ui, "code", |ui| {
+            login_icon(ui, Some(Icon::Unread));
+            let (phone, via) = self.phone_sent.clone().unwrap_or_default();
+            let sent = text(match via.as_str() {
+                "app" => "We sent the code to the Telegram app on your other device.",
+                "sms" | "sms_word" | "sms_phrase" | "firebase" => "We sent the code by SMS.",
+                "call" | "flash_call" | "missed_call" => "You will get the code in a phone call.",
+                "email" => "We sent the code to your email.",
+                "fragment" => "We sent the code to Fragment.",
+                _ => "Enter the code Telegram sent you.",
             });
+            let title = if phone.is_empty() { text("Login code") } else { phone };
+            login_title(ui, &title, &sent);
+            let hint = text("Login code");
+            let field = login_field(
+                ui,
+                idle,
+                egui::TextEdit::singleline(&mut self.phone_code)
+                    .id(egui::Id::unique("rustgram-login-code"))
+                    .hint_text(hint)
+                    .char_limit(12),
+            )
+            .response
+            .response;
+            if field.changed() {
+                self.phone_error = None;
+            }
+            submit = login_entered(ui, &field);
+            login_error(ui, self.phone_error.as_deref(), &language);
+            submit |= login_primary(ui, true, !idle, &text("Continue"));
+            back = login_secondary(ui, idle, &text("Change phone number"));
+        });
+        if submit {
+            self.submit_login_code();
+        } else if back {
+            self.return_to_phone_entry();
+        }
     }
 
     fn login_password_screen(&mut self, ui: &mut Ui) {
-        let theme = crate::theme::current(ui.ctx());
-        let available = ui.available_size();
-        let card_width = available.x.min(440.0).max(300.0);
-        let top_space = ((available.y - 500.0) * 0.5).max(20.0);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme.colors.window_bg))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(top_space);
-                    egui::Frame::new()
-                        .fill(theme.colors.filter_input_inactive_bg)
-                        .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                        .corner_radius(18)
-                        .inner_margin(egui::Margin::same(30))
-                        .show(ui, |ui| {
-                            ui.set_width(card_width - 60.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("🔒")
-                                        .size(38.0)
-                                        .color(theme.colors.window_active_text_fg),
-                                );
-                                ui.add_space(8.0);
-                                ui.heading("Two-Step Verification");
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new("Enter your cloud password")
-                                        .color(theme.colors.dialogs_text_fg),
-                                );
-                                if self.phone_login_fixture {
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        egui::RichText::new("PREVIEW · SYNTHETIC SAMPLE ONLY")
-                                            .small()
-                                            .strong()
-                                            .color(theme.colors.window_active_text_fg),
-                                    );
-                                }
-                                ui.add_space(26.0);
-                                ui.with_layout(
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        if let Some(hint) = &self.phone_password_hint {
-                                            ui.label(
-                                                egui::RichText::new(format!("Hint: {hint}"))
-                                                    .small()
-                                                    .color(theme.colors.dialogs_text_fg),
-                                            );
-                                            ui.add_space(10.0);
-                                        }
-                                        ui.label(
-                                            egui::RichText::new("Password")
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        let password_edit = ui.add_sized(
-                                            vec2(ui.available_width(), 46.0),
-                                            egui::TextEdit::singleline(&mut self.phone_password).align(Align2::LEFT_CENTER)
-                                                .hint_text("Cloud password")
-                                                .password(true)
-                                                .font(FontId::proportional(18.0)),
-                                        );
-                                        if password_edit.changed() {
-                                            self.phone_error = None;
-                                        }
-                                        if let Some(error) = &self.phone_error {
-                                            ui.add_space(10.0);
-                                            ui.colored_label(theme.colors.attention_button_fg, error);
-                                        }
-                                        if self.login_request_pending {
-                                            ui.add_space(12.0);
-                                            ui.horizontal(|ui| {
-                                                ui.spinner();
-                                                ui.label("Checking password…");
-                                            });
-                                        }
-                                        ui.add_space(22.0);
-                                        let can_submit = !self.phone_login_fixture
-                                            && !self.login_request_pending;
-                                        let submit = ui.add_enabled(
-                                            can_submit,
-                                            egui::Button::new("Continue")
-                                                .fill(theme.colors.active_button_bg)
-                                                .min_size(vec2(ui.available_width(), 46.0)),
-                                        );
-                                        if submit.clicked() {
-                                            self.submit_login_password();
-                                        }
-                                        ui.add_space(8.0);
-                                        let back = ui.add_enabled(
-                                            !self.phone_login_fixture
-                                                && !self.login_request_pending,
-                                            egui::Button::new("Return to phone entry")
-                                                .min_size(vec2(ui.available_width(), 40.0)),
-                                        );
-                                        if back.clicked() {
-                                            self.return_to_phone_entry();
-                                        }
-                                        if self.phone_login_fixture {
-                                            ui.add_space(12.0);
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "This preview is inert. No password will be submitted.",
-                                                )
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                            );
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                });
-            });
+        let language = self.language.clone();
+        let text = |source: &str| settings_text(source, &language);
+        let idle = !self.login_request_pending;
+        let mut submit = false;
+        let mut back = false;
+        login_page(ui, "password", |ui| {
+            login_icon(ui, None);
+            login_title(
+                ui,
+                &text("Two-Step Verification"),
+                &text("Your account is protected with an additional password."),
+            );
+            let hint = match self.phone_password_hint.as_deref() {
+                Some(hint) if !hint.is_empty() => format!("{} ({hint})", text("Password")),
+                _ => text("Password"),
+            };
+            let field = login_field(
+                ui,
+                idle,
+                egui::TextEdit::singleline(&mut self.phone_password)
+                    .id(egui::Id::unique("rustgram-login-password"))
+                    .hint_text(hint)
+                    .password(true),
+            )
+            .response
+            .response;
+            if field.changed() {
+                self.phone_error = None;
+            }
+            submit = login_entered(ui, &field);
+            login_error(ui, self.phone_error.as_deref(), &language);
+            submit |= login_primary(ui, true, !idle, &text("Continue"));
+            back = login_secondary(ui, idle, &text("Change phone number"));
+        });
+        if submit {
+            self.submit_login_password();
+        } else if back {
+            self.return_to_phone_entry();
+        }
     }
 
     fn passcode_settings_controls(
@@ -60244,5 +60094,108 @@ mod side_panel_slide_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    /// Types into a real text field with the login screen's masking.
+    fn typed(iso: &str, events: Vec<egui::Event>) -> (String, String) {
+        let ctx = egui::Context::default();
+        let (mut text, mut iso) = (String::new(), iso.to_owned());
+        let frames = [vec![], vec![]].into_iter().chain(events.into_iter().map(|event| vec![event]));
+        for events in frames {
+            let input = egui::RawInput { events, focused: true, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                let mut output = egui::TextEdit::singleline(&mut text).id(egui::Id::unique("phone")).show(ui);
+                let response = output.response.response.clone();
+                response.request_focus();
+                if response.changed() {
+                    let caret = output.cursor_range.unwrap().primary.index.into();
+                    let (masked, caret) = mask_phone(&text, caret, &mut iso);
+                    text = masked;
+                    output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
+                    output.state.store(ui.ctx(), response.id);
+                }
+            });
+            output.textures_delta.clear();
+        }
+        (text, iso)
+    }
+
+    fn keys(text: &str) -> Vec<egui::Event> {
+        text.chars().map(|c| egui::Event::Text(c.to_string())).collect()
+    }
+
+    #[test]
+    fn typed_phone_digits_keep_their_order() {
+        assert_eq!(typed("BR", keys("11987654321")).0, "11 98765 4321");
+        assert_eq!(typed("US", keys("2025550147")).0, "202 555 0147");
+        assert_eq!(typed("US", keys("+5511987654321")), ("11 98765 4321".into(), "BR".into()));
+        assert_eq!(typed("US", vec![egui::Event::Paste("+55 (11) 98765-4321".into())]), ("11 98765 4321".into(), "BR".into()));
+        let mut events = keys("119");
+        for _ in 0..3 {
+            events.push(egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        }
+        assert_eq!(typed("BR", events).0, "", "the mask's space costs no extra key");
+    }
+
+    /// A new profile's worker against Telegram: the QR code arrives, no
+    /// reconnect throws the screen back, and the phone step gets an answer
+    /// (to an invalid number: no code is sent to anyone).
+    #[test]
+    #[ignore = "needs network access to Telegram"]
+    fn a_new_profile_reaches_the_qr_code_and_the_phone_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+            media: dir.path().join("media"),
+        };
+        let (requests, incoming) = mpsc::channel();
+        let (outgoing, updates) = mpsc::channel();
+        let (_pages, page_receiver) = page_request_channel();
+        std::thread::spawn(move || {
+            online_worker(Ok(profile), egui::Context::default(), incoming, outgoing, NotificationPreferences::default(), page_receiver);
+        });
+        let next = |seconds| {
+            let end = Instant::now() + Duration::from_secs(seconds);
+            while let Ok(update) = updates.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                match update {
+                    Update::PhoneRequired => return "phone".to_owned(),
+                    Update::QrReady { path, size, .. } if !path.is_empty() && size > 0 => return "qr".to_owned(),
+                    Update::QrLoginError(error) | Update::Connected(Err(error)) => return error,
+                    Update::LoginError { message, .. } => return message,
+                    _ => {}
+                }
+            }
+            "nothing".to_owned()
+        };
+        requests.send(Request::Dialogs).unwrap();
+        assert_eq!(next(20), "phone");
+        requests.send(Request::QrLogin).unwrap();
+        assert_eq!(next(20), "qr");
+        assert_eq!(next(RECONNECT_DELAY.as_secs() + 3), "nothing");
+        requests.send(Request::BackToPhone(PhoneLoginStage::EnterPhone)).unwrap();
+        assert_eq!(next(20), "phone");
+        requests.send(Request::RequestCode("+5500000".into())).unwrap();
+        assert_eq!(next(20), "Enter a valid phone number.");
+    }
+
+    #[test]
+    fn sign_in_requests_are_served_while_reconnecting() {
+        let (sender, requests) = mpsc::channel();
+        let mut deferred = VecDeque::new();
+        let mut retry_at = Some(Instant::now() + Duration::from_secs(60));
+        sender.send(Request::QrLogin).unwrap();
+        assert!(matches!(next_request(&requests, &mut deferred, false, &mut retry_at), Some(Request::QrLogin)));
+        retry_at = Some(Instant::now());
+        assert!(matches!(next_request(&requests, &mut deferred, false, &mut retry_at), Some(Request::Dialogs)));
+        deferred.push_back(Request::CacheSize);
+        sender.send(Request::QrLogin).unwrap();
+        assert!(matches!(next_request(&requests, &mut deferred, true, &mut retry_at), Some(Request::CacheSize)));
+        assert!(retry_at.is_none() && deferred.is_empty());
     }
 }
