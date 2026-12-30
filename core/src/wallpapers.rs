@@ -28,7 +28,8 @@ pub struct Wallpaper {
 }
 
 /// What Telegram keeps for one chat, per palette.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChatBackground {
     /// The chat theme's emoji.
     pub theme: Option<String>,
@@ -174,8 +175,20 @@ async fn document(tg: &Telegram, paper: &Wallpaper) -> Result<tl::types::Documen
 /// Downloads the background's file, unless it is already in the cache.
 pub async fn download(tg: &Telegram, paper: &Wallpaper) -> Result<(), UiError> {
     let Some(path) = paper.file(&tg.cache_dir).filter(|path| !path.is_file()) else { return Ok(()) };
-    // Asked again each time: the file reference of a saved one has expired.
-    let document = document(tg, paper).await?;
+    let started = std::time::Instant::now();
+    let mut result = Err(UiError::new("MEDIA_EMPTY", "the background is not available"));
+    if let Some(document) = paper.document.clone() {
+        result = download_document(tg, document, &path).await;
+    }
+    // One from the preferences has no document, and an old one has expired.
+    if result.is_err() {
+        result = download_document(tg, document(tg, paper).await?, &path).await;
+    }
+    crate::timing::mark("background: file", started);
+    result
+}
+
+async fn download_document(tg: &Telegram, document: tl::types::Document, path: &Path) -> Result<(), UiError> {
     let source = ImageSource {
         location: tl::types::InputDocumentFileLocation {
             id: document.id,
@@ -189,7 +202,7 @@ pub async fn download(tg: &Telegram, paper: &Wallpaper) -> Result<(), UiError> {
         ext: "",
     };
     let _permit = tg.downloads.acquire().await.map_err(UiError::internal)?;
-    crate::media::fetch(&tg.handles().await?.client, &source, &path).await
+    crate::media::fetch(&tg.handles().await?.client, &source, path).await
 }
 
 /// The gallery picture of a background: `None` for plain colors.

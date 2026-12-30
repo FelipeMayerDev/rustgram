@@ -41,10 +41,10 @@ pub struct Backgrounds {
 }
 
 impl Backgrounds {
-    pub fn new(chosen: Option<Wallpaper>) -> Self {
+    pub fn new(chosen: Option<Wallpaper>, chats: HashMap<i64, ChatBackground>) -> Self {
         Self {
             chosen,
-            chats: HashMap::new(),
+            chats,
             asked: HashSet::new(),
             gallery: Vec::new(),
             gallery_asked: false,
@@ -58,7 +58,7 @@ impl Backgrounds {
 
     /// Another account: only this device's choice stays.
     pub fn forget_account(&mut self) {
-        *self = Self::new(self.chosen.take());
+        *self = Self::new(self.chosen.take(), HashMap::new());
     }
 
     fn of_chat(&self, peer: Option<i64>, night: bool) -> Option<&Wallpaper> {
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn the_chat_wins_over_the_general_choice_until_another_account() {
-        let mut backgrounds = Backgrounds::new(Some(paper(r#"{"id":1}"#)));
+        let mut backgrounds = Backgrounds::new(Some(paper(r#"{"id":1}"#)), HashMap::new());
         let of_chat = ChatBackground { theme: None, light: None, dark: Some(paper(r#"{"id":2}"#)) };
         backgrounds.chats.insert(7, of_chat);
         let id = |b: &Backgrounds, peer, night| b.wanted(peer, night).map(|paper| paper.id);

@@ -278,6 +278,8 @@ pub struct Preferences {
     pub wallpaper_index: u8,
     /// Background from Telegram's gallery, over the built-in ones.
     pub telegram_wallpaper: Option<rustgram_core::wallpapers::Wallpaper>,
+    /// Last background Telegram gave for each chat that has one.
+    pub chat_backgrounds: std::collections::HashMap<i64, rustgram_core::wallpapers::ChatBackground>,
     /// True while the night palette is active; false selects the light theme.
     /// Defaults to night so pre-light-theme preferences stay dark.
     #[serde(default = "default_night_mode")]
@@ -377,6 +379,7 @@ impl Default for Preferences {
             wallpaper_pattern: true,
             wallpaper_index: 0,
             telegram_wallpaper: None,
+            chat_backgrounds: Default::default(),
             night_mode: true,
             follow_omarchy: false,
             high_contrast: false,

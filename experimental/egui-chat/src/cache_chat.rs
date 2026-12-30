@@ -9270,10 +9270,14 @@ fn online_worker(
                 }
             }
             Request::FetchTelegramThemes { sequence } => {
-                let result = runtime
-                    .block_on(rustgram_core::themes::telegram_themes(&telegram))
-                    .map_err(live_error);
-                sink.publish(Update::TelegramThemes { sequence, result });
+                // Never waited for here: pictures and clips queue behind this.
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let started = Instant::now();
+                    let result = rustgram_core::themes::telegram_themes(&telegram).await.map_err(live_error);
+                    rustgram_core::timing::mark("themes: catalog", started);
+                    sink.publish(Update::TelegramThemes { sequence, result });
+                });
             }
             Request::SetTelegramChatTheme { peer, emoticon } => {
                 let result = runtime.block_on(rustgram_core::themes::apply_shared_chat_theme(
@@ -9286,7 +9290,9 @@ fn online_worker(
             Request::ChatBackground(peer) => {
                 let (sink, telegram) = (sink.clone(), telegram.clone());
                 runtime.spawn(async move {
+                    let started = Instant::now();
                     let result = rustgram_core::wallpapers::chat_background(&telegram, peer).await;
+                    rustgram_core::timing::mark("background: of the chat", started);
                     sink.publish(Update::ChatBackground(peer, result.map_err(live_error)));
                 });
             }
@@ -9323,14 +9329,17 @@ fn online_worker(
                 });
             }
             Request::FetchStories => {
-                let result = runtime.block_on(actions::stories_bar(&telegram));
-                sink.publish(Update::StoriesBar(result.map_err(live_error)));
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::stories_bar(&telegram).await;
+                    sink.publish(Update::StoriesBar(result.map_err(live_error)));
+                });
             }
             Request::FetchStoryItems { peer, id } => {
-                let result = runtime.block_on(actions::stories_items(&telegram, peer, &[id]));
-                sink.publish(Update::StoryItems {
-                    peer,
-                    entries: result.map_err(live_error),
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::stories_items(&telegram, peer, &[id]).await;
+                    sink.publish(Update::StoryItems { peer, entries: result.map_err(live_error) });
                 });
             }
             Request::StoryMedia { peer, story_id } => {
@@ -17608,7 +17617,7 @@ impl CacheChat {
             )),
             wallpaper_pattern: preferences.wallpaper_pattern,
             wallpaper_index: preferences.wallpaper_index,
-            backgrounds: crate::chat_background::Backgrounds::new(preferences.telegram_wallpaper.clone()),
+            backgrounds: crate::chat_background::Backgrounds::new(preferences.telegram_wallpaper.clone(), preferences.chat_backgrounds.clone()),
             wallpaper_menu_open: false,
             save_now: false,
             live,
@@ -23051,7 +23060,12 @@ impl CacheChat {
                 Update::TelegramThemeApplied { result: Err(error), .. } => self.error = Some(error),
                 Update::ChatBackground(peer, Ok(background)) => {
                     let theme = background.theme.as_ref().map(|emoticon| format!("chat:{emoticon}"));
-                    self.backgrounds.chats.insert(peer, background);
+                    if background == Default::default() {
+                        self.save_now |= self.backgrounds.chats.remove(&peer).is_some();
+                    } else {
+                        self.backgrounds.chats.insert(peer, background);
+                        self.save_now = true;
+                    }
                     if self.chat_telegram_theme_ids.get(&peer) != theme.as_ref() {
                         match theme {
                             Some(theme) => {
@@ -48950,6 +48964,7 @@ impl eframe::App for CacheChat {
                 wallpaper_pattern: self.wallpaper_pattern,
                 wallpaper_index: self.wallpaper_index,
                 telegram_wallpaper: self.backgrounds.chosen.clone(),
+                chat_backgrounds: self.backgrounds.chats.clone(),
                 night_mode: self.night_mode,
                 follow_omarchy: self.follow_omarchy,
                 high_contrast: self.high_contrast,
@@ -53108,6 +53123,7 @@ mod tests {
         update_tx.send(Update::ChatBackground(7, Ok(background))).unwrap();
         app.receive(&ctx);
         assert_eq!(app.chat_telegram_theme_ids.get(&7).map(String::as_str), Some("chat:🌷"));
+        assert!(app.save_now, "remembered for the next start");
         app.sync_background(&ctx);
         app.sync_background(&ctx);
         let downloads = requests.try_iter().filter(|request| matches!(request, Request::BackgroundFile(_))).count();
