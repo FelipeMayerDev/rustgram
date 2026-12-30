@@ -45,7 +45,7 @@ RUN
 chmod +x "$app/AppRun"
 plugins=(app coreelements playback typefindfunctions autodetect alsa pulseaudio
   audioconvert audioparsers audioresample volume opus ogg isomp4 matroska
-  videoconvertscale videoparsersbad soundtouch vpx openh264 faad wavparse mpg123 gio)
+  videoconvertscale videoparsersbad soundtouch vpx aom openh264 faad wavparse mpg123 gio)
 for name in "${plugins[@]}"; do
   cp -L "/usr/lib/gstreamer-1.0/libgst$name.so" "$lib/gstreamer-1.0/"
 done
