@@ -657,6 +657,19 @@ pub fn v2_checkmark_points(right_center: Pos2, dx: f32) -> Vec<Pos2> {
     ]
 }
 
+/// Makes the window wait for the graphics card before it is shown. Without it
+/// Windows (seen with NVIDIA) shows frames still black or half drawn, which
+/// flickers whenever something moves. Goes over everything, so it runs last.
+pub fn finish_drawing(ctx: &egui::Context) {
+    use eframe::{egui_glow::CallbackFn, glow::HasContext};
+    let layer = egui::LayerId::new(egui::Order::Debug, egui::Id::unique("finish-drawing"));
+    ctx.layer_painter(layer).add(egui::PaintCallback {
+        rect: ctx.content_rect(),
+        // SAFETY: only waits; the painter holds the current context.
+        callback: std::sync::Arc::new(CallbackFn::new(|_, painter| unsafe { painter.gl().finish() })),
+    });
+}
+
 #[cfg(test)]
 #[test]
 fn v2_double_check_has_two_separate_checks() {
@@ -815,4 +828,25 @@ fn app_icon_texture(ctx: &eframe::egui::Context) -> TextureHandle {
         ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
         texture
     })
+}
+
+#[cfg(test)]
+mod finish_drawing_tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_comes_after_everything_drawn() {
+        let ctx = egui::Context::default();
+        ctx.on_end_pass("finish", std::sync::Arc::new(|ui| finish_drawing(ui.ctx())));
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label("a");
+                egui::Area::new(egui::Id::unique("top")).order(egui::Order::Tooltip).show(ui.ctx(), |ui| ui.label("b"));
+            });
+            output.textures_delta.clear();
+            let primitives = ctx.tessellate(output.shapes, 1.0);
+            let waits = primitives.iter().filter(|p| matches!(p.primitive, egui::epaint::Primitive::Callback(_))).count();
+            assert!(waits == 1 && matches!(primitives.last().unwrap().primitive, egui::epaint::Primitive::Callback(_)));
+        }
+    }
 }
