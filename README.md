@@ -38,7 +38,9 @@ For theme setup, see [Create a custom theme (Português)](THEME.md).
 
 Packaged egui builds open Visual V2 by default. See the [packaging guide](packaging/egui-release.md) for platform differences and Telegram link registration.
 
-**Updates are manual.** Download the new AppImage or Windows executable from
+**Updates.** The AppImage and the Windows executable look for a new release on
+GitHub and replace themselves when you accept it; ☰ → Sobre turns that off or
+looks right away. To update by hand, download
 [the latest release](https://github.com/FelipeMayerDev/rustgram/releases/latest)
 and verify it against `SHA256SUMS`. Quit Rustgram, including the tray icon,
 and replace the old file. On Linux, make the new AppImage executable.

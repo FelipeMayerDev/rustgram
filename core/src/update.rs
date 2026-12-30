@@ -1,5 +1,5 @@
 //! Update check: one request to GitHub's "latest release" (published, not
-//! drafts or pre-releases), and, when asked, the download of this system's
+//! drafts or pre-releases), or to its download page when the API refuses, and, when asked, the download of this system's
 //! installer, checked against the release's SHA256SUMS.
 //!
 //! Nothing else is sent: no telemetry, no identifiers, the User-Agent is
@@ -22,6 +22,9 @@ use crate::proxy::ProxyConfig;
 
 // The fork's releases until the repository itself is renamed.
 const LATEST: &str = "https://api.github.com/repos/FelipeMayerDev/rustgram/releases/latest";
+/// The same releases outside the API, which allows each public address only 60
+/// requests an hour; behind a provider's NAT many people share one.
+const RELEASES: &str = "https://github.com/FelipeMayerDev/rustgram/releases";
 const SUMS: [&str; 2] = ["SHA256SUMS", "SHA256SUMS.txt"];
 /// (prefix, suffix) of the AppImage `install_standalone` puts in place.
 const APPIMAGE: (&str, &str) = ("Rustgram-", "-x86_64.AppImage");
@@ -161,11 +164,46 @@ pub async fn check_standalone(proxy: &ProxyConfig, current: &str) -> Result<Opti
 }
 
 async fn check_for(proxy: &ProxyConfig, current: &str, platform: Option<(&str, &str)>) -> Result<Option<Release>, UiError> {
+    let release = match ask_api(proxy, platform).await {
+        Err(error) if matches!(error.code.as_str(), "UPDATE_LIMIT" | "UPDATE_FAILED") => {
+            tokio::time::timeout(TIMEOUT, ask_downloads(proxy, platform)).await.ok().flatten().ok_or(error)?
+        }
+        answer => answer?,
+    };
+    Ok(release.filter(|r| is_newer(&r.version, current)))
+}
+
+/// The latest release told by its sums file. It has no notes.
+async fn ask_downloads(proxy: &ProxyConfig, platform: Option<(&str, &str)>) -> Option<Option<Release>> {
+    let sums = get_small(proxy, &format!("{RELEASES}/latest/download/{}", SUMS[0])).await.ok()?;
+    let mut release = release_from_sums(&String::from_utf8_lossy(&sums), platform?)?;
+    let asset = release.asset.as_mut()?;
+    asset.size = open(proxy, &asset.url).await.ok()?.1?;
+    Some(Some(release))
+}
+
+/// The release whose sums file names this system's installer. The addresses
+/// carry the version, so a release published meanwhile does not mix in.
+fn release_from_sums(sums: &str, (prefix, suffix): (&str, &str)) -> Option<Release> {
+    let name = pick_asset(sums.lines().filter_map(|line| Some(line.split_whitespace().nth(1)?.trim_start_matches('*'))), prefix, suffix)?;
+    let (major, minor, patch) = parse_version(name.strip_prefix(prefix)?.strip_suffix(suffix)?)?;
+    let version = format!("{major}.{minor}.{patch}");
+    let files = format!("{RELEASES}/download/v{version}");
+    Some(Release {
+        page: format!("{RELEASES}/tag/v{version}"),
+        notes: String::new(),
+        asset: Some(Asset { name: name.to_owned(), url: format!("{files}/{name}"), size: 0 }),
+        sums: Some(format!("{files}/{}", SUMS[0])),
+        version,
+    })
+}
+
+async fn ask_api(proxy: &ProxyConfig, platform: Option<(&str, &str)>) -> Result<Option<Release>, UiError> {
     let body = tokio::time::timeout(TIMEOUT, get_small(proxy, LATEST))
         .await
         .map_err(|_| timed_out())??;
     let raw: RawRelease = serde_json::from_slice(&body).map_err(|e| UiError::new("UPDATE_FAILED", e.to_string()))?;
-    Ok(release_from(raw, platform).filter(|r| is_newer(&r.version, current)))
+    Ok(release_from(raw, platform))
 }
 
 /// Downloads the release's installer into `dir`, reporting bytes so far,
@@ -350,6 +388,7 @@ async fn open(proxy: &ProxyConfig, url: &str) -> Result<(Box<dyn Stream>, Option
                 url = field("location").ok_or_else(|| UiError::new("UPDATE_FAILED", "redirect without a location"))?;
             }
             404 => return Err(UiError::new("UPDATE_NONE", "no published release")),
+            code @ (403 | 429) => return Err(UiError::new("UPDATE_LIMIT", format!("GitHub answered HTTP {code}"))),
             code => return Err(UiError::new("UPDATE_FAILED", format!("GitHub answered HTTP {code}"))),
         }
     }
@@ -544,6 +583,17 @@ mod tests {
     }
 
     #[test]
+    fn the_sums_file_tells_the_release() {
+        let sums = format!("{0}  Rustgram-0.9.7-x86_64.AppImage\n{0} *Rustgram-0.9.7-windows-x64.exe\n{0}  LICENSES.txt\n", "a".repeat(64));
+        for (platform, name) in [(APPIMAGE, "Rustgram-0.9.7-x86_64.AppImage"), (WINDOWS_EXE, "Rustgram-0.9.7-windows-x64.exe")] {
+            let release = release_from_sums(&sums, platform).unwrap();
+            assert_eq!((release.version.as_str(), release.asset.unwrap().url), ("0.9.7", format!("{RELEASES}/download/v0.9.7/{name}")));
+        }
+        assert_eq!(release_from_sums(&sums, ("rustgram-windows-x64-", "-setup.exe")), None);
+        assert_eq!(release_from_sums(&sums.replace("0.9.7", "../1"), APPIMAGE), None);
+    }
+
+    #[test]
     fn urls() {
         assert_eq!(split_url("https://api.github.com/repos/a"), Some(("api.github.com".into(), "/repos/a".into())));
         assert_eq!(split_url("http://x/y"), None);
@@ -580,6 +630,21 @@ mod tests {
             assert_ne!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o100, 0);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Both ways to ask GitHub name the same files (needs the network).
+    #[tokio::test]
+    #[ignore]
+    async fn finds_the_release_without_the_api() {
+        let proxy = ProxyConfig::default();
+        for platform in [APPIMAGE, WINDOWS_EXE] {
+            let found = ask_downloads(&proxy, Some(platform)).await.flatten().expect("a release");
+            assert!(found.asset.as_ref().unwrap().size > 1_000_000, "{found:?}");
+            match ask_api(&proxy, Some(platform)).await {
+                Ok(api) => assert_eq!(found, Release { notes: String::new(), ..api.unwrap() }),
+                Err(error) => assert_eq!(error.code, "UPDATE_LIMIT"),
+            }
+        }
     }
 
     /// Asks GitHub for real (needs the network).

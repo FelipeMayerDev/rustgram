@@ -586,6 +586,9 @@ fn main() -> eframe::Result {
             let ctx = &cc.egui_ctx;
             ctx.set_visuals(egui::Visuals::dark());
             ctx.on_end_pass("cursor", std::sync::Arc::new(|ui| appearance::point_at_clickable(ui.ctx())));
+            if cfg!(windows) {
+                ctx.on_end_pass("finish", std::sync::Arc::new(|ui| appearance::finish_drawing(ui.ctx())));
+            }
             if std::env::args().any(|arg| arg == "--fixture-notification-popup") {
                 notification_popup::push_samples(ctx);
             }

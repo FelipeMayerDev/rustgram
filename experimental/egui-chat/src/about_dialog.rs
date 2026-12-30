@@ -3,18 +3,18 @@ use eframe::egui::{self, Align2, Color32, Context, FontId, Pos2, Stroke, StrokeK
 const LINKS: [(&str, &str, &str); 3] = [
     // The fork's own home until the repository itself is renamed.
     (
-        "Rustgram on GitHub",
-        "Source code and project updates",
+        "Rustgram no GitHub",
+        "Código-fonte e novidades do projeto",
         "https://github.com/FelipeMayerDev/rustgram",
     ),
     (
-        "Telegram FAQ",
-        "Answers about Telegram features and accounts",
+        "Perguntas frequentes do Telegram",
+        "Respostas sobre recursos e contas do Telegram",
         "https://telegram.org/faq",
     ),
     (
-        "Report a problem",
-        "Send feedback to the Rustgram project",
+        "Relatar um problema",
+        "Envie sua opinião ao projeto Rustgram",
         "https://github.com/FelipeMayerDev/rustgram/issues",
     ),
 ];
@@ -40,7 +40,7 @@ pub fn show(
         .show(ctx, |ui| {
             ui.set_width(390.0);
             ui.horizontal(|ui| {
-                ui.heading("About Rustgram");
+                ui.heading("Sobre o Rustgram");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_sized(vec2(30.0, 28.0), egui::Button::new("×"))
@@ -57,17 +57,17 @@ pub fn show(
                 ui.add_space(7.0);
                 ui.label(egui::RichText::new("Rustgram").size(23.0).strong());
                 ui.label(
-                    egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                    egui::RichText::new(format!("Versão {}", env!("CARGO_PKG_VERSION")))
                         .size(12.0)
                         .color(theme.colors.dialogs_text_fg),
                 );
                 ui.add_space(10.0);
                 ui.label(
-                    egui::RichText::new("A native, open-source Telegram desktop client.")
+                    egui::RichText::new("Um cliente de Telegram nativo e de código aberto.")
                         .color(theme.colors.window_fg),
                 );
                 ui.label(
-                    egui::RichText::new("Unofficial and not affiliated with Telegram.")
+                    egui::RichText::new("Não oficial e sem vínculo com o Telegram.")
                         .small()
                         .color(theme.colors.dialogs_text_fg),
                 );
@@ -126,7 +126,7 @@ pub fn show(
             ui.add_space(12.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    egui::RichText::new("MIT License")
+                    egui::RichText::new("Licença MIT")
                         .small()
                         .color(theme.colors.dialogs_text_fg),
                 );
