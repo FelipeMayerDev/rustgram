@@ -206,11 +206,6 @@ impl Columns {
             }
         }
     }
-
-    pub fn dialog_width_limit(self, width: f32, info_visible: bool, info_width: f32) -> f32 {
-        (width - MIN_HISTORY_WIDTH - if info_visible { info_width } else { 0.0 })
-            .max(MIN_DIALOG_WIDTH)
-    }
 }
 
 /// tdesktop "Data and Storage" auto-download policy: which media types are

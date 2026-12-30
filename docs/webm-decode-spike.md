@@ -1,7 +1,7 @@
 # Spike: decoding webm/VP9 in Rustgram (video stickers & video)
 
 **Status**: evidence for the follow-up declared by PR #143. Nothing here is
-wired into the app; the spike lives in `spike/webm-decode` (own Cargo
+wired into the app; the spike lived in `spike/webm-decode` (own Cargo
 workspace, gitignored media, throwaway by design). Refs #7 (media 1:1).
 
 **Machine**: Arch Linux (omarchy), Wayland, ffmpeg 9.1 / GStreamer 1.28.9

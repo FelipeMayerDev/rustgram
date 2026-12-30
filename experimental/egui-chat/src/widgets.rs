@@ -120,10 +120,6 @@ impl Menu<'_> {
         false
     }
 
-    pub fn item_with_shortcut(&mut self, icon: Icon, label: &str, shortcut: &str) -> bool {
-        self.item_colored(Some(icon), label, false, Some(shortcut))
-    }
-
     pub fn danger(&mut self, icon: Icon, label: &str) -> bool {
         self.item_colored(Some(icon), label, true, None)
     }
@@ -477,31 +473,6 @@ pub fn send_button(ui: &mut Ui, rect: egui::Rect, icon: Icon, enabled: bool) -> 
         },
     );
     response.clicked()
-}
-
-/// A pill-shaped tdesktop `RoundButton` (blue when `active`).
-pub fn round_button(ui: &mut Ui, text: &str, active: bool) -> egui::Response {
-    let theme = theme::current(ui.ctx());
-    let fill = if active {
-        theme.colors.active_button_bg
-    } else {
-        theme.colors.filter_input_inactive_bg
-    };
-    let response = ui.add(
-        egui::Button::new(
-            egui::RichText::new(text)
-                .color(if active { Color32::WHITE } else { theme.colors.window_active_text_fg })
-                .strong(),
-        )
-        .fill(fill)
-        .corner_radius(theme::ROUND_BUTTON_CORNER_RADIUS)
-        .min_size(vec2(0.0, theme::ROUND_BUTTON_MIN_HEIGHT)),
-    );
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(response.rect, theme::ROUND_BUTTON_CORNER_RADIUS, Color32::from_white_alpha(16));
-    }
-    response
 }
 
 #[cfg(test)]

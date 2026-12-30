@@ -1285,8 +1285,6 @@ fn emoji_sections() -> &'static [(&'static str, &'static str, Vec<&'static str>)
 const PICKER_WIDTH: f32 = 345.0;
 /// Panel height ceiling: `st::emojiPanMaxHeight`.
 const PICKER_MAX_HEIGHT: f32 = 640.0;
-/// Scroll height for picker content; `st::emojiSetMaxHeight` is 197.
-const PICKER_GRID_MAX_HEIGHT: f32 = 260.0;
 /// `st::stickersSize` (64×64) tile edge.
 const PICKER_TILE_SIZE: f32 = 64.0;
 /// tdesktop keeps the recent-emoji list at roughly 18 entries.
@@ -13839,42 +13837,6 @@ fn info_media_row(kind: &str) -> Option<(Icon, &'static str, &'static str, Optio
         "gif" => (Icon::Gif, "GIF", "GIFs", Some(SharedMediaTab::Gifs)),
         _ => return None,
     })
-}
-
-fn info_action_button(
-    ui: &mut Ui,
-    id: &'static str,
-    icon: Icon,
-    label: &str,
-    enabled: bool,
-) -> egui::Response {
-    let colors = crate::theme::current(ui.ctx()).colors;
-    // A fixed cell keeps the row compact inside the centered layout; the
-    // caption is painted under the icon so the cell stays one widget.
-    let (cell, _) = ui.allocate_exact_size(vec2(64.0, 48.0), egui::Sense::hover());
-    let response = icon_button(
-        ui,
-        Rect::from_center_size(
-            pos2(cell.center().x, cell.top() + 19.0),
-            vec2(cell.width(), 38.0),
-        ),
-        id,
-        icon,
-        colors.menu_icon_fg,
-        enabled,
-    );
-    ui.painter().text(
-        pos2(cell.center().x, cell.bottom() - 6.0),
-        Align2::CENTER_CENTER,
-        label,
-        appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL),
-        if enabled {
-            colors.dialogs_text_fg
-        } else {
-            colors.dialogs_text_fg.gamma_multiply(0.55)
-        },
-    );
-    response
 }
 
 #[derive(Default)]
@@ -41137,19 +41099,6 @@ impl CacheChat {
             self.chat_theme_modes.insert(peer, night);
         } else {
             self.chat_theme_modes.remove(&peer);
-        }
-        self.apply_active_chat_theme(ctx);
-        ctx.request_repaint();
-    }
-
-    fn set_local_telegram_theme(&mut self, ctx: &egui::Context, id: Option<&str>, for_chat: bool) {
-        if for_chat {
-            if let Some(peer) = self.peer {
-                if let Some(id) = id { self.chat_telegram_theme_ids.insert(peer, id.to_owned()); }
-                else { self.chat_telegram_theme_ids.remove(&peer); }
-            }
-        } else {
-            self.account_telegram_theme_id = id.map(str::to_owned);
         }
         self.apply_active_chat_theme(ctx);
         ctx.request_repaint();

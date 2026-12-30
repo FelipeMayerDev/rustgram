@@ -2902,28 +2902,6 @@ impl Bubble {
         }
     }
 
-    pub fn measure_album(
-        ui: &Ui,
-        rows: &[MessageRow],
-        start: usize,
-        end: usize,
-        limit: f32,
-        group: bool,
-        left_align_out: bool,
-        revealed_spoiler: &std::collections::HashSet<(i64, i32)>,
-        theme: Theme,
-        message_scale: f32,
-        large_emoji: bool,
-        unread_index: Option<usize>,
-        search: Option<&SearchHighlight>,
-        replies: &ReplyLookup<'_>,
-    ) -> Self {
-        Self::measure_album_with_alignment(
-            ui, rows, start, end, limit, group, true, left_align_out,
-            revealed_spoiler, theme, message_scale, large_emoji, unread_index, search, replies,
-        )
-    }
-
     pub fn measure_album_with_alignment(
         ui: &Ui,
         rows: &[MessageRow],

@@ -771,14 +771,6 @@ fn day_pill_for_locale(date: NaiveDate, locale: FormatLocale) -> String {
     }
 }
 
-fn format_short_date(date: DateTime<Local>) -> String {
-    if format_locale().month_first {
-        date.format("%-m/%-d").to_string()
-    } else {
-        date.format("%d/%m").to_string()
-    }
-}
-
 pub fn format_time(unix: i64) -> String {
     chrono::DateTime::from_timestamp(unix, 0)
         .map(|date| format_clock(date.with_timezone(&Local)))

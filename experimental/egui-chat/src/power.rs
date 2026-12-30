@@ -109,10 +109,6 @@ impl WindowState {
         matches!(self, Self::Suspended)
     }
 
-    pub fn is_visible(self) -> bool {
-        !self.is_suspended()
-    }
-
     pub fn label(self, english: bool) -> &'static str {
         match (self, english) {
             (Self::Active, false) => "Ativa",
@@ -403,10 +399,6 @@ impl RepaintDiagnostics {
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
     }
 
     pub fn record_frame(&mut self, has_user_input: bool) {
