@@ -13,6 +13,8 @@ use eframe::egui::{self, Color32, FontId, Rect, RichText, Stroke, pos2, vec2};
 use rustgram_core::{error::UiError, proxy::ProxyConfig, update::{self, Release}};
 
 const EVERY: Duration = Duration::from_secs(12 * 3600);
+/// After a check that failed.
+const RETRY: Duration = Duration::from_secs(30 * 60);
 const WIDTH: f32 = 360.0;
 
 /// Set when the window closes to start the version just installed.
@@ -101,7 +103,7 @@ impl Updater {
         match event {
             Event::Checked { manual, result } => {
                 self.checking = false;
-                self.next_check = Some(Instant::now() + EVERY);
+                self.next_check = Some(Instant::now() + if result.is_ok() { EVERY } else { RETRY });
                 match result {
                     // A release still without its files is offered later.
                     Ok(Some(release)) if release.asset.is_some() && release.sums.is_some() => {
@@ -110,8 +112,13 @@ impl Updater {
                         self.phase = Phase::Offer;
                         self.release = Some(release);
                     }
-                    Ok(_) if manual => self.status = Some("You have the latest version".into()),
-                    Err(error) if manual => self.status = Some(format!("Could not check: {}", error.message)),
+                    Ok(_) if manual => self.status = Some("Você já tem a versão mais recente".into()),
+                    Err(error) if manual => {
+                        self.status = Some(match error.code.as_str() {
+                            "UPDATE_LIMIT" => "O GitHub recebeu pedidos demais da sua rede. Tente de novo mais tarde.".into(),
+                            _ => format!("Não foi possível verificar: {}", error.message),
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -142,7 +149,7 @@ impl Updater {
 
     fn check(&mut self, ctx: &egui::Context, proxy: ProxyConfig, manual: bool) {
         self.checking = true;
-        self.status = manual.then(|| "Checking…".into());
+        self.status = manual.then(|| "Verificando…".into());
         self.spawn(ctx, move |report| async move {
             let result = update::check_standalone(&proxy, env!("CARGO_PKG_VERSION")).await;
             report(Event::Checked { manual, result });
@@ -168,9 +175,9 @@ impl Updater {
 
     /// The rows of the About box.
     pub fn about_rows(&mut self, ui: &mut egui::Ui, proxy: impl FnOnce() -> ProxyConfig) -> bool {
-        let changed = ui.checkbox(&mut self.auto, "Check for updates automatically").changed();
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!self.checking, egui::Button::new("Check for updates")).clicked() {
+        let changed = ui.checkbox(&mut self.auto, "Procurar atualizações automaticamente").changed();
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!self.checking, egui::Button::new("Procurar atualizações")).clicked() {
                 if self.release.is_some() {
                     self.open();
                 } else {
@@ -492,6 +499,18 @@ mod tests {
         assert!(!restart && phase.contains("Nada foi alterado"), "{phase}");
         assert_eq!(tick(true, Event::Installed(Ok(()))), (false, "Installed".into()));
         assert!(updater.tick(&ctx, ProxyConfig::default, false));
+    }
+
+    #[test]
+    fn a_failed_check_is_repeated_sooner() {
+        let mut updater = Updater::new(false, true, String::new());
+        let mut wait = |result| {
+            updater.apply(Event::Checked { manual: true, result });
+            (updater.next_check.unwrap() - Instant::now(), updater.status.clone().unwrap())
+        };
+        let (failed, status) = wait(Err(UiError::new("UPDATE_LIMIT", "GitHub answered HTTP 403")));
+        assert!(failed <= RETRY && !status.contains("403"), "{status}");
+        assert!(wait(Ok(None)).0 > RETRY);
     }
 
     #[test]
