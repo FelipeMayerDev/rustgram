@@ -23,8 +23,10 @@ use crate::proxy::ProxyConfig;
 // The fork's releases until the repository itself is renamed.
 const LATEST: &str = "https://api.github.com/repos/FelipeMayerDev/rustgram/releases/latest";
 const SUMS: [&str; 2] = ["SHA256SUMS", "SHA256SUMS.txt"];
-/// (prefix, suffix) of the AppImage `install_appimage` puts in place.
+/// (prefix, suffix) of the AppImage `install_standalone` puts in place.
 const APPIMAGE: (&str, &str) = ("Rustgram-", "-x86_64.AppImage");
+/// The standalone Windows executable, which replaces itself too.
+const WINDOWS_EXE: (&str, &str) = ("Rustgram-", "-windows-x64.exe");
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// GitHub sends assets through one or two redirects.
 const MAX_REDIRECTS: usize = 5;
@@ -153,9 +155,9 @@ pub async fn check(proxy: &ProxyConfig, current: &str) -> Result<Option<Release>
     check_for(proxy, current, platform()).await
 }
 
-/// As [`check`], for a running AppImage that `install_appimage` can replace.
-pub async fn check_appimage(proxy: &ProxyConfig, current: &str) -> Result<Option<Release>, UiError> {
-    check_for(proxy, current, Some(APPIMAGE)).await
+/// As [`check`], for a running AppImage or Windows executable that `install_standalone` can replace.
+pub async fn check_standalone(proxy: &ProxyConfig, current: &str) -> Result<Option<Release>, UiError> {
+    check_for(proxy, current, Some(if cfg!(windows) { WINDOWS_EXE } else { APPIMAGE })).await
 }
 
 async fn check_for(proxy: &ProxyConfig, current: &str, platform: Option<(&str, &str)>) -> Result<Option<Release>, UiError> {
@@ -204,9 +206,29 @@ pub async fn download(
     result
 }
 
-/// Downloads the release's AppImage and puts it in the place of `target`. The
+/// Puts `new` in the place of `target`. Windows does not overwrite a running
+/// executable but lets it be renamed, so there it is first set aside as
+/// `.old`, which [`remove_replaced`] deletes on the next start.
+fn replace(new: &Path, target: &Path, set_aside: bool) -> std::io::Result<()> {
+    if !set_aside {
+        return std::fs::rename(new, target);
+    }
+    let old = target.with_extension("old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(target, &old)?;
+    std::fs::rename(new, target).inspect_err(|_| {
+        let _ = std::fs::rename(&old, target);
+    })
+}
+
+/// Deletes the version that an update of `target` set aside.
+pub fn remove_replaced(target: &Path) {
+    let _ = std::fs::remove_file(target.with_extension("old"));
+}
+
+/// Downloads the release's standalone file and puts it in the place of `target`. The
 /// running one keeps its open file; a failure leaves `target` as it was.
-pub async fn install_appimage(
+pub async fn install_standalone(
     proxy: &ProxyConfig,
     release: &Release,
     target: &Path,
@@ -224,7 +246,7 @@ pub async fn install_appimage(
             let mode = std::fs::metadata(target).map_or(0o755, |meta| meta.permissions().mode());
             std::fs::set_permissions(&new, std::fs::Permissions::from_mode(mode | 0o100))?;
         }
-        Ok(std::fs::rename(&new, target)?)
+        Ok(replace(&new, target, cfg!(windows))?)
     }
     .await;
     // Only ever removes the folder once it is empty.
@@ -488,6 +510,26 @@ mod tests {
     }
 
     #[test]
+    fn a_running_executable_is_set_aside_and_comes_back_on_failure() {
+        let dir = std::env::temp_dir().join(format!("rustgram-replace-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new, target) = (dir.join("new"), dir.join("Rustgram.exe"));
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+        std::fs::write(&target, "1").unwrap();
+        assert!(replace(&new, &target, true).is_err());
+        assert_eq!(read(&target), "1");
+        for version in ["2", "3"] {
+            std::fs::write(&new, version).unwrap();
+            replace(&new, &target, true).unwrap();
+            assert_eq!(read(&target), version);
+        }
+        assert_eq!(read(&dir.join("Rustgram.old")), "2");
+        remove_replaced(&target);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn prereleases_are_not_offered() {
         let raw = RawRelease { tag_name: "v9.0.0".into(), html_url: String::new(), body: None, draft: false, prerelease: true, assets: vec![] };
         assert_eq!(release_from(raw, None), None);
@@ -511,9 +553,9 @@ mod tests {
     /// Replaces a stand-in with the published AppImage (needs the network).
     #[tokio::test]
     #[ignore]
-    async fn installs_the_published_appimage() {
+    async fn installs_the_published_file() {
         let proxy = ProxyConfig::default();
-        let mut release = check_appimage(&proxy, "0.0.1").await.unwrap().expect("a release");
+        let mut release = check_standalone(&proxy, "0.0.1").await.unwrap().expect("a release");
         let dir = std::env::temp_dir().join(format!("rustgram-update-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("Rustgram.AppImage");
@@ -523,13 +565,14 @@ mod tests {
         // A checksum of another file: refused, and nothing changes.
         let asset = release.asset.clone().unwrap();
         release.asset.as_mut().unwrap().url = release.sums.clone().unwrap();
-        let error = install_appimage(&proxy, &release, &target, |_| ()).await.unwrap_err();
+        let error = install_standalone(&proxy, &release, &target, |_| ()).await.unwrap_err();
         assert_eq!(error.code, "UPDATE_CHECKSUM");
         assert_eq!((std::fs::read(&target).unwrap().as_slice(), entries()), (&b"old"[..], 1));
 
         release.asset = Some(asset.clone());
         let last = std::cell::Cell::new(0);
-        install_appimage(&proxy, &release, &target, |bytes| last.set(bytes)).await.unwrap();
+        install_standalone(&proxy, &release, &target, |bytes| last.set(bytes)).await.unwrap();
+        remove_replaced(&target);
         assert_eq!((last.get(), std::fs::metadata(&target).unwrap().len(), entries()), (asset.size, asset.size, 1));
         #[cfg(unix)]
         {

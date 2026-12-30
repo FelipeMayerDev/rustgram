@@ -121,13 +121,6 @@ impl SavedMessagesState {
         self.selected_ids.clear();
     }
 
-    pub fn clear_all_filters(&mut self) {
-        self.filter.clear();
-        self.origins_page = 0;
-        self.messages_page = 0;
-        self.selected_ids.clear();
-    }
-
     pub fn toggle_select_message(&mut self, message_id: i32) {
         if !self.selected_ids.remove(&message_id) {
             self.selected_ids.insert(message_id);
@@ -1268,55 +1261,6 @@ impl CacheChat {
         }
 
         consumed
-    }
-
-    /// Loads an offline synthetic Saved Messages 2.0 fixture (Premium or standard fallback).
-    pub fn open_saved_messages_fixture(&mut self, premium: bool) {
-        let (saved_dialog, history, peer_titles) = saved_messages_fixture_data();
-        let peer_id = saved_dialog.id;
-        let mut dialogs = vec![saved_dialog];
-        for (id, title) in peer_titles {
-            dialogs.push(DialogRow {
-                id,
-                kind: if id < 0 { "channel".into() } else { "user".into() },
-                title,
-                last_text: String::new(),
-                last_date: 0,
-                last_outgoing: false,
-                last_id: 0,
-                unread: 0,
-                read_inbox: Some(0),
-                details: Default::default(),
-                pinned: false,
-                archived: false,
-                photo_id: None,
-                read_outbox: 0,
-                unread_reactions: 0,
-                muted: false,
-                silent: false,
-                contact: false,
-                bot: false,
-                presence: None,
-                can_post: true,
-                can_send_text: true,
-                can_send_media: true,
-                can_send_polls: true,
-            });
-        }
-        self.peer = Some(peer_id);
-        self.dialogs = dialogs;
-        self.history = history;
-        self.pinned = Pinned::default();
-        self.history_established = true;
-        self.history_latest_id = self.history.last().map(|row| row.id);
-        self.self_premium = premium;
-        self.saved_v2 = SavedMessagesState { view_mode: SavedViewMode::ByOrigin, ..Default::default() };
-        self.saved_v2.tag_titles.insert("⭐".into(), "Favoritos".into());
-        self.saved_v2.tag_titles.insert("📌".into(), "Importante".into());
-        self.saved_v2.tag_titles.insert("💡".into(), "Ideias".into());
-        self.saved_v2.sync_peer(Some(peer_id));
-        self.filter();
-        self.more = false;
     }
 }
 

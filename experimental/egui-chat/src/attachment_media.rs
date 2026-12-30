@@ -225,16 +225,6 @@ impl AttachmentMediaCache {
         }
     }
 
-    /// Number of cached paths, including work in progress. Exposed for
-    /// bounded-cache tests and small diagnostics.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     fn collect_completed(&mut self) {
         for completion in self.completed_rx.try_iter() {
             let Some(entry) = self.entries.get_mut(&completion.path) else {

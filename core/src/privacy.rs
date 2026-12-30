@@ -243,6 +243,16 @@ pub async fn sessions(tg: &Telegram) -> Result<Vec<SessionRow>, UiError> {
     Ok(rows)
 }
 
+/// Signs one other device out, or every one but this when `hash` is `None`.
+pub async fn end_session(tg: &Telegram, hash: Option<i64>) -> Result<(), UiError> {
+    let handles = tg.handles().await?;
+    match hash {
+        Some(hash) => handles.client.invoke(&tl::functions::account::ResetAuthorization { hash }).await?,
+        None => handles.client.invoke(&tl::functions::auth::ResetAuthorizations {}).await?,
+    };
+    Ok(())
+}
+
 /// The 2FA cloud-password status. The SRP flow to change the password is
 /// not part of the first pass; this only tells the UI whether one is set.
 pub async fn cloud_password_status(tg: &Telegram) -> Result<CloudPasswordStatus, UiError> {

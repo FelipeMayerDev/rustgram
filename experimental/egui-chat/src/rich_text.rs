@@ -92,7 +92,7 @@ fn format_locale_for_setting(language: &str) -> FormatLocale {
     }
 }
 
-fn system_language() -> String {
+pub fn system_language() -> String {
     ["LC_ALL", "LC_TIME", "LC_MESSAGES", "LANG"]
         .into_iter()
         .find_map(|key| std::env::var(key).ok().filter(|value| !value.trim().is_empty()))
@@ -768,14 +768,6 @@ fn day_pill_for_locale(date: NaiveDate, locale: FormatLocale) -> String {
         format!("{} de {portuguese_month} de {year}", date.day())
     } else {
         format!("{} de {portuguese_month}", date.day())
-    }
-}
-
-fn format_short_date(date: DateTime<Local>) -> String {
-    if format_locale().month_first {
-        date.format("%-m/%-d").to_string()
-    } else {
-        date.format("%d/%m").to_string()
     }
 }
 

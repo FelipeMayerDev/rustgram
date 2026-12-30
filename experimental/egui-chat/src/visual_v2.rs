@@ -253,7 +253,7 @@ const WEB_V2_THEME_METRICS: Metrics = Metrics {
     info_panel_width: 360.0,
     history_scrollbar_width: 5.0,
     style_scale: 0.74,
-    interface_scale: 150,
+    interface_scale: 100,
     history_scrollbar_idle_width: 2.0,
     menu_row_height: 32.0,
     popup_radius: 16.0,
@@ -377,7 +377,9 @@ fn glass_layers(ctx: &egui::Context, rect: Rect, radius: f32, fill: Color32) -> 
     let night = crate::theme::night(ctx);
     let r = radius.clamp(0.0, 255.0).round() as u8;
     let mut out = Vec::new();
-    if let Some(area) = ctx.data(|d| d.get_temp::<Rect>(wallpaper_area_id()))
+    if let Some(under) = ctx.data(|d| d.get_temp::<crate::chat_background::GlassBackground>(crate::chat_background::GlassBackground::id())) {
+        out.push(egui::epaint::RectShape::filled(rect, r, Color32::WHITE).with_texture(under.texture, under.uv(rect)).into());
+    } else if let Some(area) = ctx.data(|d| d.get_temp::<Rect>(wallpaper_area_id()))
         && rect.is_positive()
         && area.is_positive()
     {

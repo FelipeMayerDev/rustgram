@@ -33,3 +33,4 @@ pub mod update;
 pub mod updates;
 pub mod voice_call;
 pub mod vault;
+pub mod wallpapers;

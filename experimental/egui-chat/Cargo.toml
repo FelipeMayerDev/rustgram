@@ -2,7 +2,7 @@
 
 [package]
 name = "rustgram-egui-chat"
-version = "0.9.6"
+version = "0.9.7"
 edition = "2024"
 rust-version = "1.98"
 publish = false
@@ -41,16 +41,18 @@ opus = "0.4"
 symphonia = { version = "0.6", default-features = false, features = ["mp3", "aac", "isomp4", "ogg", "vorbis", "flac", "wav", "pcm", "alac"] }
 tempfile = "3"
 ogg = "0.9"
-notify-rust = "4.19"
 tray-icon = { version = "0.24", default-features = false, features = ["gtk"] }
 # Animated (Lottie `.tgs`) stickers: pinned binding to the approved rlottie
 # C++ library; renders off the UI thread. flate2 gunzips `.tgs` payloads and
 # is already in the dependency tree through grammers.
 flate2 = "1"
-
-# rlottie's binding uses Unix-only path APIs; Windows keeps static .tgs previews.
-[target.'cfg(unix)'.dependencies]
-rlottie = { version = "=0.5.4", default-features = false, features = ["vendor-samsung"] }
+rlottie = { version = "=0.5.4", optional = true, default-features = false, features = ["vendor-samsung"] }
+# Video stickers (webm/VP9 + alpha) and GIF previews: raw bindings over the
+# libav libraries, the same engine tdesktop uses. Linux links the system's,
+# pinned to the ffmpeg major the app builds against (9.1 on Arch today);
+# Windows links the static ones of packaging/egui-windows.sh. Only
+# demux/decode/scale are linked. Needs `pkg-config` and `libclang` at build time.
+ffmpeg-sys-next = { version = "=9.1.1", optional = true, default-features = false, features = ["avformat", "avcodec", "swscale"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
@@ -58,17 +60,15 @@ rustix = { version = "1", features = ["event"] }
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-video = "0.25"
-# Video stickers (webm/VP9 + alpha): raw bindings over the system libav
-# libraries — the same engine tdesktop uses. Pinned to the ffmpeg major the
-# app builds against (9.1 on Arch today); only the demux/decode/scale
-# libraries are linked (no devices, filters or audio resampling). Needs
-# `pkg-config` and `libclang` at build time (both in Arch's base tools).
-ffmpeg-sys-next = { version = "=9.1.1", optional = true, default-features = false, features = ["avformat", "avcodec", "swscale"] }
 
 [features]
 # Enables the existing Linux video backend from native/.
-default = ["gstreamer", "webm-stickers"]
+default = ["gstreamer", "lottie", "webm-stickers"]
 gstreamer = []
+# Lottie (`.tgs`) stickers and emoji; off, they keep their static preview.
+lottie = ["dep:rlottie"]
+# Embeds the colour emoji font that RUSTGRAM_EMOJI_FONT names at build time.
+bundled-emoji = []
 # Webm (VP9 + alpha) stickers decode in-process via the system libav. Off
 # means the module compiles to a stub that keeps webm stickers on their
 # static preview.
@@ -78,14 +78,20 @@ webm-stickers = ["dep:ffmpeg-sys-next"]
 # tgcalls/TG_OWT build environment.
 native-tgcalls = ["rustgram-core/native-tgcalls"]
 
+[target.'cfg(not(windows))'.dependencies]
+notify-rust = "4.19"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62"
 
@@ -99,6 +105,9 @@ version = "2"
 # See the root Cargo.toml: grammers-mtsender with non-blocking DC connects.
 [patch.crates-io]
 grammers-mtsender = { path = "../../core/vendor/grammers-mtsender-0.12.0" }
+# rlottie 0.5.4 with a path conversion that also builds on Windows (search
+# "RUSTGRAM" in src/lib.rs). Drop when upstream does.
+rlottie = { path = "vendor/rlottie-0.5.4" }
 
 [build-dependencies]
 embed-resource = "3"

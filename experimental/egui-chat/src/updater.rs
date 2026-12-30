@@ -1,7 +1,8 @@
 //! The "new version" card: finds a newer release on GitHub, shows what it
-//! brings, swaps the running AppImage and starts it again.
+//! brings, swaps the running file and starts it again.
 //!
-//! Only a Linux AppImage can replace itself; any other build never asks.
+//! Only a Linux AppImage and the packaged Windows executable can replace
+//! themselves; any other build never asks.
 use std::{
     path::PathBuf,
     sync::{atomic::{AtomicBool, Ordering}, mpsc},
@@ -33,7 +34,7 @@ enum Phase {
 }
 
 pub struct Updater {
-    /// The AppImage this process runs from.
+    /// The AppImage or executable this process runs from.
     target: Option<PathBuf>,
     pub auto: bool,
     /// The version whose card was closed.
@@ -50,10 +51,10 @@ pub struct Updater {
 
 impl Updater {
     pub fn new(live: bool, auto: bool, dismissed: String) -> Self {
-        let target = (live && cfg!(target_os = "linux"))
-            .then(|| std::env::var_os("APPIMAGE").map(PathBuf::from))
-            .flatten()
-            .filter(|path| path.is_file());
+        let target = live.then(own_file).flatten().filter(|path| path.is_file());
+        if cfg!(windows) && let Some(target) = &target {
+            update::remove_replaced(target);
+        }
         Self {
             target,
             auto,
@@ -143,7 +144,7 @@ impl Updater {
         self.checking = true;
         self.status = manual.then(|| "Checking…".into());
         self.spawn(ctx, move |report| async move {
-            let result = update::check_appimage(&proxy, env!("CARGO_PKG_VERSION")).await;
+            let result = update::check_standalone(&proxy, env!("CARGO_PKG_VERSION")).await;
             report(Event::Checked { manual, result });
         });
     }
@@ -154,7 +155,7 @@ impl Updater {
         self.spawn(ctx, move |report| async move {
             let size = release.asset.as_ref().map_or(1, |asset| asset.size.max(1));
             let shown = std::cell::Cell::new(0);
-            let result = update::install_appimage(&proxy, &release, &target, |bytes| {
+            let result = update::install_standalone(&proxy, &release, &target, |bytes| {
                 let percent = bytes * 100 / size;
                 if percent > shown.replace(percent) {
                     report(Event::Progress(percent as f32 / 100.0));
@@ -363,6 +364,23 @@ fn inline(text: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// The single file this build ships as, when it is one that can replace itself.
+fn own_file() -> Option<PathBuf> {
+    if cfg!(target_os = "linux") {
+        std::env::var_os("APPIMAGE").map(PathBuf::from)
+    } else if cfg!(all(windows, target_arch = "x86_64")) && option_env!("RUSTGRAM_PACKAGE").is_some() {
+        std::env::current_exe().ok()
+    } else {
+        None
+    }
+}
+
+/// The link the app was opened with was already followed.
+#[cfg(any(target_os = "linux", windows))]
+fn restart_args() -> impl Iterator<Item = std::ffi::OsString> {
+    std::env::args_os().skip(1).filter(|arg| !arg.to_str().is_some_and(crate::cache_chat::is_telegram_link))
+}
+
 /// Asks `main` to start the installed version once the window is gone.
 pub fn request_restart() {
     RESTART.store(true, Ordering::Relaxed);
@@ -384,13 +402,28 @@ pub fn restart_if_requested() {
         // SAFETY: only sets a flag; a number closed meanwhile just fails.
         let _ = rustix::io::fcntl_setfd(unsafe { BorrowedFd::borrow_raw(fd) }, rustix::io::FdFlags::CLOEXEC);
     }
-    // The link the app was opened with was already followed.
-    let args = std::env::args_os().skip(1).filter(|arg| !arg.to_str().is_some_and(crate::cache_chat::is_telegram_link));
-    let error = std::process::Command::new(&target).args(args).exec();
+    let error = std::process::Command::new(&target).args(restart_args()).exec();
     eprintln!("restart: {error}");
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Starts the new version; this process ends right after.
+#[cfg(windows)]
+pub fn restart_if_requested() {
+    if !RESTART.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(target) = own_file() else { return };
+    // This process still answers as the running window: without its address
+    // the new one does not hand over to it and close.
+    if let Some(path) = crate::single_instance::file() {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Err(error) = std::process::Command::new(&target).args(restart_args()).spawn() {
+        eprintln!("restart: {error}");
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn restart_if_requested() {}
 
 #[cfg(test)]

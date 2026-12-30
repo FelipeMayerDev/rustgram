@@ -364,6 +364,9 @@ struct Manager {
     /// Telegram asked to wait: no new fetches before this.
     flood_until: Option<Instant>,
     last_rotation: Instant,
+    /// This pass of this window and the waiter [`sweep`] admitted in it: a grid
+    /// asks once per tile, and each sweep goes over every sticker seen lately.
+    admitted: Option<((egui::ViewportId, u64), Option<Key>)>,
 }
 
 static MANAGER: OnceLock<Mutex<Manager>> = OnceLock::new();
@@ -388,6 +391,7 @@ fn manager() -> &'static Mutex<Manager> {
             retry_pack: None,
             flood_until: None,
             last_rotation: Instant::now(),
+            admitted: None,
         })
     })
 }
@@ -646,6 +650,11 @@ fn frame(ctx: &Context, key: Key, source: Source, side: f32) -> Option<TextureHa
         let mut manager = manager().lock().unwrap();
         if let Some(player) = manager.players.get_mut(&key) {
             player.last_seen = now;
+            // Stays on its preview (most stickers are still pictures): no need
+            // to go through the scheduler for it.
+            if player.failed {
+                return None;
+            }
             if let Some((texture, wait)) = play_loop(ctx, player, wanted, now) {
                 drop(manager);
                 if let Some(wait) = wait {
@@ -654,6 +663,7 @@ fn frame(ctx: &Context, key: Key, source: Source, side: f32) -> Option<TextureHa
                 return Some(texture);
             }
         } else {
+            manager.admitted = None;
             manager.players.insert(
                 key,
                 Player {
@@ -672,7 +682,13 @@ fn frame(ctx: &Context, key: Key, source: Source, side: f32) -> Option<TextureHa
                 },
             );
         }
-        let admitted = sweep(&mut manager, now);
+        let pass = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+        let admitted = match manager.admitted {
+            Some((swept, admitted)) if swept == pass => admitted,
+            _ => sweep(&mut manager, now),
+        };
+        // A start takes a slot: the next tile needs a new answer.
+        manager.admitted = (admitted != Some(key)).then_some((pass, admitted));
         let telegram = manager.telegram.clone();
         let io = manager.io.clone();
         let occupied_slots = manager
@@ -1146,13 +1162,12 @@ fn run_worker(
             };
         }
     };
-    // ponytail: rlottie binds Unix-only APIs; other platforms keep the static preview.
-    #[cfg(not(unix))]
+    #[cfg(not(feature = "lottie"))]
     {
         let _ = (&json, size, &worker);
-        fail(&ctx, key, "Lottie stickers are not supported on this platform");
+        fail(&ctx, key, "built without rlottie (lottie feature off)");
     }
-    #[cfg(unix)]
+    #[cfg(feature = "lottie")]
     {
         let fps = head_framerate(&json).unwrap_or(FPS_CAP);
         let mut animation = match parse_lottie(json) {
@@ -1340,7 +1355,7 @@ fn run_webm_worker(
 
 /// rlottie reuses the model it parsed under the same cache key, so the key
 /// must tell the animations apart.
-#[cfg(unix)]
+#[cfg(feature = "lottie")]
 fn parse_lottie(json: String) -> Option<rlottie::Animation> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -1378,7 +1393,7 @@ fn render_size(side: f32, ppp: f32) -> (u32, u32) {
 }
 
 /// rlottie hands out premultiplied BGRA; egui wants premultiplied RGBA.
-#[cfg(unix)]
+#[cfg(feature = "lottie")]
 fn to_color_image(surface: &rlottie::Surface, size: (u32, u32)) -> ColorImage {
     let data = surface.data();
     let mut pixels = Vec::with_capacity(data.len() * 4);
@@ -1482,6 +1497,7 @@ pub(crate) mod tests {
             retry_pack: None,
             flood_until: None,
             last_rotation: now - ACTIVE_SLICE,
+            admitted: None,
         };
 
         assert_eq!(sweep(&mut manager, now), Some(Key::Message(0, 20)));
@@ -1570,7 +1586,7 @@ pub(crate) mod tests {
         encoder.finish().unwrap()
     }
 
-    #[cfg(unix)]
+    #[cfg(feature = "lottie")]
     #[test]
     fn two_animations_do_not_share_one_model() {
         let short = gunzip(&tgs_bytes()).unwrap();
@@ -1721,7 +1737,26 @@ pub(crate) mod tests {
         assert!(emoji_frame(&ctx, -7, 24.0).is_none());
     }
 
-    #[cfg(unix)]
+    /// A shape with more cells than rlottie's 16 KiB pool makes its rasterizer
+    /// `longjmp` out and split the shape, which ended the process on Windows.
+    #[cfg(feature = "lottie")]
+    #[test]
+    fn renders_a_shape_that_overflows_the_raster_pool() {
+        let points: Vec<_> = (0..400)
+            .map(|i| if i % 2 == 0 { format!("[{},2]", i % 200) } else { format!("[{},198]", (i * 7) % 200) })
+            .collect();
+        let zeros = vec!["[0,0]"; points.len()].join(",");
+        let json = format!(
+            r#"{{"v":"5.5.2","fr":30,"ip":0,"op":30,"w":200,"h":200,"layers":[{{"ty":4,"ip":0,"op":30,"st":0,"ks":{{}},"shapes":[{{"ty":"gr","it":[{{"ty":"sh","ks":{{"a":0,"k":{{"c":true,"v":[{}],"i":[{zeros}],"o":[{zeros}]}}}}}},{{"ty":"fl","c":{{"a":0,"k":[1,0,0,1]}},"o":{{"a":0,"k":100}}}},{{"ty":"tr"}}]}}]}}]}}"#,
+            points.join(",")
+        );
+        let mut animation = rlottie::Animation::from_data(json, "overflow", "").expect("parse");
+        let mut surface = rlottie::Surface::new(rlottie::Size { width: 200, height: 200 });
+        animation.render(0, &mut surface);
+        assert!(surface.data().iter().any(|pixel| pixel.a > 0), "nothing was drawn");
+    }
+
+    #[cfg(feature = "lottie")]
     #[test]
     fn renders_lottie_frames_as_premultiplied_pixels() {
         let json = gunzip(&tgs_bytes()).unwrap();
@@ -1872,6 +1907,7 @@ pub(crate) mod tests {
             retry_pack: None,
             flood_until: None,
             last_rotation: now,
+            admitted: None,
         };
         for id in 0..ACTIVE_LIMIT as i32 {
             let key = Key::Message(0, id);

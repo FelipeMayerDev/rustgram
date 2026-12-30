@@ -190,6 +190,8 @@ pub enum UiEvent {
     /// Telegram changed the account theme catalog. Consumers refresh it and
     /// reapply their existing local selection.
     TelegramThemesChanged,
+    /// The background of one chat changed, here or on another device.
+    ChatBackgroundChanged { peer_id: i64 },
 }
 
 /// Where events go: the window's queue.
@@ -208,16 +210,18 @@ pub trait Notifier: Send + Sync {
     /// Like `show`, plus the (chat ID, message ID) the toast belongs to, so a
     /// click on it can open that chat. Notifiers that cannot map clicks back
     /// simply show the toast. Calls keep using `show` (there is no chat to
-    /// open for a call).
+    /// open for a call). `sender` is who wrote in a group, whose name also
+    /// starts `body` ("sender: text"); empty elsewhere.
     fn show_with_target(
         &self,
         title: String,
+        sender: &str,
         body: String,
         avatar: Option<(i64, String)>,
         sound: bool,
         target: Option<(i64, i32)>,
     ) {
-        let _ = target;
+        let _ = (target, sender);
         self.show(title, body, avatar, sound);
     }
 }
@@ -356,17 +360,15 @@ impl UiSink {
         let in_group = peer.is_group
             || peer.kind == "group"
             || (peer.kind.is_empty() && message.peer_id < 0);
-        let body = if preferences.show_sender && in_group && !sender.is_empty() && sender != title {
-            format!("{sender}: {text}")
-        } else {
-            text
-        };
+        let sender = if preferences.show_sender && in_group && sender != title { sender } else { "" };
+        let body = if sender.is_empty() { text } else { format!("{sender}: {text}") };
         // The chat's picture (a group's own, as in Telegram Desktop).
         let photo = peer.photo_id.clone().or(listed_photo);
         // The toast carries its chat and message so clicking it opens the
         // conversation on the new message.
         notifier.show_with_target(
             title,
+            sender,
             body,
             photo.map(|photo| (message.peer_id, photo)),
             // A chat set to "Disable sound" still notifies, silently.
@@ -1026,6 +1028,9 @@ async fn raw_event(client: &Client, ui: Arc<UiSink>, db: &Db, calls: &Arc<crate:
         U::UserStatus(status) => Some(UiEvent::Presence {
             peer_id: chats::dialog_id(PeerId::user(status.user_id)?),
             presence: chats::presence(&status.status),
+        }),
+        U::PeerWallpaper(update) => Some(UiEvent::ChatBackgroundChanged {
+            peer_id: chats::dialog_id(PeerId::from(update.peer)),
         }),
         // A peer posted a story or its read cursor moved: the bar refetches.
         U::Story(_) | U::ReadStories(_) => Some(UiEvent::StoriesChanged),

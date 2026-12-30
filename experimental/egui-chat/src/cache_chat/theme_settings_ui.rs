@@ -7,27 +7,39 @@ use crate::theme::Theme;
 /// Stored theme id of Telegram's built-in light/dark pair; `night_mode` picks the side.
 pub(super) const TELEGRAM_BUILTIN: &str = "telegram";
 
+#[derive(Clone, Copy)]
+enum Backdrop {
+    /// The theme's plain color.
+    Plain,
+    BuiltIn(u8),
+    Picture(egui::TextureId, egui::Vec2),
+}
+
 /// One option: its name and a miniature chat painted with `themes` side by side
 /// over `wallpaper`. `System` passes both palettes; every other card passes one.
 struct Card {
     label: String,
     selected: bool,
     themes: Vec<Theme>,
-    wallpaper: Option<u8>,
+    wallpaper: Backdrop,
 }
 
 impl From<(String, bool, Vec<Theme>)> for Card {
     fn from((label, selected, themes): (String, bool, Vec<Theme>)) -> Self {
-        Self { label, selected, themes, wallpaper: None }
+        Self { label, selected, themes, wallpaper: Backdrop::Plain }
     }
 }
 
-/// The chat background: `None` is the theme's plain color. Patterns are drawn
+/// The chat background. Patterns are drawn
 /// stronger than in the chat, or they would not show at this size.
-fn paint_wallpaper(p: &egui::Painter, rect: Rect, radius: u8, theme: &Theme, wallpaper: Option<u8>) {
-    let Some(index) = wallpaper else {
-        p.rect_filled(rect, radius, theme.colors.history_bg);
-        return;
+fn paint_wallpaper(p: &egui::Painter, rect: Rect, radius: u8, theme: &Theme, wallpaper: Backdrop) {
+    let index = match wallpaper {
+        Backdrop::BuiltIn(index) => index,
+        Backdrop::Plain => {
+            p.rect_filled(rect, radius, theme.colors.history_bg);
+            return;
+        }
+        Backdrop::Picture(texture, size) => return crate::chat_background::paint(p, rect, radius, texture, size),
     };
     if let Some(tone) = appearance::wallpaper_tone(index) {
         p.rect_filled(rect, radius, tone);
@@ -105,7 +117,7 @@ fn theme_card(ui: &mut Ui, width: f32, card: &Card) -> egui::Response {
 
 /// A larger sample chat floating beside the hovered card. It never takes
 /// input and changes nothing until the card is clicked.
-fn hover_preview(ui: &Ui, card: Rect, themes: &[Theme], wallpaper: Option<u8>) {
+fn hover_preview(ui: &Ui, card: Rect, themes: &[Theme], wallpaper: Backdrop) {
     let ctx = ui.ctx();
     let size = vec2(320.0, 208.0);
     let screen = ctx.content_rect();
@@ -128,7 +140,7 @@ fn hover_preview(ui: &Ui, card: Rect, themes: &[Theme], wallpaper: Option<u8>) {
         });
 }
 
-fn sample_chat(p: &egui::Painter, rect: Rect, theme: &Theme, wallpaper: Option<u8>) {
+fn sample_chat(p: &egui::Painter, rect: Rect, theme: &Theme, wallpaper: Backdrop) {
     let c = theme.colors;
     let font = egui::FontId::proportional(12.0);
     let small = egui::FontId::proportional(10.0);
@@ -280,13 +292,14 @@ impl CacheChat {
     pub(super) fn wallpaper_settings(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         section_title(ui, self.theme_text("Chat wallpaper"), String::new());
         let theme = crate::theme::current(ctx);
-        let solid = !self.wallpaper_pattern && self.wallpaper_index == 0;
-        let mut cards = vec![Card { label: self.theme_text("Solid color"), selected: solid, themes: vec![theme], wallpaper: None }];
+        let gallery = self.backgrounds.chosen.is_some();
+        let solid = !gallery && !self.wallpaper_pattern && self.wallpaper_index == 0;
+        let mut cards = vec![Card { label: self.theme_text("Solid color"), selected: solid, themes: vec![theme], wallpaper: Backdrop::Plain }];
         cards.extend(appearance::wallpaper_names().enumerate().map(|(index, name)| Card {
             label: name.to_owned(),
-            selected: !solid && self.wallpaper_index == index as u8,
+            selected: !gallery && !solid && self.wallpaper_index == index as u8,
             themes: vec![theme],
-            wallpaper: Some(index as u8),
+            wallpaper: Backdrop::BuiltIn(index as u8),
         }));
         match theme_cards(ui, cards) {
             Some(0) => {
@@ -295,6 +308,45 @@ impl CacheChat {
             }
             Some(card) => self.set_wallpaper_index(ctx, card as u8 - 1),
             None => {}
+        }
+        ui.add_space(8.0);
+        egui::CollapsingHeader::new(self.theme_text("Telegram gallery"))
+            .id_salt("telegram-background-gallery")
+            .show_unindented(ui, |ui| self.background_gallery(ui, ctx));
+    }
+
+    fn background_gallery(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let muted = crate::theme::current(ctx).colors.dialogs_text_fg;
+        ui.label(egui::RichText::new(self.theme_text("Changes this device only. A chat with its own background keeps it.")).color(muted));
+        ui.add_space(8.0);
+        if self.backgrounds.gallery.is_empty() {
+            if self.live && self.connected {
+                if !self.backgrounds.gallery_asked {
+                    self.backgrounds.gallery_asked = self.request.send(Request::BackgroundGallery).is_ok();
+                }
+                ui.spinner();
+            } else {
+                ui.label(egui::RichText::new(self.theme_text("Connect to load the gallery.")).color(muted));
+            }
+            return;
+        }
+        let theme = crate::theme::current(ctx);
+        let label = self.theme_text("Background");
+        let chosen = self.backgrounds.chosen.as_ref().map(|paper| paper.key());
+        let cards: Vec<Card> = self.backgrounds.gallery.iter().enumerate().map(|(index, paper)| {
+            let key = paper.key();
+            Card {
+                label: format!("{label} {}", index + 1),
+                selected: chosen.as_ref() == Some(&key),
+                themes: vec![theme],
+                wallpaper: self.backgrounds.thumbs.get(&key).map_or(Backdrop::Plain, |texture| Backdrop::Picture(texture.id(), texture.size_vec2())),
+            }
+        }).collect();
+        if let Some(picked) = theme_cards(ui, cards) {
+            self.backgrounds.chosen = Some(self.backgrounds.gallery[picked].clone());
+            self.backgrounds.failed.clear();
+            self.save_now = true;
+            ctx.request_repaint();
         }
     }
 

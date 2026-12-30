@@ -51,16 +51,6 @@ impl OmarchyMode {
     pub fn is_dark(self) -> bool {
         matches!(self, Self::Dark)
     }
-
-    /// Localized label for UI status copy.
-    pub fn label(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::Dark, false) => "Escuro",
-            (Self::Light, false) => "Claro",
-            (Self::Dark, true) => "Dark",
-            (Self::Light, true) => "Light",
-        }
-    }
 }
 
 /// Optional semantic and ANSI colors parsed from Omarchy's `colors.toml`.
@@ -133,21 +123,6 @@ pub struct OmarchyPalette {
     pub muted: Color32,
     pub semantic: OmarchySemanticColors,
     pub generation: Option<String>,
-}
-
-/// Runtime sync status surfaced to settings UI without mutating the last valid palette.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum OmarchySyncStatus {
-    #[default]
-    Inactive,
-    Manual,
-    Synced {
-        auto_detected: bool,
-    },
-    MissingPreservingLastValid,
-    InvalidPreservingLastValid(String),
-    WaitingForTheme,
-    UnsupportedPlatform,
 }
 
 /// Errors returned while parsing an Omarchy `colors.toml` file.
@@ -277,13 +252,6 @@ impl OmarchyPaths {
             current_dir.join("theme.generation"),
             current_dir.join("theme").join("theme.generation"),
         ]
-    }
-
-    /// Returns `true` if a `colors.toml` file exists in either primary or compat root.
-    pub fn has_any_colors_file(&self) -> bool {
-        self.candidate_current_dirs()
-            .into_iter()
-            .any(|dir| Self::colors_file_in(&dir).is_file())
     }
 }
 
@@ -978,56 +946,6 @@ pub fn apply_to_theme(mut base: Theme, palette: &OmarchyPalette, visual_v2: bool
     base
 }
 
-/// Translucent frosted-glass surface fill for Visual V2 when Omarchy is active.
-pub fn v2_glass_fill(palette: &OmarchyPalette) -> Color32 {
-    let base = palette.semantic.surface.unwrap_or(palette.background);
-    if palette.mode.is_dark() {
-        with_alpha(base, 196)
-    } else {
-        with_alpha(base, 208)
-    }
-}
-
-/// Five-stop vertical wallpaper gradient for Visual V2 harmonized with Omarchy.
-pub fn v2_wallpaper_gradient(palette: &OmarchyPalette) -> [(f32, Color32); 5] {
-    let bg = palette.background;
-    let accent = palette.accent;
-    let selection = palette.selection;
-    let muted = palette.muted;
-    let secondary = palette.semantic.secondary_accent_or(accent);
-    if palette.mode.is_dark() {
-        [
-            (0.0, blend(muted, accent, 0.35)),
-            (0.25, blend(selection, secondary, 0.30)),
-            (0.5, blend(bg, muted, 0.55)),
-            (0.75, blend(selection, accent, 0.28)),
-            (1.0, blend(bg, secondary, 0.25)),
-        ]
-    } else {
-        [
-            (0.0, blend(bg, accent, 0.12)),
-            (0.25, blend(bg, muted, 0.24)),
-            (0.5, blend(bg, secondary, 0.14)),
-            (0.75, blend(bg, selection, 0.28)),
-            (1.0, blend(bg, accent, 0.18)),
-        ]
-    }
-}
-
-/// Subtle doodle overlay tint for Visual V2 light themes under Omarchy.
-pub fn v2_day_doodle_tint(palette: &OmarchyPalette) -> Color32 {
-    with_alpha(blend(palette.foreground, palette.accent, 0.30), 0x26)
-}
-
-/// Online status dot color harmonized with Omarchy semantic success color.
-pub fn v2_online_green(palette: &OmarchyPalette) -> Color32 {
-    palette.semantic.success_or(if palette.mode.is_dark() {
-        crate::visual_v2::WEB_V2_NIGHT_GREEN
-    } else {
-        crate::visual_v2::WEB_V2_DAY_GREEN
-    })
-}
-
 /// Events emitted by [`OmarchyWatcher`] when Omarchy files change on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OmarchyEvent {
@@ -1090,17 +1008,6 @@ impl OmarchyWatcher {
             out.push(event);
         }
         out
-    }
-
-    /// Non-blocking drain returning the most recent valid [`OmarchyPalette`], if any.
-    pub fn try_recv_latest_palette(&mut self) -> Option<OmarchyPalette> {
-        let mut latest = None;
-        for event in self.drain_events() {
-            if let OmarchyEvent::Updated(palette) = event {
-                latest = Some(palette);
-            }
-        }
-        latest
     }
 }
 

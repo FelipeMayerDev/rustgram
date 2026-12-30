@@ -19,11 +19,6 @@ pub const BADGE_CORNER_RADIUS: u8 = 9;
 
 /// Hover circle radius for round icon buttons in points.
 pub const ICON_BUTTON_HOVER_RADIUS: f32 = 18.0;
-
-/// Pill-shaped round button height and corner radius in points.
-pub const ROUND_BUTTON_MIN_HEIGHT: f32 = 34.0;
-pub const ROUND_BUTTON_CORNER_RADIUS: u8 = 17;
-
 fn user_interface_scale_id() -> Id {
     Id::unique("rustgram-user-interface-scale")
 }
@@ -899,7 +894,7 @@ pub const DEFAULT_THEME: Theme = Theme {
         info_panel_width: 322.0,
         history_scrollbar_width: 5.0,
         style_scale: 0.74,
-        interface_scale: 150,
+        interface_scale: 100,
         history_scrollbar_idle_width: 2.0,
         menu_row_height: 34.0,
         popup_radius: 8.0,

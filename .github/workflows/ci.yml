@@ -81,9 +81,9 @@ jobs:
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
       # Ubuntu's FFmpeg predates the bindings for animated WebM stickers.
       - name: Test egui
-        run: cargo test --locked --no-default-features --features gstreamer
+        run: cargo test --locked --no-default-features --features gstreamer,lottie
       - name: Build egui
-        run: cargo build --locked --release --no-default-features --features gstreamer
+        run: cargo build --locked --release --no-default-features --features gstreamer,lottie
 
   egui-windows-x64:
     runs-on: windows-latest

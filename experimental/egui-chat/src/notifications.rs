@@ -65,12 +65,13 @@ impl Notifier for DesktopNotifier {
     }
 
     fn show(&self, title: String, body: String, avatar: Option<(i64, String)>, sound: bool) {
-        self.show_with_target(title, body, avatar, sound, None);
+        self.show_with_target(title, "", body, avatar, sound, None);
     }
 
     fn show_with_target(
         &self,
         title: String,
+        sender: &str,
         body: String,
         avatar: Option<(i64, String)>,
         sound: bool,
@@ -80,47 +81,81 @@ impl Notifier for DesktopNotifier {
             return;
         }
         let context = self.context.clone();
-        // ponytail: only photos already cached by the chat list; a chat never
-        // shown keeps the app icon (download it here if that matters).
-        let picture = avatar
-            .map(|(peer, photo)| self.cache_dir.join("avatars").join(format!("{peer}_{photo}.jpg")))
-            .filter(|path| path.is_file());
-        // D-Bus and the native notification APIs may block while showing a
-        // toast, so keep the update-stream task free to receive new messages.
-        std::thread::spawn(move || {
-            let mut notification = notify_rust::Notification::new();
-            notification.appname("Rustgram").summary(&title).body(&body);
-            // Sender photo like Telegram: image hint for spec daemons, app icon for mako/dunst.
-            if let Some(path) = picture.as_deref().and_then(|p| p.to_str()) {
-                notification.image_path(path).icon(path);
-            } else {
-                #[cfg(target_os = "linux")]
-                notification.icon("rustgram");
-            }
-            // The freedesktop new-message sound; daemons without it fall
-            // back to their own default when the hint names a missing file.
-            if sound {
-                notification.sound_name("message-new-instant");
-            }
-            let Some((peer, message)) = target else {
-                let _ = notification.show();
+        #[cfg(windows)]
+        {
+            use crate::notification_popup as popup;
+            if popup::busy() {
                 return;
-            };
-            // Click-to-open: per the specification the body click activates
-            // the "default" action, so it stays invisible on servers that
-            // render actions as buttons. Daemons that ignore actions (GNOME
-            // Shell) only close the toast; the tray and the window remain.
-            notification.action("default", "");
-            if let Ok(handle) = notification.show() {
-                handle.wait_for_action(|action| {
-                    if action == "default" {
-                        push_click(peer, message);
-                        context.request_repaint();
-                    }
-                });
             }
-        });
+            if sound {
+                popup::play_sound();
+            }
+            let text = match body.strip_prefix(sender).and_then(|rest| rest.strip_prefix(": ")) {
+                Some(text) if !sender.is_empty() => text.to_owned(),
+                _ => body,
+            };
+            let photo = avatar
+                .and_then(|(peer, photo)| crate::cache_chat::avatar(&self.cache_dir, peer, photo.parse().ok()?))
+                .map(|image| context.load_texture("notification", image, egui::TextureOptions::LINEAR));
+            popup::push(&context, popup::Popup { title, sender: sender.to_owned(), text, photo, target });
+        }
+        #[cfg(not(windows))]
+        show_desktop(context, &self.cache_dir, title, body, avatar, sound, target);
+        #[cfg(not(windows))]
+        let _ = sender;
     }
+}
+
+#[cfg(not(windows))]
+fn show_desktop(
+    context: egui::Context,
+    cache_dir: &std::path::Path,
+    title: String,
+    body: String,
+    avatar: Option<(i64, String)>,
+    sound: bool,
+    target: Option<(i64, i32)>,
+) {
+    // ponytail: only photos already cached by the chat list; a chat never
+    // shown keeps the app icon (download it here if that matters).
+    let picture = avatar
+        .map(|(peer, photo)| cache_dir.join("avatars").join(format!("{peer}_{photo}.jpg")))
+        .filter(|path| path.is_file());
+    // D-Bus and the native notification APIs may block while showing a
+    // toast, so keep the update-stream task free to receive new messages.
+    std::thread::spawn(move || {
+        let mut notification = notify_rust::Notification::new();
+        notification.appname("Rustgram").summary(&title).body(&body);
+        // Sender photo like Telegram: image hint for spec daemons, app icon for mako/dunst.
+        if let Some(path) = picture.as_deref().and_then(|p| p.to_str()) {
+            notification.image_path(path).icon(path);
+        } else {
+            #[cfg(target_os = "linux")]
+            notification.icon("rustgram");
+        }
+        // The freedesktop new-message sound; daemons without it fall
+        // back to their own default when the hint names a missing file.
+        if sound {
+            notification.sound_name("message-new-instant");
+        }
+        let Some((peer, message)) = target else {
+            let _ = notification.show();
+            return;
+        };
+        // Click-to-open: per the specification the body click activates
+        // the "default" action, so it stays invisible on servers that
+        // render actions as buttons. Daemons that ignore actions (GNOME
+        // Shell) only close the toast; the tray and the window remain.
+        notification.action("default", "");
+        if let Ok(handle) = notification.show() {
+            handle.wait_for_action(|action| {
+                if action == "default" {
+                    push_click(peer, message);
+                    context.request_repaint();
+                }
+            });
+        }
+    });
 }
 
 #[cfg(test)]
@@ -212,6 +247,7 @@ mod tests {
         };
         notifier.show_with_target(
             "Maria Souza".into(),
+            "",
             "Clique nesta notificação para abrir a conversa".into(),
             None,
             false,

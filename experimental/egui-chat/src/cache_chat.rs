@@ -1285,8 +1285,6 @@ fn emoji_sections() -> &'static [(&'static str, &'static str, Vec<&'static str>)
 const PICKER_WIDTH: f32 = 345.0;
 /// Panel height ceiling: `st::emojiPanMaxHeight`.
 const PICKER_MAX_HEIGHT: f32 = 640.0;
-/// Scroll height for picker content; `st::emojiSetMaxHeight` is 197.
-const PICKER_GRID_MAX_HEIGHT: f32 = 260.0;
 /// `st::stickersSize` (64×64) tile edge.
 const PICKER_TILE_SIZE: f32 = 64.0;
 /// tdesktop keeps the recent-emoji list at roughly 18 entries.
@@ -1367,6 +1365,36 @@ fn emoji_matches_search(emoji: &str, keywords: &str, query: &str) -> bool {
         || EMOJI_ALIASES
             .iter()
             .any(|(alias, candidate)| *candidate == emoji && alias.contains(query))
+}
+
+/// The packs with only what `query` asks for: whole packs by title, single
+/// stickers by their emoji, written or described.
+fn search_stickers(sets: &[PickerStickerSet], query: &str) -> Vec<PickerStickerSet> {
+    let plain = |emoji: &str| emoji.replace('\u{fe0f}', "");
+    let wanted = plain(query);
+    let described: std::collections::HashSet<String> = EMOJI_CATEGORIES
+        .iter()
+        .flat_map(|(_, _, emojis)| emojis.iter())
+        .filter(|(emoji, keywords)| emoji_matches_search(emoji, keywords, query))
+        .map(|(emoji, _)| plain(emoji))
+        .chain(
+            emojis::iter()
+                .filter(|emoji| emoji.name().contains(query) || emoji.shortcodes().any(|code| code.contains(query)))
+                .map(|emoji| plain(emoji.as_str())),
+        )
+        .collect();
+    sets.iter()
+        .filter_map(|set| {
+            let mut set = set.clone();
+            if !set.title.as_deref().is_some_and(|title| title.to_lowercase().contains(query)) {
+                set.items.retain(|item| {
+                    let label = plain(&item.label.to_lowercase());
+                    label.contains(&wanted) || described.contains(&label)
+                });
+            }
+            (!set.items.is_empty()).then_some(set)
+        })
+        .collect()
 }
 
 /// Applies the selected skin tone to emoji that support one.
@@ -1922,29 +1950,7 @@ fn picker_tile(
                 egui::Sense::hover()
             },
         );
-        if !ui.is_rect_visible(rect) && caption.is_none() {
-            return response;
-        }
-        // tdesktop's sticker grids (picker and set box) only tint the hovered cell.
-        if response.hovered() {
-            ui.painter().rect_filled(rect, 8.0, theme.colors.dialogs_bg_over);
-        }
-        if let Some(texture) = load(ui.ctx()) {
-            ui.painter().image(
-                texture.id(),
-                Rect::from_center_size(rect.center(), preview_size(texture.size_vec2(), size - 6.0)),
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        } else {
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                placeholder,
-                FontId::proportional(29.0),
-                theme.colors.window_fg,
-            );
-        }
+        paint_picker_tile(ui, rect, response.hovered(), load(ui.ctx()), placeholder, size);
         if let Some(caption) = caption {
             ui.add_sized(
                 [72.0, 17.0],
@@ -1957,6 +1963,37 @@ fn picker_tile(
         response
     })
     .inner
+}
+
+fn paint_picker_tile(
+    ui: &Ui,
+    rect: Rect,
+    hovered: bool,
+    texture: Option<TextureHandle>,
+    placeholder: &str,
+    size: f32,
+) {
+    let colors = crate::theme::current(ui.ctx()).colors;
+    // tdesktop's sticker grids (picker and set box) only tint the hovered cell.
+    if hovered {
+        ui.painter().rect_filled(rect, 8.0, colors.dialogs_bg_over);
+    }
+    if let Some(texture) = texture {
+        ui.painter().image(
+            texture.id(),
+            Rect::from_center_size(rect.center(), preview_size(texture.size_vec2(), size - 6.0)),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            placeholder,
+            FontId::proportional(29.0),
+            colors.window_fg,
+        );
+    }
 }
 
 fn set_picker_bounds(ui: &mut Ui, v2: bool) {
@@ -2584,18 +2621,21 @@ fn shared_media_thumbnail(
     }
 }
 
+/// Platforms whose video engine plays in the lightbox.
+pub const VIDEO_VIEWER: bool = cfg!(any(target_os = "linux", windows));
+
 fn viewable_media(row: &MessageRow) -> bool {
     // Videos (inline and round video notes) ride the lightbox in both
     // layouts: it carries the bottom controller and keyboard navigation,
     // and fullscreen opens from the inline controls too.
     image_message(row)
         || matches!(row.kind.as_str(), "gif" | "sticker")
-        || (cfg!(target_os = "linux") && row.playable && matches!(row.kind.as_str(), "video" | "round"))
+        || (VIDEO_VIEWER && row.playable && matches!(row.kind.as_str(), "video" | "round"))
 }
 
 /// Visual v2 plays inline videos in the lightbox (Telegram Web A).
 fn v2_video_viewable(ctx: &egui::Context, row: &MessageRow) -> bool {
-    cfg!(target_os = "linux") && crate::theme::is_visual_v2(ctx) && row.kind == "video" && row.playable
+    VIDEO_VIEWER && crate::theme::is_visual_v2(ctx) && row.kind == "video" && row.playable
 }
 
 /// Own single media whose caption the composer can edit through
@@ -3675,6 +3715,10 @@ pub(crate) enum Request {
     NotificationPreferences(NotificationPreferences),
     FetchTelegramThemes { sequence: u64 },
     SetTelegramChatTheme { peer: i64, emoticon: Option<String> },
+    /// The background and theme Telegram keeps for one chat.
+    ChatBackground(i64),
+    BackgroundGallery,
+    BackgroundFile(Box<rustgram_core::wallpapers::Wallpaper>),
     ActiveChat(Option<i64>),
     SaveApiKeys(i32, PasscodeSecret),
     RequestCode(String),
@@ -3708,6 +3752,8 @@ pub(crate) enum Request {
         never_allow: Vec<i64>,
     },
     Sessions,
+    /// One session by its hash, or all but this one.
+    EndSession(Option<i64>),
     CloudPassword,
     SaveFolder(Folder),
     SharedLinks(i32),
@@ -4790,6 +4836,11 @@ pub(crate) enum Update {
     Dialogs(Result<Vec<DialogRow>, String>),
     TelegramThemes { sequence: u64, result: Result<Vec<rustgram_core::themes::SharedTelegramTheme>, String> },
     TelegramThemeApplied { peer: i64, emoticon: Option<String>, result: Result<(), String> },
+    ChatBackground(i64, Result<rustgram_core::wallpapers::ChatBackground, String>),
+    BackgroundGallery(Result<Vec<rustgram_core::wallpapers::Wallpaper>, String>),
+    BackgroundThumb(String, ColorImage),
+    /// A background's file is in the cache, or could not be downloaded.
+    BackgroundFile(String, Result<(), String>),
     /// Answer to `Request::FetchStories`: the sidebar stories bar rows.
     StoriesBar(Result<Vec<actions::StoriesBarEntry>, String>),
     /// Answer to `Request::FetchStoryItems`: one peer's viewer rows.
@@ -4821,6 +4872,7 @@ pub(crate) enum Update {
         Result<privacy::PrivacySetting, String>,
     ),
     Sessions(Result<Vec<privacy::SessionRow>, String>),
+    SessionEnded(Option<i64>, Result<(), String>),
     CloudPassword(Result<privacy::CloudPasswordStatus, String>),
     Folders(Result<Vec<Folder>, String>),
     FolderSaved(Result<Vec<Folder>, String>),
@@ -8176,6 +8228,7 @@ fn worker(
             let update = match request {
                 Request::CacheSize | Request::CacheUsage | Request::ClearCache => continue,
                 Request::FetchTelegramThemes { .. } | Request::SetTelegramChatTheme { .. } => continue,
+                Request::ChatBackground(_) | Request::BackgroundGallery | Request::BackgroundFile(_) => continue,
                 Request::MyAccount => continue,
                 Request::CallStart(_) | Request::CallAccept(_) | Request::CallReject(_)
                 | Request::CallHangup(_) | Request::CallSetMuted(_, _) => continue,
@@ -8251,6 +8304,7 @@ fn worker(
                 | Request::PrivacySetting(_)
                 | Request::SavePrivacy { .. }
                 | Request::Sessions
+                | Request::EndSession(_)
                 | Request::CloudPassword
                 | Request::SaveFolder(_)
                 | Request::SharedLinks(_)
@@ -8572,6 +8626,34 @@ fn publish_voice_call_result(
     }
 }
 
+const RECONNECT_DELAY: Duration = Duration::from_secs(20);
+
+/// The worker's next request. While reconnecting it is a new `Dialogs` attempt
+/// once `retry_at` passes: the UI may never paint (occluded window, headless
+/// MCP), so the retry cannot depend on it. Once connected, the requests that
+/// waited for the connection go first. `None` when the UI is gone.
+fn next_request(
+    requests: &mpsc::Receiver<Request>,
+    deferred: &mut VecDeque<Request>,
+    connected: bool,
+    retry_at: &mut Option<Instant>,
+) -> Option<Request> {
+    if connected {
+        *retry_at = None;
+        if let Some(request) = deferred.pop_front() {
+            return Some(request);
+        }
+    }
+    let Some(at) = *retry_at else {
+        return requests.recv().ok();
+    };
+    match requests.recv_timeout(at.saturating_duration_since(Instant::now())) {
+        Ok(request) => Some(request),
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(Request::Dialogs),
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+    }
+}
+
 fn online_worker(
     profile: Result<Profile, String>,
     ctx: egui::Context,
@@ -8776,7 +8858,10 @@ fn online_worker(
         Arc::new(Mutex::new(HashMap::new()));
     // Download of the photo open in the viewer.
     let mut viewer_fetch: Option<tokio::task::JoinHandle<()>> = None;
-    for request in requests {
+    // While the connection fails: when to try again, and what waits for it.
+    let mut retry_at: Option<Instant> = None;
+    let mut deferred = VecDeque::new();
+    while let Some(request) = next_request(&requests, &mut deferred, connected, &mut retry_at) {
         let request = match request {
             Request::CancelAttachments { job_id } => {
                 if let Ok(cancellations) = attachment_cancellations.lock()
@@ -9020,6 +9105,11 @@ fn online_worker(
                     | Request::LocalRecords { .. } | Request::ForgetDeleted { .. }
             )
         {
+            if retry_at.is_some() && !matches!(request, Request::Dialogs) {
+                // The network is down, not the account: serve it once back.
+                deferred.push_back(request);
+                continue;
+            }
             if let Request::Attach { job_id, peer, .. } = request {
                 // The queue waits for an outcome; a dropped job would stall it.
                 sink.publish(Update::SentAttachments {
@@ -9046,6 +9136,12 @@ fn online_worker(
                     Err(_) => Err("Tempo de conexão esgotado. Tente novamente.".into()),
                 }
             });
+            // Only a failed connection is retried: the sign-in steps wait for
+            // the user, whose requests this same loop must keep serving.
+            retry_at = state.is_err().then(|| Instant::now() + RECONNECT_DELAY);
+            if state.as_ref().is_ok_and(|state| !matches!(state, UiState::Ready { .. })) {
+                deferred.clear();
+            }
             match state {
                 Ok(UiState::Ready { me }) => {
                     connected = true;
@@ -9069,47 +9165,7 @@ fn online_worker(
                 Err(error) => sink.publish(Update::Connected(Err(error))),
             }
             if !connected {
-                // Headless MCP mode: the UI may never paint (occluded window,
-                // no frames to drain updates), so the connect retry cannot
-                // wait for a UI-driven `request_dialogs()`. Poll on our own
-                // until the session comes up, then resume serving requests.
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(20));
-                    let state = runtime.block_on(async {
-                        tokio::time::timeout(std::time::Duration::from_secs(15), telegram.state())
-                            .await
-                            .map(|r| r.map_err(live_error))
-                            .unwrap_or_else(|_| Err("connect timeout".into()))
-                    });
-                    match state {
-                        Ok(UiState::Ready { me }) => {
-                            connected = true;
-                            sink.publish(Update::Connected(Ok(())));
-                            sink.publish(Update::SelfPremium(me.premium));
-                            let folders_telegram = Arc::clone(&telegram);
-                            let folders_sink = sink.clone();
-                            runtime.spawn(async move {
-                                let folders = online::folders(&folders_telegram, me.id)
-                                    .await
-                                    .map_err(live_error);
-                                folders_sink.publish(Update::Folders(folders));
-                            });
-                            break;
-                        }
-                        Ok(UiState::Locked) => sink.publish(Update::Locked),
-                        Ok(UiState::NeedPhone) => sink.publish(Update::PhoneRequired),
-                        Ok(UiState::NeedKeys) => sink.publish(Update::LoginNeedsKeys),
-                        Ok(_) => sink.publish(Update::Connected(Err(
-                            "Continue signing in from the phone screen.".into(),
-                        ))),
-                        Err(error) => sink.publish(Update::Connected(Err(error))),
-                    }
-                    if connected {
-                        break;
-                    }
-                }
-                // Connected now: serve the queued `Dialogs` request below
-                // instead of dropping it (the list stayed on the stale cache).
+                continue;
             }
         }
         match request {
@@ -9214,10 +9270,14 @@ fn online_worker(
                 }
             }
             Request::FetchTelegramThemes { sequence } => {
-                let result = runtime
-                    .block_on(rustgram_core::themes::telegram_themes(&telegram))
-                    .map_err(live_error);
-                sink.publish(Update::TelegramThemes { sequence, result });
+                // Never waited for here: pictures and clips queue behind this.
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let started = Instant::now();
+                    let result = rustgram_core::themes::telegram_themes(&telegram).await.map_err(live_error);
+                    rustgram_core::timing::mark("themes: catalog", started);
+                    sink.publish(Update::TelegramThemes { sequence, result });
+                });
             }
             Request::SetTelegramChatTheme { peer, emoticon } => {
                 let result = runtime.block_on(rustgram_core::themes::apply_shared_chat_theme(
@@ -9227,15 +9287,59 @@ fn online_worker(
                 ));
                 sink.publish(Update::TelegramThemeApplied { peer, emoticon, result: result.map_err(live_error) });
             }
+            Request::ChatBackground(peer) => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let started = Instant::now();
+                    let result = rustgram_core::wallpapers::chat_background(&telegram, peer).await;
+                    rustgram_core::timing::mark("background: of the chat", started);
+                    sink.publish(Update::ChatBackground(peer, result.map_err(live_error)));
+                });
+            }
+            Request::BackgroundFile(paper) => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = rustgram_core::wallpapers::download(&telegram, &paper).await;
+                    sink.publish(Update::BackgroundFile(paper.key(), result.map_err(live_error)));
+                });
+            }
+            Request::BackgroundGallery => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let papers = match rustgram_core::wallpapers::gallery(&telegram).await {
+                        Ok(papers) => papers,
+                        Err(error) => {
+                            sink.publish(Update::BackgroundGallery(Err(live_error(error))));
+                            return;
+                        }
+                    };
+                    sink.publish(Update::BackgroundGallery(Ok(papers.clone())));
+                    for paper in papers {
+                        let (sink, telegram) = (sink.clone(), telegram.clone());
+                        tokio::spawn(async move {
+                            // Without its picture the card just stays plain.
+                            let Ok(file) = rustgram_core::wallpapers::thumbnail(&telegram, &paper).await else { return };
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Ok(image) = crate::chat_background::compose(&paper, file.as_deref(), crate::chat_background::THUMB) {
+                                    sink.publish(Update::BackgroundThumb(paper.key(), crate::chat_background::color_image(&image)));
+                                }
+                            }).await;
+                        });
+                    }
+                });
+            }
             Request::FetchStories => {
-                let result = runtime.block_on(actions::stories_bar(&telegram));
-                sink.publish(Update::StoriesBar(result.map_err(live_error)));
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::stories_bar(&telegram).await;
+                    sink.publish(Update::StoriesBar(result.map_err(live_error)));
+                });
             }
             Request::FetchStoryItems { peer, id } => {
-                let result = runtime.block_on(actions::stories_items(&telegram, peer, &[id]));
-                sink.publish(Update::StoryItems {
-                    peer,
-                    entries: result.map_err(live_error),
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = actions::stories_items(&telegram, peer, &[id]).await;
+                    sink.publish(Update::StoryItems { peer, entries: result.map_err(live_error) });
                 });
             }
             Request::StoryMedia { peer, story_id } => {
@@ -9426,6 +9530,12 @@ fn online_worker(
                     .block_on(privacy::sessions(&telegram))
                     .map_err(live_error);
                 sink.publish(Update::Sessions(result));
+            }
+            Request::EndSession(hash) => {
+                let result = runtime
+                    .block_on(privacy::end_session(&telegram, hash))
+                    .map_err(live_error);
+                sink.publish(Update::SessionEnded(hash, result));
             }
             Request::CloudPassword => {
                 let result = runtime
@@ -10080,7 +10190,7 @@ fn online_worker(
                         sink.publish(Update::PickerThumbnail(media.id, image));
                     }
                     if animate {
-                        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+                        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
                         let _permit = SLOTS.acquire().await;
                         if let Ok(path) = actions::composer_gif_file(&telegram, &media).await
                             && let Ok(Some(frames)) = tokio::task::spawn_blocking(move || {
@@ -11526,7 +11636,7 @@ fn database<'a>(
     Ok(connection.as_ref().unwrap())
 }
 
-fn avatar(root: &Path, peer: i64, photo: i64) -> Option<ColorImage> {
+pub fn avatar(root: &Path, peer: i64, photo: i64) -> Option<ColorImage> {
     let path = root.join("avatars").join(format!("{peer}_{photo}.jpg"));
     if !path
         .metadata()
@@ -12945,6 +13055,40 @@ fn settings_text(source: &str, language: &str) -> String {
     let portuguese = match source {
         "Settings" => "Configurações",
         "Search settings" => "Buscar configurações",
+        "Confirm your country and enter your phone number." => "Confirme o país e informe seu número de telefone.",
+        "Choose a country" => "Escolha um país",
+        "Search countries" => "Buscar países",
+        "Phone number" => "Número de telefone",
+        "Next" => "Avançar",
+        "Sign in with QR code" => "Entrar com QR Code",
+        "Configure your Telegram API keys on this device." => "Configure suas chaves da API do Telegram neste dispositivo.",
+        "Get keys from my.telegram.org" => "Obter chaves em my.telegram.org",
+        "Save and continue" => "Salvar e continuar",
+        "Enter a positive API ID and a 32-digit hexadecimal hash." => "Informe um API ID positivo e um hash hexadecimal de 32 dígitos.",
+        "The sign-in service is unavailable." => "O serviço de login não está disponível.",
+        "On your phone, open Telegram, go to Settings > Devices > Link Desktop Device and scan this code." => "No celular, abra o Telegram, vá em Configurações > Dispositivos > Conectar dispositivo e escaneie este código.",
+        "Try again" => "Tentar novamente",
+        "Use phone number" => "Usar número de telefone",
+        "Login code" => "Código de login",
+        "We sent the code to the Telegram app on your other device." => "Enviamos o código para o app do Telegram no seu outro dispositivo.",
+        "We sent the code by SMS." => "Enviamos o código por SMS.",
+        "You will get the code in a phone call." => "Você receberá o código em uma ligação.",
+        "We sent the code to your email." => "Enviamos o código para o seu e-mail.",
+        "We sent the code to Fragment." => "Enviamos o código para o Fragment.",
+        "Enter the code Telegram sent you." => "Digite o código que o Telegram enviou.",
+        "Continue" => "Continuar",
+        "Change phone number" => "Alterar número de telefone",
+        "Two-Step Verification" => "Verificação em duas etapas",
+        "Your account is protected with an additional password." => "Sua conta está protegida por uma senha adicional.",
+        "Enter a phone number with 5 to 15 digits." => "Informe um número de telefone com 5 a 15 dígitos.",
+        "Enter a valid phone number." => "Informe um número de telefone válido.",
+        "The login code is incomplete." => "O código está incompleto.",
+        "Enter your two-step verification password." => "Digite sua senha da verificação em duas etapas.",
+        "Enter the login code." => "Digite o código de login.",
+        "That login code is incorrect. Try again." => "Código incorreto. Tente novamente.",
+        "That login code has expired. Request a new one." => "O código expirou. Peça um novo.",
+        "That two-step verification password is incorrect." => "Senha incorreta.",
+        "Could not connect to Telegram. Try again." => "Não foi possível conectar ao Telegram. Tente novamente.",
         "Appearance" => "Aparência",
         "No categories found" => "Nenhuma categoria encontrada",
         "My Account" => "Minha conta",
@@ -13034,6 +13178,12 @@ fn settings_text(source: &str, language: &str) -> String {
         "Devices" => "Dispositivos",
         "Chat wallpaper" => "Papel de parede",
         "Solid color" => "Cor sólida",
+        "Telegram gallery" => "Galeria do Telegram",
+        "Changes this device only. A chat with its own background keeps it." => {
+            "Muda só neste aparelho. Uma conversa com fundo próprio continua com o dela."
+        }
+        "Connect to load the gallery." => "Conecte-se para carregar a galeria.",
+        "Background" => "Fundo",
         "Log Out" => "Sair da conta",
         "Large Emoji" => "Emojis grandes",
         "Show emoji-only messages at a larger size." => "Ampliar mensagens que contêm apenas emojis.",
@@ -13285,7 +13435,11 @@ fn settings_text(source: &str, language: &str) -> String {
         "Loading sessions…" => "Carregando sessões…",
         "No active sessions found." => "Nenhuma sessão ativa encontrada.",
         "Current session" => "Sessão atual",
-        "Signing out of other devices is not available yet." => "Ainda não é possível encerrar sessões em outros dispositivos.",
+        "End session" => "Encerrar sessão",
+        "End all other sessions" => "Encerrar todas as outras sessões",
+        "Session ended" => "Sessão encerrada",
+        "The device will need to sign in again." => "Será preciso entrar de novo no aparelho.",
+        "Telegram only allows this 24 hours after signing in on this device." => "O Telegram só permite isso 24 horas depois de entrar neste aparelho.",
         "Could not load sessions." => "Não foi possível carregar as sessões.",
         "Loading password status…" => "Carregando status da senha…",
         "A cloud password is set." => "Há uma senha na nuvem definida.",
@@ -13794,42 +13948,6 @@ fn info_media_row(kind: &str) -> Option<(Icon, &'static str, &'static str, Optio
         "gif" => (Icon::Gif, "GIF", "GIFs", Some(SharedMediaTab::Gifs)),
         _ => return None,
     })
-}
-
-fn info_action_button(
-    ui: &mut Ui,
-    id: &'static str,
-    icon: Icon,
-    label: &str,
-    enabled: bool,
-) -> egui::Response {
-    let colors = crate::theme::current(ui.ctx()).colors;
-    // A fixed cell keeps the row compact inside the centered layout; the
-    // caption is painted under the icon so the cell stays one widget.
-    let (cell, _) = ui.allocate_exact_size(vec2(64.0, 48.0), egui::Sense::hover());
-    let response = icon_button(
-        ui,
-        Rect::from_center_size(
-            pos2(cell.center().x, cell.top() + 19.0),
-            vec2(cell.width(), 38.0),
-        ),
-        id,
-        icon,
-        colors.menu_icon_fg,
-        enabled,
-    );
-    ui.painter().text(
-        pos2(cell.center().x, cell.bottom() - 6.0),
-        Align2::CENTER_CENTER,
-        label,
-        appearance::themed_font(ui.ctx(), appearance::STYLE_SMALL),
-        if enabled {
-            colors.dialogs_text_fg
-        } else {
-            colors.dialogs_text_fg.gamma_multiply(0.55)
-        },
-    );
-    response
 }
 
 #[derive(Default)]
@@ -14449,7 +14567,23 @@ struct PickerState {
     emoji_jump: Option<usize>,
     manage_sticker_sets: bool,
     gifs: GifSearch,
+    /// The emoji button opens the side column instead of the popup.
+    docked: bool,
+    /// The side column is open (Info and Contacts go in front of it).
+    side_open: bool,
+    /// The window and the chat have room for the side column now.
+    can_dock: bool,
+    /// Drawing in the side column, not in the popup.
+    in_side: bool,
+    /// The side column has asked for its collections since it opened.
+    side_loaded: bool,
+    /// Clicks for the layout, which runs before the composer.
+    dock_clicked: bool,
+    side_clicked: bool,
 }
+
+/// tdesktop's row of GIF searches (`gif_search_emojies`).
+const GIF_EMOJIS: [&str; 10] = ["👍", "😘", "😍", "😡", "🥳", "😂", "😮", "🙄", "😎", "👎"];
 
 /// The online GIF search behind the picker's field and the composer's `@gif`.
 #[derive(Default)]
@@ -14682,6 +14816,13 @@ impl PickerState {
             emoji_jump: None,
             manage_sticker_sets: false,
             gifs: GifSearch::default(),
+            docked: false,
+            side_open: false,
+            can_dock: false,
+            in_side: false,
+            side_loaded: false,
+            dock_clicked: false,
+            side_clicked: false,
         }
     }
 
@@ -14713,6 +14854,11 @@ impl PickerState {
         self.sets_pending
     }
 
+    /// Whether the emoji button works the side column.
+    fn uses_side(&self) -> bool {
+        self.docked && self.can_dock
+    }
+
     fn open(&mut self, connected: bool, request: &mpsc::Sender<Request>) {
         // Packs change on other devices and their file references expire.
         if connected && self.sets_at.is_some_and(|at| at.elapsed() > STICKER_SETS_AGE) {
@@ -14741,7 +14887,9 @@ impl PickerState {
         let mut chosen_set_action = None;
         let connected = connected || self.fixture_connected;
         let v2 = crate::theme::is_visual_v2(ui.ctx());
-        set_picker_bounds(ui, v2);
+        if !self.in_side {
+            set_picker_bounds(ui, v2);
+        }
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         self.show_tab_bar(ui, connected, request);
         let hint = match self.tab {
@@ -14915,7 +15063,9 @@ impl PickerState {
                     record_emoji_use(emoji_recents, &emoji);
                     draft.insert_at_selection(&emoji);
                     *refocus_editor = true;
-                    ui.close();
+                    if !self.in_side {
+                        ui.close();
+                    }
                 }
                 if sections.iter().all(|(_, emojis, _)| emojis.is_empty()) {
                     ui.label(
@@ -15030,9 +15180,12 @@ impl PickerState {
                     ui.label(error);
                 } else if tab == PickerTab::Stickers {
                     // Grouped under one titled section per installed set.
-                    let sets = self.sticker_sets.clone().unwrap_or_default();
+                    // Moved out while drawing, not cloned on every frame.
+                    let all = self.sticker_sets.take().unwrap_or_default();
+                    let found = (!query.is_empty()).then(|| search_stickers(&all, &query));
+                    let sets = found.as_ref().unwrap_or(&all);
                     if sets.is_empty() {
-                        ui.label("Nenhum sticker salvo");
+                        ui.label(if query.is_empty() { "Nenhum sticker salvo" } else { "Nenhum resultado" });
                     } else {
                         let mut section_tops = Vec::with_capacity(sets.len());
                         let scroll = egui::ScrollArea::vertical()
@@ -15053,7 +15206,15 @@ impl PickerState {
                                     ));
                                     // tdesktop shows the favorites row untitled.
                                     if set.title.as_deref() != Some("Favoritos") {
-                                    ui.horizontal(|ui| {
+                                    let (header, _) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 20.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    if ui.is_rect_visible(header) {
+                                    let row = egui::UiBuilder::new()
+                                        .max_rect(header)
+                                        .layout(egui::Layout::left_to_right(egui::Align::Center));
+                                    ui.scope_builder(row, |ui| {
                                         ui.label(
                                             egui::RichText::new(
                                                 set.title
@@ -15082,11 +15243,11 @@ impl PickerState {
                                         }
                                     });
                                     }
-                                    let assets = set.items.clone();
+                                    }
                                     self.media_tiles(
                                         ui,
                                         request,
-                                        &assets,
+                                        &set.items,
                                         tab,
                                         connected,
                                         send_as_id,
@@ -15098,11 +15259,15 @@ impl PickerState {
                                 }
                             });
                         self.sticker_jump = None;
-                        if let Some(first_visible) = section_tops.iter().rposition(|top| *top <= scroll.inner_rect.top() + 12.0) {
+                        if query.is_empty() && let Some(first_visible) = section_tops.iter().rposition(|top| *top <= scroll.inner_rect.top() + 12.0) {
                             self.sticker_section = first_visible;
                         }
                     }
+                    self.sticker_sets = Some(all);
                 } else {
+                    let grid = vec2(ui.available_width(), (ui.available_height() - 40.0).max(60.0));
+                    ui.allocate_ui(grid, |ui| {
+                    ui.set_min_size(grid);
                     let matching = self.media.get(&tab).cloned().unwrap_or_default();
                     if !query.is_empty() {
                         self.gif_results(ui, request, &query, connected, send_as_id, sending, peer, composing);
@@ -15127,19 +15292,25 @@ impl PickerState {
                                 );
                             });
                     }
+                    });
+                    self.show_gif_footer(ui);
                 }
             }
         }
         if self.tab == PickerTab::Stickers {
-            let sets = self.sticker_sets.clone().unwrap_or_default();
-            self.show_sticker_nav(ui, request, connected, &sets);
+            let sets = self.sticker_sets.take();
+            self.show_sticker_nav(ui, request, connected, sets.as_deref().unwrap_or_default());
+            self.sticker_sets = sets;
+            // The packs' icons go to a place in the whole list.
+            if self.sticker_jump.is_some() {
+                self.query.clear();
+            }
         }
         chosen_set_action
     }
 
     /// The sticker/GIF tile grid with its click-to-send handling. Tiles are
     /// caption-free like tdesktop's panel; the label shows on hover.
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn media_tiles(
         &mut self,
@@ -15217,27 +15388,40 @@ impl PickerState {
             }
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            for (index, asset) in assets.iter().enumerate() {
-                let label = if asset.label.is_empty() {
+        // One rectangle for the whole pack, and widgets only for the tiles in
+        // view: a collection has thousands.
+        let gap = ui.spacing().item_spacing;
+        let width = ui.available_width();
+        let columns = (((width + gap.x) / (size + gap.x) + 0.01) as usize).max(1);
+        let cell = vec2((width + gap.x) / columns as f32, size + gap.y);
+        let rows = assets.len().div_ceil(columns);
+        let (grid, _) =
+            ui.allocate_exact_size(vec2(width, (rows as f32 * cell.y - gap.y).max(0.0)), egui::Sense::hover());
+        let clip = ui.clip_rect();
+        let row_at = |y: f32| (((y - grid.top()) / cell.y).max(0.0) as usize).min(rows);
+        let visible = row_at(clip.top()) * columns..((row_at(clip.bottom()) + 1) * columns).min(assets.len());
+        for index in visible {
+            let asset = &assets[index];
+            let corner = grid.min + vec2((index % columns) as f32 * cell.x, (index / columns) as f32 * cell.y);
+            let rect = Rect::from_min_size(corner, vec2(size, size));
+            let response = ui.interact(
+                rect,
+                ui.id().with(("picker-sticker", asset.id)),
+                if enabled { egui::Sense::click() } else { egui::Sense::hover() },
+            );
+            let texture = self.tile_texture(ui.ctx(), request, asset, tab, size);
+            paint_picker_tile(ui, rect, response.hovered(), texture, "✨", size);
+            if response.clicked() {
+                self.send_tile(ui, request, asset, tab, send_as_id, sending, peer, composing);
+            }
+            response.on_hover_ui(|ui| {
+                ui.label(if asset.label.is_empty() {
                     format!("{} {}", tab.label(), index + 1)
                 } else {
                     asset.label.clone()
-                };
-                let response = picker_tile(
-                    ui,
-                    |ctx| self.tile_texture(ctx, request, asset, tab, size),
-                    if tab == PickerTab::Stickers { "✨" } else { "GIF" },
-                    enabled,
-                    size,
-                    None,
-                )
-                .on_hover_text(&label);
-                if response.clicked() {
-                    self.send_tile(ui, request, asset, tab, send_as_id, sending, peer, composing);
-                }
-            }
-        });
+                });
+            });
+        }
     }
 
     /// Asks for a tile's still picture unless it is here or on its way.
@@ -15336,7 +15520,9 @@ impl PickerState {
             if reply.is_some() {
                 *composing = None;
             }
-            ui.close();
+            if !self.in_side {
+                ui.close();
+            }
         }
     }
 
@@ -15344,8 +15530,24 @@ impl PickerState {
     /// under the active tab, instead of selectable-label chips.
     fn show_tab_bar(&mut self, ui: &mut Ui, connected: bool, request: &mpsc::Sender<Request>) {
         let theme = crate::theme::current(ui.ctx());
-        let (bar, _) =
+        let (mut bar, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), 33.0), egui::Sense::hover());
+        if self.can_dock || self.in_side {
+            let (icon, hint) = if self.in_side {
+                (Icon::Unpin, "Voltar para a janela")
+            } else {
+                (Icon::Pin, "Fixar na lateral")
+            };
+            let pin = Rect::from_center_size(bar.right_center() - vec2(15.0, 0.0), vec2(30.0, 30.0));
+            if crate::widgets::icon_button_with_hint(ui, pin, "picker-dock", icon, 18.0, true, hint).clicked() {
+                self.dock_clicked = true;
+                ui.ctx().request_repaint();
+                if !self.in_side {
+                    ui.close();
+                }
+            }
+            bar.max.x -= 34.0;
+        }
         let segment = bar.width() / 3.0;
         for (index, tab) in [PickerTab::Emoji, PickerTab::Stickers, PickerTab::Gifs]
             .into_iter()
@@ -15392,6 +15594,25 @@ impl PickerState {
                     2.0,
                     theme.colors.slider_bg_active,
                 );
+            }
+        }
+    }
+
+    /// The saved GIFs and tdesktop's emoji searches.
+    fn show_gif_footer(&mut self, ui: &mut Ui) {
+        let colors = crate::theme::current(ui.ctx()).colors;
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), egui::Sense::hover());
+        let cell = vec2(bar.width() / (GIF_EMOJIS.len() + 1) as f32, bar.height());
+        for (index, search) in std::iter::once("").chain(GIF_EMOJIS).enumerate() {
+            let rect = Rect::from_min_size(bar.min + vec2(index as f32 * cell.x, 0.0), cell);
+            let response = ui.interact(rect, ui.id().with(("gif-search", index)), egui::Sense::click());
+            if self.query == search || response.hovered() {
+                ui.painter().rect_filled(rect.shrink(1.0), 8.0, colors.dialogs_bg_over);
+            }
+            let (icon, hint) = if search.is_empty() { ("🕘", "GIFs salvos") } else { (search, "Buscar GIFs") };
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(18.0), colors.window_fg);
+            if response.on_hover_text(hint).clicked() {
+                self.query = search.to_owned();
             }
         }
     }
@@ -15501,6 +15722,48 @@ impl PickerState {
             }
         });
     }
+}
+
+#[test]
+fn a_big_sticker_collection_lays_out_only_the_visible_tiles() {
+    let ctx = egui::Context::default();
+    let mut picker = PickerState::new(&ctx);
+    picker.tab = PickerTab::Stickers;
+    picker.fixture_connected = true;
+    picker.sticker_sets = Some(
+        (0..60)
+            .map(|set| PickerStickerSet {
+                title: Some(format!("Pacote {set}")),
+                short_name: format!("pacote{set}"),
+                archived: false,
+                items: (0..50).map(|item| Arc::new(actions::preview_sticker(set * 50 + item + 1, "Sol"))).collect(),
+            })
+            .collect(),
+    );
+    let (request, _requests) = mpsc::channel();
+    let mut widgets = 0;
+    let mut spent = Duration::ZERO;
+    for _ in 0..12 {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 700.0))),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let mut output = ctx.run_ui(input, |ui| {
+            picker.show(
+                ui, &request, true, None, &mut None, 1, &mut None, &mut ComposerDraft::default(),
+                &mut false, &mut Vec::new(), &mut 0,
+            );
+            widgets = ui.ctx().viewport(|viewport| {
+                viewport.this_pass.widgets.layers().map(|(_, widgets)| widgets.len()).sum::<usize>()
+            });
+        });
+        output.textures_delta.clear();
+        spent = started.elapsed();
+    }
+    println!("{widgets} widgets, {spent:?} a frame");
+    // It was 6262; the packs' headers and icons are most of what is left.
+    assert!(widgets < 800, "{widgets} widgets for 3000 stickers");
 }
 
 pub struct CacheChat {
@@ -15839,6 +16102,9 @@ pub struct CacheChat {
     privacy_sessions_loading: bool,
     privacy_sessions_requested: bool,
     privacy_sessions_error: Option<String>,
+    /// Asks before ending this session, or all the others for `Some(None)`.
+    confirm_end_session: Option<Option<i64>>,
+    ending_session: bool,
     privacy_cloud_password: Option<privacy::CloudPasswordStatus>,
     privacy_cloud_password_loading: bool,
     privacy_cloud_password_requested: bool,
@@ -15916,6 +16182,7 @@ pub struct CacheChat {
     wallpaper: Option<TextureHandle>,
     wallpaper_pattern: bool,
     wallpaper_index: u8,
+    backgrounds: crate::chat_background::Backgrounds,
     wallpaper_menu_open: bool,
     /// Set by a preference change that must survive a kill: eframe then
     /// saves on the next frame instead of waiting for its 30 s autosave.
@@ -15925,12 +16192,14 @@ pub struct CacheChat {
     /// The right column (Info or Contacts) and the profile box sliding in and out.
     side_slide: crate::motion::Slide,
     info_modal_slide: crate::motion::Slide,
-    /// `(contacts_open, info_open)` of the last frame: only a change here
-    /// animates the column, never a window resize or a chat switch.
-    side_flags: (bool, bool),
+    /// Contacts, Info and the picker's column open in the last frame: only a
+    /// change here animates the column, never a window resize or a chat switch.
+    side_flags: (bool, bool, bool),
     /// Whether the column last held Contacts, and the profile and media page
     /// last shown, so that they stay drawn while they leave.
     side_contacts: bool,
+    /// The same for the emoji, sticker and GIF panel.
+    side_picker: bool,
     info_shown: (Option<i64>, Option<SharedMediaTab>),
     topics_open: bool,
     shortcuts_open: bool,
@@ -16652,11 +16921,7 @@ impl CacheChat {
         let phone_country_iso = if login_fixture {
             "US"
         } else {
-            ["LC_ALL", "LC_MESSAGES", "LANG"]
-                .into_iter()
-                .find_map(|key| std::env::var(key).ok())
-                .as_deref()
-                .and_then(crate::countries::from_locale)
+            crate::countries::from_locale(&crate::rich_text::system_language())
                 .map_or("US", |country| country.iso)
         }
         .to_owned();
@@ -16927,6 +17192,8 @@ impl CacheChat {
             chats::set_local_records(preferences.keep_deleted_messages, preferences.estimate_activity);
         }
         let power_saving = preferences.power_saving.normalized();
+        // With --fixture-sticker-manage: `--fixture-picker-side[=gifs|=emoji]`.
+        let picker_side_fixture = std::env::args().find(|arg| arg.starts_with("--fixture-picker-side"));
         let mut app = Self {
             viewer_fullscreen_restore: None,
             window_focused: true,
@@ -17046,8 +17313,9 @@ impl CacheChat {
             info_modal: false,
             side_slide: Default::default(),
             info_modal_slide: Default::default(),
-            side_flags: (false, false),
+            side_flags: (false, false, false),
             side_contacts: false,
+            side_picker: false,
             info_shown: (None, None),
             shared_media_pending: HashMap::new(),
             shared_media: HashMap::new(),
@@ -17250,6 +17518,8 @@ impl CacheChat {
             privacy_sessions_loading: false,
             privacy_sessions_requested: privacy_settings_fixture || privacy_editor_fixture,
             privacy_sessions_error: None,
+            confirm_end_session: None,
+            ending_session: false,
             privacy_cloud_password: if privacy_settings_fixture || privacy_editor_fixture {
                 Some(privacy::CloudPasswordStatus {
                     set: true,
@@ -17347,6 +17617,7 @@ impl CacheChat {
             )),
             wallpaper_pattern: preferences.wallpaper_pattern,
             wallpaper_index: preferences.wallpaper_index,
+            backgrounds: crate::chat_background::Backgrounds::new(preferences.telegram_wallpaper.clone(), preferences.chat_backgrounds.clone()),
             wallpaper_menu_open: false,
             save_now: false,
             live,
@@ -17407,7 +17678,11 @@ impl CacheChat {
             pending_previews: HashMap::new(),
             attachment_thumbnails: HashMap::new(),
             attachment_media: crate::attachment_media::AttachmentMediaCache::default(),
-            picker: PickerState::new(ctx),
+            picker: PickerState {
+                docked: preferences.picker_docked || picker_side_fixture.is_some(),
+                side_open: preferences.picker_open || picker_side_fixture.is_some(),
+                ..PickerState::new(ctx)
+            },
             emoji_recents: preferences.emoji_recents.clone(),
             emoji_skin_tone: preferences.emoji_skin_tone.min(5),
             picker_fixture_popup: false,
@@ -18423,7 +18698,19 @@ impl CacheChat {
                 },
             ]);
             app.picker.fixture_connected = true;
-            app.picker_fixture_popup = true;
+            app.picker_fixture_popup = picker_side_fixture.is_none();
+            match picker_side_fixture.as_deref() {
+                Some(arg) if arg.ends_with("=emoji") => app.picker.tab = PickerTab::Emoji,
+                Some(arg) if arg.ends_with("=gifs") => {
+                    app.picker.tab = PickerTab::Gifs;
+                    let gifs = (910..922).map(|id| Arc::new(actions::preview_sticker(id, "GIF"))).collect();
+                    app.picker.media.insert(PickerTab::Gifs, gifs);
+                    let frames = picker_frames(crate::GIF.to_vec()).unwrap_or_default();
+                    let frames: Vec<_> = frames.into_iter().map(Arc::new).collect();
+                    app.picker.loops.extend((910..922).map(|id| (id, (frames.clone(), usize::MAX))));
+                }
+                _ => {}
+            }
         } else if italic_entities_fixture {
             let (dialog, history, pinned) = italic_entities_fixture_data();
             app.peer = Some(dialog.id);
@@ -21266,6 +21553,7 @@ impl CacheChat {
             ui.weak(settings_text("No active sessions found.", &self.language));
         }
         let sessions = self.privacy_sessions.clone();
+        let can_end = self.live && self.connected && !self.ending_session;
         for (index, session) in sessions.iter().enumerate() {
             if index > 0 {
                 ui.add_space(8.0);
@@ -21277,6 +21565,8 @@ impl CacheChat {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if session.current {
                         ui.colored_label(theme.colors.window_active_text_fg, settings_text("Current session", &self.language));
+                    } else if ui.add_enabled(can_end, egui::Button::new(settings_text("End session", &self.language))).clicked() {
+                        self.confirm_end_session = Some(Some(session.hash));
                     }
                 });
             });
@@ -21343,14 +21633,49 @@ impl CacheChat {
                     .color(theme.colors.dialogs_text_fg),
             );
         }
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(settings_text("Signing out of other devices is not available yet.", &self.language))
-                .small()
-                .color(theme.colors.dialogs_text_fg),
+        if sessions.iter().any(|session| !session.current) {
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            let text = egui::RichText::new(settings_text("End all other sessions", &self.language))
+                .color(theme.colors.attention_button_fg);
+            if ui.add_enabled(can_end, egui::Button::new(text)).clicked() {
+                self.confirm_end_session = Some(None);
+            }
+        }
+    }
+
+    fn end_session_window(&mut self, ctx: &egui::Context) {
+        let Some(hash) = self.confirm_end_session else {
+            return;
+        };
+        let device = self.privacy_sessions.iter().find(|row| Some(row.hash) == hash).map(|row| row.device_model.clone());
+        let title = settings_text(if hash.is_some() { "End session" } else { "End all other sessions" }, &self.language);
+        let description = settings_text("The device will need to sign in again.", &self.language);
+        let cancel = settings_text("Cancel", &self.language);
+        let response = crate::confirmation_dialog::show(
+            ctx,
+            "confirm_end_session",
+            crate::confirmation_dialog::ConfirmationDialog {
+                title: &title,
+                description: device.as_deref().unwrap_or(&description),
+                warning: None,
+                note: device.is_some().then_some(description.as_str()),
+                checkbox: None,
+                cancel_label: &cancel,
+                confirm_label: &title,
+                confirm_enabled: self.connected,
+                destructive: true,
+            },
         );
+        match response {
+            crate::confirmation_dialog::Response::Open => return,
+            crate::confirmation_dialog::Response::Confirmed => {
+                self.ending_session = self.request.send(Request::EndSession(hash)).is_ok();
+            }
+            _ => {}
+        }
+        self.confirm_end_session = None;
     }
 
     /// "3 sessions" / "3 sessões" in the interface language.
@@ -22185,6 +22510,7 @@ impl CacheChat {
         self.bot_commands.clear();
         self.bot_commands_requested.clear();
         self.bot_commands_errors.clear();
+        self.backgrounds.forget_account();
         self.member_search.clear();
         self.revision = self.revision.wrapping_add(1);
         self.history.clear();
@@ -22253,7 +22579,11 @@ impl CacheChat {
         self.attachment_options.clear();
         self.attachment_thumbnails.clear();
         self.clear_attachment_jobs();
-        self.picker = PickerState::new(ctx);
+        self.picker = PickerState {
+            docked: self.picker.docked,
+            side_open: self.picker.side_open,
+            ..PickerState::new(ctx)
+        };
         self.media_viewer = None;
         self.viewer_transition_at = None;
         self.viewer_closing_at = None;
@@ -22722,10 +23052,50 @@ impl CacheChat {
                     } else {
                         self.chat_telegram_theme_ids.remove(&peer);
                     }
+                    // The theme may bring a background.
+                    self.backgrounds.asked.remove(&peer);
                     if self.peer == Some(peer) { self.restore_manual_theme(ctx); }
                     self.notify("Tema do Telegram aplicado à conversa");
                 }
                 Update::TelegramThemeApplied { result: Err(error), .. } => self.error = Some(error),
+                Update::ChatBackground(peer, Ok(background)) => {
+                    let theme = background.theme.as_ref().map(|emoticon| format!("chat:{emoticon}"));
+                    if background == Default::default() {
+                        self.save_now |= self.backgrounds.chats.remove(&peer).is_some();
+                    } else {
+                        self.backgrounds.chats.insert(peer, background);
+                        self.save_now = true;
+                    }
+                    if self.chat_telegram_theme_ids.get(&peer) != theme.as_ref() {
+                        match theme {
+                            Some(theme) => {
+                                self.chat_telegram_theme_ids.insert(peer, theme);
+                                if !self.telegram_themes_requested { self.request_telegram_themes(); }
+                            }
+                            None => { self.chat_telegram_theme_ids.remove(&peer); }
+                        }
+                        self.save_now = true;
+                        if self.peer == Some(peer) { self.apply_active_chat_theme(ctx); }
+                    }
+                }
+                // The general background stays; asked again after reconnecting.
+                Update::ChatBackground(_, Err(_)) => {}
+                Update::BackgroundGallery(Ok(papers)) => self.backgrounds.gallery = papers,
+                Update::BackgroundGallery(Err(error)) => {
+                    self.backgrounds.gallery_asked = false;
+                    self.error = Some(error);
+                }
+                Update::BackgroundThumb(key, image) => {
+                    let texture = ctx.load_texture(format!("background thumb {key}"), image, egui::TextureOptions::LINEAR);
+                    self.backgrounds.thumbs.insert(key, texture);
+                }
+                Update::BackgroundFile(key, result) => {
+                    self.backgrounds.loading = None;
+                    if let Err(error) = result {
+                        if self.backgrounds.chosen.as_ref().is_some_and(|paper| paper.key() == key) { self.error = Some(error); }
+                        self.backgrounds.failed.insert(key);
+                    }
+                }
                 Update::StoriesBar(entries) => self.stories_bar = entries.unwrap_or_default(),
                 Update::StoryItems { peer, entries } => match entries {
                     Ok(entries) => self.stories_viewer.set_entries(peer, entries),
@@ -22966,6 +23336,21 @@ impl CacheChat {
                             self.privacy_sessions_error = None;
                         }
                         Err(error) => self.privacy_sessions_error = Some(error),
+                    }
+                }
+                Update::SessionEnded(hash, result) => {
+                    self.ending_session = false;
+                    match result {
+                        Ok(()) => {
+                            self.privacy_sessions.retain(|row| row.current || hash.is_some_and(|hash| row.hash != hash));
+                            self.notify(settings_text("Session ended", &self.language));
+                        }
+                        // Telegram's guard against a stolen session closing the others.
+                        Err(error) if error.contains("FRESH_RESET_AUTHORISATION_FORBIDDEN") => self.notify(settings_text(
+                            "Telegram only allows this 24 hours after signing in on this device.",
+                            &self.language,
+                        )),
+                        Err(error) => self.notify(error),
                     }
                 }
                 Update::CloudPassword(result) => {
@@ -25116,6 +25501,7 @@ impl CacheChat {
                 self.page_window(None, PageWindow::Older);
             }
             UiEvent::TelegramThemesChanged => self.request_telegram_themes(),
+            UiEvent::ChatBackgroundChanged { peer_id } => { self.backgrounds.asked.remove(&peer_id); }
             UiEvent::Typing {
                 peer_id,
                 user_id,
@@ -27960,7 +28346,12 @@ impl CacheChat {
                 "Emoji, stickers e GIFs",
             );
             if emoji_button.clicked() {
-                self.picker.open(self.connected && send_as_ready, &self.request);
+                if self.picker.uses_side() {
+                    self.picker.side_clicked = true;
+                    ui.ctx().request_repaint();
+                } else {
+                    self.picker.open(self.connected && send_as_ready, &self.request);
+                }
             }
             let picker_popup_id = ui.make_persistent_id("composer-picker");
             if self.picker_fixture_popup {
@@ -27969,8 +28360,11 @@ impl CacheChat {
                 self.picker_fixture_popup = false;
             }
             let v2_picker = crate::theme::is_visual_v2(ui.ctx());
-            let picker_popup = egui::Popup::menu(&emoji_button)
-                .id(picker_popup_id)
+            let mut picker_popup = egui::Popup::menu(&emoji_button).id(picker_popup_id);
+            if self.picker.uses_side() {
+                picker_popup = picker_popup.open_memory(None);
+            }
+            let picker_popup = picker_popup
                 .width(if v2_picker {
                     crate::visual_v2::WebV2Metrics::DEFAULT.emoji_popup_size.x
                 } else {
@@ -28819,8 +29213,13 @@ impl CacheChat {
             "Emoji, stickers e GIFs",
         );
         if emoji_button.clicked() {
-            self.picker
-                .open(self.connected && send_as_ready, &self.request);
+            if self.picker.uses_side() {
+                self.picker.side_clicked = true;
+                ui.ctx().request_repaint();
+            } else {
+                self.picker
+                    .open(self.connected && send_as_ready, &self.request);
+            }
         }
         let picker_popup_id = ui.make_persistent_id("composer-picker");
         if self.picker_fixture_popup {
@@ -28828,8 +29227,11 @@ impl CacheChat {
             self.picker_fixture_popup = false;
         }
         let picker_radius = v2.emoji_popup_radius.round() as u8;
-        egui::Popup::menu(&emoji_button)
-            .id(picker_popup_id)
+        let mut picker_popup = egui::Popup::menu(&emoji_button).id(picker_popup_id);
+        if self.picker.uses_side() {
+            picker_popup = picker_popup.open_memory(None);
+        }
+        picker_popup
             .width(v2.emoji_popup_size.x)
             .align(egui::RectAlign::TOP_END)
             .gap(8.0)
@@ -29836,6 +30238,7 @@ impl CacheChat {
                     if emoji_button.clicked() {
                         self.picker.tab = PickerTab::Emoji;
                     }
+                    let can_dock = std::mem::take(&mut self.picker.can_dock);
                     egui::Popup::menu(&emoji_button)
                         .id(egui::Id::new(("attachment-caption-emoji", peer)))
                         .width(PICKER_WIDTH)
@@ -29880,6 +30283,7 @@ impl CacheChat {
                                 ui.ctx().memory_mut(|memory| memory.request_focus(caption_id));
                             }
                         });
+                    self.picker.can_dock = can_dock;
                 }));
 
                 let line = caption_row.response.rect.bottom() + 4.0;
@@ -31246,7 +31650,7 @@ impl CacheChat {
             .constrain(false)
             .show(ctx, |ui| {
                 let (rect, response) =
-                    ui.allocate_exact_size(viewport.size(), egui::Sense::click());
+                    ui.allocate_exact_size(viewport.size(), egui::Sense::CLICK);
                 ui.painter()
                     .rect_filled(rect, 0, colors.drawer_scrim_fg.gamma_multiply(0.35));
                 if response.clicked() {
@@ -32447,7 +32851,7 @@ impl CacheChat {
                 // the dark space around the media close the viewer; with the
                 // ⋮ menu open the first click only dismisses the menu.
                 let mut surface = ui.new_child(
-                    egui::UiBuilder::new().max_rect(screen).sense(egui::Sense::click()),
+                    egui::UiBuilder::new().max_rect(screen).sense(egui::Sense::CLICK),
                 );
                 surface.set_min_size(screen.size());
                 // The scrim lives here rather than on a Modal backdrop, so it
@@ -32804,7 +33208,7 @@ impl CacheChat {
                     band.interact(
                         pill,
                         egui::Id::unique("history-viewer-caption-pill"),
-                        egui::Sense::click(),
+                        egui::Sense::CLICK,
                     );
                     band.painter()
                         .with_clip_rect(caption_rect)
@@ -35310,7 +35714,7 @@ impl CacheChat {
             .constrain(false)
             .show(ctx, |ui| {
                 let (rect, response) =
-                    ui.allocate_exact_size(viewport.size(), egui::Sense::click());
+                    ui.allocate_exact_size(viewport.size(), egui::Sense::CLICK);
                 // Black scrim whose alpha follows the slide; the per-theme
                 // alpha lives in the `drawer_scrim_fg` token.
                 ui.painter()
@@ -35780,7 +36184,7 @@ impl CacheChat {
             .fixed_pos(viewport.min)
             .constrain(false)
             .show(ctx, |ui| {
-                let (_, response) = ui.allocate_exact_size(viewport.size(), egui::Sense::click());
+                let (_, response) = ui.allocate_exact_size(viewport.size(), egui::Sense::CLICK);
                 if response.clicked() {
                     self.drawer_open = false;
                 }
@@ -40309,13 +40713,14 @@ impl CacheChat {
         // tdesktop keeps the wallpaper picker in the chat menu, not the header.
         let mut wallpaper = None;
         drawer_submenu(ui, "cm-wallpaper", Icon::Wallpaper, "Papel de parede", |choices| {
-            let solid = if self.wallpaper_pattern || self.wallpaper_index != 0 { "Sólido".to_owned() } else { "✓ Sólido".to_owned() };
+            let gallery = self.backgrounds.chosen.is_some();
+            let solid = if gallery || self.wallpaper_pattern || self.wallpaper_index != 0 { "Sólido".to_owned() } else { "✓ Sólido".to_owned() };
             if choices.choice_enabled(&solid, true, "") {
                 wallpaper = Some(None);
             }
             for (index, name) in crate::appearance::wallpaper_names().enumerate() {
                 let index = index as u8;
-                let selected = self.wallpaper_index == index && (index > 0 || self.wallpaper_pattern);
+                let selected = !gallery && self.wallpaper_index == index && (index > 0 || self.wallpaper_pattern);
                 let label = if selected { format!("✓ {name}") } else { name.to_owned() };
                 if choices.choice_enabled(&label, true, "") {
                     wallpaper = Some(Some(index));
@@ -40492,13 +40897,24 @@ impl CacheChat {
     /// Renders the Visual v2 full-window canvas (`#0F0F0F` Night / `#DCE6D5` Day)
     /// with a subtle tiled doodle pattern behind the floating columns.
     fn draw_v2_shell_wallpaper(&self, ui: &Ui) {
+        use crate::chat_background::GlassBackground;
         let theme = crate::theme::current(ui.ctx());
         let night = crate::theme::night(ui.ctx());
         let area = ui.max_rect();
         let painter = ui.painter();
         painter.rect_filled(area, 0, theme.colors.history_bg);
         // Glass surfaces (`visual_v2::paint_glass`) blur this exact wallpaper.
-        ui.ctx().data_mut(|d| d.remove::<Rect>(crate::visual_v2::wallpaper_area_id()));
+        ui.ctx().data_mut(|d| {
+            d.remove::<Rect>(crate::visual_v2::wallpaper_area_id());
+            d.remove::<GlassBackground>(GlassBackground::id());
+        });
+        if let Some(shown) = self.backgrounds.current(self.peer, night) {
+            let picture = shown.sharp.size_vec2();
+            crate::chat_background::paint(painter, area, 0, shown.sharp.id(), picture);
+            let under = GlassBackground { area, texture: shown.glass.id(), picture };
+            ui.ctx().data_mut(|d| d.insert_temp(GlassBackground::id(), under));
+            return;
+        }
 
         let Some(texture) = self.wallpaper.as_ref() else {
             return;
@@ -40564,7 +40980,10 @@ impl CacheChat {
 
     fn show_conversation(&mut self, ui: &mut Ui, show_back: bool, can_open_info: bool) {
         if !crate::theme::is_visual_v2(ui.ctx()) {
-            appearance::wallpaper(ui, self.wallpaper.as_ref(), self.wallpaper_pattern);
+            match self.backgrounds.current(self.peer, crate::theme::night(ui.ctx())) {
+                Some(shown) => crate::chat_background::paint(ui.painter(), ui.max_rect(), 0, shown.sharp.id(), shown.sharp.size_vec2()),
+                None => appearance::wallpaper(ui, self.wallpaper.as_ref(), self.wallpaper_pattern),
+            }
         }
         ui.spacing_mut().item_spacing.y = 0.0;
         if let Some(activity) = self.connection_activity {
@@ -40840,7 +41259,33 @@ impl CacheChat {
         }
     }
 
+    /// Asks for the open chat's own background and gets the one to show ready.
+    fn sync_background(&mut self, ctx: &egui::Context) {
+        self.backgrounds.receive(ctx);
+        if !self.connected {
+            // Changes made meanwhile were missed, and a failed download may work now.
+            self.backgrounds.asked.clear();
+            self.backgrounds.failed.clear();
+        } else if self.live && let Some(peer) = self.peer && self.backgrounds.asked.insert(peer) {
+            let _ = self.request.send(Request::ChatBackground(peer));
+        }
+        let Some(paper) = self.backgrounds.wanted(self.peer, crate::theme::night(ctx)).cloned() else { return };
+        let key = paper.key();
+        if self.backgrounds.is_ready(&key) || self.backgrounds.loading.as_ref() == Some(&key) || self.backgrounds.failed.contains(&key) {
+            return;
+        }
+        let file = self.local_cache_root.as_ref().and_then(|root| paper.file(root));
+        if file.as_ref().is_some_and(|file| !file.is_file()) {
+            if self.live && self.connected && self.request.send(Request::BackgroundFile(Box::new(paper))).is_ok() {
+                self.backgrounds.loading = Some(key);
+            }
+            return;
+        }
+        self.backgrounds.compose(ctx, paper, file);
+    }
+
     fn set_wallpaper_index(&mut self, ctx: &egui::Context, index: u8) {
+        self.backgrounds.chosen = None;
         self.wallpaper_index = index;
         self.wallpaper_pattern = index == 0;
         self.wallpaper = Some(appearance::wallpaper_texture(ctx, index));
@@ -40914,19 +41359,6 @@ impl CacheChat {
             self.chat_theme_modes.insert(peer, night);
         } else {
             self.chat_theme_modes.remove(&peer);
-        }
-        self.apply_active_chat_theme(ctx);
-        ctx.request_repaint();
-    }
-
-    fn set_local_telegram_theme(&mut self, ctx: &egui::Context, id: Option<&str>, for_chat: bool) {
-        if for_chat {
-            if let Some(peer) = self.peer {
-                if let Some(id) = id { self.chat_telegram_theme_ids.insert(peer, id.to_owned()); }
-                else { self.chat_telegram_theme_ids.remove(&peer); }
-            }
-        } else {
-            self.account_telegram_theme_id = id.map(str::to_owned);
         }
         self.apply_active_chat_theme(ctx);
         ctx.request_repaint();
@@ -42377,11 +42809,93 @@ impl CacheChat {
     }
 
     fn side_info(&mut self, ui: &mut Ui, leaving: bool) {
+        let draw = if self.side_picker { Self::picker_panel } else { Self::info_panel };
         if leaving {
-            self.leaving_panel(ui, Self::info_panel);
+            self.leaving_panel(ui, draw);
         } else {
-            self.info_panel(ui);
+            draw(self, ui);
         }
+    }
+
+    /// Follows the clicks on the emoji and pin buttons. Returns whether the
+    /// right column holds the picker, which Info and Contacts go in front of.
+    fn sync_side_picker(&mut self, room: bool, info_on: bool) -> bool {
+        let can_send = self.peer.is_some_and(|peer| {
+            self.dialogs.iter().any(|row| row.id == peer && (row.can_send_text || row.can_send_media))
+        });
+        self.picker.can_dock = room && can_send;
+        if std::mem::take(&mut self.picker.dock_clicked) {
+            self.picker.docked = !self.picker.docked;
+            self.picker.side_open = self.picker.docked;
+            self.info_open &= !self.picker.docked;
+            self.contacts_open &= !self.picker.docked;
+        }
+        if std::mem::take(&mut self.picker.side_clicked) {
+            let covered = info_on || self.contacts_open;
+            self.picker.side_open = covered || !self.picker.side_open;
+            self.info_open = false;
+            self.contacts_open = false;
+        }
+        let on = self.picker.uses_side()
+            && self.picker.side_open
+            && !self.contacts_open
+            && !(self.info_open && info_on);
+        self.picker.side_loaded &= on;
+        on
+    }
+
+    /// Emoji, stickers and GIFs as the right column.
+    fn picker_panel(&mut self, ui: &mut Ui) {
+        let Some(peer) = self.peer else { return };
+        let editing = self.composing.is_some_and(|(_, editing)| editing);
+        let send_as_id = self.send_as_selection.get(&peer).copied().filter(|_| !editing);
+        // A channel sends as the identity the composer picked, once loaded.
+        let channel = self.dialogs.iter().any(|row| row.id == peer && row.kind == "channel");
+        let connected = self.connected
+            && self.active_topic.is_none()
+            && (editing || !channel || send_as_id.is_some());
+        if connected && !std::mem::replace(&mut self.picker.side_loaded, true) {
+            self.picker.open(connected, &self.request);
+        }
+        let draft = if editing {
+            &mut self.editing_draft
+        } else if let Some(draft) = self.closed_edit_drafts.get_mut(&peer) {
+            draft
+        } else {
+            self.drafts.entry(peer).or_default()
+        };
+        self.picker.in_side = true;
+        let action = egui::Frame::new()
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                self.picker.show(
+                    ui,
+                    &self.request,
+                    connected,
+                    send_as_id,
+                    &mut self.sending,
+                    peer,
+                    &mut self.composing,
+                    draft,
+                    &mut self.composer_focus_pending,
+                    &mut self.emoji_recents,
+                    &mut self.emoji_skin_tone,
+                )
+            })
+            .inner;
+        self.picker.in_side = false;
+        use crate::photo_menu::StickerSetAction;
+        let request = match action {
+            Some(action @ StickerSetAction::Remove(_)) => {
+                self.sticker_set_confirm = Some(action);
+                self.sticker_set_confirm_pending = true;
+                return;
+            }
+            Some(StickerSetAction::Archive(short_name)) => Request::StickerSetInstall { short_name, archived: true },
+            Some(StickerSetAction::Restore(short_name)) => Request::StickerSetInstall { short_name, archived: false },
+            None => return,
+        };
+        let _ = self.request.send(request);
     }
 
     /// Contacts as the right column, or over the whole `ui` in a small window.
@@ -44806,7 +45320,9 @@ impl CacheChat {
                     pos2(ui.max_rect().left(), bounds.top()),
                     pos2(ui.max_rect().right(), bounds.bottom()),
                 );
-                let response = ui.interact(line, ui.scope_id().with(key), egui::Sense::click());
+                // Not focusable: the line is a target for the menu, not a button
+                // (see `appearance::point_at_clickable`).
+                let response = ui.interact(line, ui.scope_id().with(key), egui::Sense::CLICK);
                 let downloading_document = self.document_download.contains_key(&key);
                 if let Some(progress) = self.download_progress.get(&key)
                     && let Some(media_rect) =
@@ -45146,6 +45662,9 @@ impl CacheChat {
                         };
                         draw_round_progress(ui, media_rect, fraction, colors.msg_service_bg);
                     }
+                    if response.hovered() && over_circle {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
                     if response.clicked() && over_circle {
                         if let Some((playing, player)) = &mut self.playing {
                             if *playing == key {
@@ -45274,6 +45793,19 @@ impl CacheChat {
                             }
                         }
                     }
+                }
+                if self.selection.is_empty()
+                    && response.hover_pos().is_some_and(|pointer| {
+                        let media = (viewable_media(row) || v2_video_viewable(ui.ctx(), row))
+                            && output.media_rect.is_some_and(|rect| rect.contains(pointer));
+                        let document = !row.protected
+                            && document_click_saves(row)
+                            && self.connected
+                            && bounds.contains(pointer);
+                        media || document
+                    })
+                {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if !row.protected
                     && document_click_saves(row)
@@ -46008,6 +46540,181 @@ fn draw_qr_placeholder(ui: &mut Ui, side: f32) {
     });
 }
 
+/// Applies the country mask to the phone field after an edit, keeping the caret
+/// (in characters) after the same digit: the mask inserts spaces, and a caret
+/// left where it was would put the next digit before the last one. A leading
+/// `+` picks the country by its code.
+fn mask_phone(text: &str, caret: usize, iso: &mut String) -> (String, usize) {
+    let mut before = crate::countries::digits(&text.chars().take(caret).collect::<String>()).len();
+    let mut digits = crate::countries::digits(text);
+    if text.trim_start().starts_with('+') {
+        let Some((country, rest)) = crate::countries::split(text) else {
+            return (format!("+{digits}"), before + 1);
+        };
+        before = before.saturating_sub(digits.len() - rest.len());
+        *iso = country.iso.to_owned();
+        digits = rest;
+    }
+    let masked = match crate::countries::by_iso(iso) {
+        Some(country) => crate::countries::format(country, &digits),
+        None => digits,
+    };
+    let caret = match before {
+        0 => 0,
+        n => masked
+            .chars()
+            .enumerate()
+            .filter(|(_, c)| c.is_ascii_digit())
+            .nth(n - 1)
+            .map_or(masked.chars().count(), |(index, _)| index + 1),
+    };
+    (masked, caret)
+}
+
+/// The centred column every sign-in step shares; it scrolls in short windows.
+/// The content height of the last frame centres it.
+fn login_page(ui: &mut Ui, step: &str, add: impl FnOnce(&mut Ui)) {
+    let theme = crate::theme::current(ui.ctx());
+    let id = egui::Id::unique(("login-page", step));
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(theme.colors.window_bg))
+        .show(ui, |ui| {
+            let available = ui.available_size();
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let height = ui.data(|data| data.get_temp::<f32>(id));
+                ui.add_space(((available.y - height.unwrap_or(480.0)) * 0.5).max(16.0));
+                let width = (available.x - 32.0).min(360.0);
+                let used = ui
+                    .vertical_centered(|ui| {
+                        ui.set_max_width(width);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.spacing_mut().interact_size.y = LOGIN_FIELD_HEIGHT;
+                        add(ui);
+                    })
+                    .response
+                    .rect
+                    .height();
+                if height.is_none_or(|height| (height - used).abs() > 0.5) {
+                    ui.data_mut(|data| data.insert_temp(id, used));
+                    ui.ctx().request_repaint();
+                }
+                ui.add_space(16.0);
+            });
+        });
+}
+
+const LOGIN_FIELD_HEIGHT: f32 = 46.0;
+
+fn login_title(ui: &mut Ui, title: &str, subtitle: &str) {
+    let theme = crate::theme::current(ui.ctx());
+    ui.label(egui::RichText::new(title).size(24.0).strong());
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(subtitle).size(14.0).color(theme.colors.dialogs_text_fg));
+    ui.add_space(24.0);
+}
+
+fn login_icon(ui: &mut Ui, icon: Option<Icon>) {
+    let theme = crate::theme::current(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(vec2(72.0, 72.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 36.0, theme.colors.active_button_bg);
+    match icon {
+        Some(icon) => crate::icons::draw(ui.painter(), rect.center(), icon, 34.0, theme.colors.active_button_fg),
+        // `Icon::Lock` is upstream's "private chats" folder glyph, a person.
+        None => {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "🔑", FontId::proportional(30.0), theme.colors.active_button_fg);
+        }
+    }
+    ui.add_space(16.0);
+}
+
+fn login_field(
+    ui: &mut Ui,
+    enabled: bool,
+    edit: egui::TextEdit<'_>,
+) -> egui::text_edit::TextEditOutput {
+    let theme = crate::theme::current(ui.ctx());
+    let size = vec2(ui.available_width(), LOGIN_FIELD_HEIGHT);
+    let output = ui
+        .add_enabled_ui(enabled, |ui| {
+            edit.font(FontId::proportional(16.0))
+                .align(Align2::LEFT_CENTER)
+                .desired_width(size.x)
+                .min_size(size)
+                .margin(egui::Margin::symmetric(14, 8))
+                .show(ui)
+        })
+        .inner;
+    let response = &output.response.response;
+    let color = if response.has_focus() {
+        theme.colors.active_button_bg
+    } else {
+        theme.colors.border
+    };
+    ui.painter().rect_stroke(
+        response.rect,
+        ui.visuals().widgets.inactive.corner_radius,
+        egui::Stroke::new(1.5, color),
+        egui::StrokeKind::Inside,
+    );
+    // Ready to type; an open list keeps its own focus.
+    if enabled
+        && ui.memory(|memory| memory.focused().is_none())
+        && !egui::Popup::is_any_open(ui.ctx())
+    {
+        response.request_focus();
+    }
+    output
+}
+
+/// Enter in a single-line field gives up its focus.
+fn login_entered(ui: &Ui, response: &egui::Response) -> bool {
+    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+}
+
+fn login_primary(ui: &mut Ui, enabled: bool, busy: bool, text: &str) -> bool {
+    let theme = crate::theme::current(ui.ctx());
+    let size = vec2(ui.available_width(), LOGIN_FIELD_HEIGHT);
+    if busy {
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        ui.put(rect, egui::Spinner::new().size(22.0));
+        return false;
+    }
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(
+            egui::RichText::new(text).size(15.0).strong().color(theme.colors.active_button_fg),
+        )
+        .fill(theme.colors.active_button_bg)
+        .corner_radius(23)
+        .min_size(size),
+    )
+    .clicked()
+}
+
+fn login_secondary(ui: &mut Ui, enabled: bool, text: &str) -> bool {
+    let theme = crate::theme::current(ui.ctx());
+    ui.add_space(8.0);
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(
+            egui::RichText::new(text).size(14.0).color(theme.colors.window_active_text_fg),
+        )
+        .fill(Color32::TRANSPARENT)
+        .corner_radius(20)
+        .min_size(vec2(ui.available_width(), 40.0)),
+    )
+    .clicked()
+}
+
+fn login_error(ui: &mut Ui, error: Option<&str>, language: &str) {
+    let theme = crate::theme::current(ui.ctx());
+    if let Some(error) = error {
+        ui.add_space(10.0);
+        ui.colored_label(theme.colors.attention_button_fg, settings_text(error, language));
+    }
+    ui.add_space(20.0);
+}
+
 impl CacheChat {
     fn open_qr_login(&mut self) {
         if self.phone_login_fixture
@@ -46047,7 +46754,7 @@ impl CacheChat {
             self.phone_login_stage = Some(PhoneLoginStage::EnterPhone);
             return;
         }
-        if self.login_request_pending || !self.qr_login_visible {
+        if !self.qr_login_visible {
             return;
         }
         self.qr_login_next_poll = None;
@@ -46127,7 +46834,7 @@ impl CacheChat {
         if let Some(length) = self.phone_code_length
             && (code.len() != length || !code.bytes().all(|byte| byte.is_ascii_digit()))
         {
-            self.phone_error = Some(format!("Enter the {length}-digit login code."));
+            self.phone_error = Some("The login code is incomplete.".into());
             return;
         }
 
@@ -46199,644 +46906,287 @@ impl CacheChat {
     }
 
     fn phone_entry_screen(&mut self, ui: &mut Ui) {
-        let theme = crate::theme::current(ui.ctx());
-        let available = ui.available_size();
-        let card_width = available.x.min(440.0).max(300.0);
-        let top_space = ((available.y - 540.0) * 0.5).max(20.0);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme.colors.window_bg))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(top_space);
-                    egui::Frame::new()
-                        .fill(theme.colors.filter_input_inactive_bg)
-                        .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                        .corner_radius(18)
-                        .inner_margin(egui::Margin::same(30))
-                        .show(ui, |ui| {
-                            ui.set_width(card_width - 60.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("✈")
-                                        .size(40.0)
-                                        .color(theme.colors.window_active_text_fg),
-                                );
-                                ui.add_space(5.0);
-                                ui.heading("Telegram");
-                                if self.phone_login_stage == Some(PhoneLoginStage::NeedsKeys) {
-                                    ui.add_space(12.0);
-                                    ui.label("Configure your Telegram API keys on this device.");
-                                    ui.hyperlink_to("Get keys from my.telegram.org", "https://my.telegram.org/apps");
-                                    ui.add_space(18.0);
-                                    ui.add(egui::TextEdit::singleline(&mut self.api_id_input)
-                                        .hint_text("API ID").char_limit(10));
-                                    ui.add_space(10.0);
-                                    ui.add(egui::TextEdit::singleline(&mut self.api_hash_input)
-                                        .hint_text("API hash").password(true).char_limit(32));
-                                    ui.add_space(12.0);
-                                    if let Some(error) = &self.phone_error {
-                                        ui.colored_label(theme.colors.attention_button_fg, error);
-                                    }
-                                    if ui.add_enabled(!self.login_request_pending,
-                                        egui::Button::new("Save and continue")).clicked()
-                                    {
-                                        let id = self.api_id_input.trim().parse::<i32>().unwrap_or_default();
-                                        if id <= 0 || self.api_hash_input.len() != 32
-                                            || !self.api_hash_input.bytes().all(|c| c.is_ascii_hexdigit())
-                                        {
-                                            self.phone_error = Some("Enter a positive API ID and a 32-digit hexadecimal hash.".into());
-                                        } else {
-                                            let hash = PasscodeSecret(std::mem::take(&mut self.api_hash_input));
-                                            self.login_request_pending = self.request.send(Request::SaveApiKeys(id, hash)).is_ok();
-                                            self.phone_error = (!self.login_request_pending).then(|| "Sign-in unavailable.".into());
-                                        }
-                                    }
-                                    return;
-                                }
-                                ui.add_space(3.0);
-                                ui.label(
-                                    egui::RichText::new("Sign in with your phone number")
-                                        .color(theme.colors.dialogs_text_fg),
-                                );
-                                if self.phone_login_fixture {
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        egui::RichText::new("PREVIEW · SYNTHETIC SAMPLE ONLY")
-                                            .small()
-                                            .strong()
-                                            .color(theme.colors.window_active_text_fg),
-                                    );
-                                }
-                                ui.add_space(28.0);
+        if self.phone_login_stage == Some(PhoneLoginStage::NeedsKeys) {
+            self.api_keys_screen(ui);
+            return;
+        }
+        let language = self.language.clone();
+        let text = |source: &str| settings_text(source, &language);
+        let idle = !self.login_request_pending;
+        let mut submit = false;
+        let mut open_qr = false;
+        let border = crate::theme::current(ui.ctx()).colors.border;
+        login_page(ui, "phone", |ui| {
+            crate::appearance::app_icon(ui, 112.0);
+            ui.add_space(12.0);
+            login_title(ui, "Rustgram", &text("Confirm your country and enter your phone number."));
 
-                                ui.with_layout(
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new("Country")
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        let country = crate::countries::by_iso(
-                                            &self.phone_country_iso,
-                                        )
-                                        .or_else(|| crate::countries::by_iso("US"));
-                                        let selected_country = country.map_or_else(
-                                            || "Choose a country".to_owned(),
-                                            |country| {
-                                                format!(
-                                                    "{}  {}  (+{})",
-                                                    country.iso,
-                                                    country.name,
-                                                    country.dial
-                                                )
-                                            },
-                                        );
-                                        let mut picked_country = None;
-                                        egui::ComboBox::from_id_salt("phone-login-country")
-                                            .selected_text(selected_country)
-                                            .width(ui.available_width())
-                                            .show_ui(ui, |ui| {
-                                                ui.add_sized(
-                                                    vec2(ui.available_width(), 34.0),
-                                                    egui::TextEdit::singleline(
-                                                        &mut self.phone_country_search,
-                                                    ).align(Align2::LEFT_CENTER)
-                                                    .hint_text("Search countries"),
-                                                );
-                                                let countries = crate::countries::search(
-                                                    &self.phone_country_search,
-                                                    |country| country.name.to_owned(),
-                                                );
-                                                egui::ScrollArea::vertical()
-                                                    .max_height(220.0)
-                                                    .show(ui, |ui| {
-                                                        for country in countries {
-                                                            let label = format!(
-                                                                "{}  {}  (+{})",
-                                                                country.iso,
-                                                                country.name,
-                                                                country.dial
-                                                            );
-                                                            if ui
-                                                                .selectable_label(
-                                                                    self.phone_country_iso
-                                                                        == country.iso,
-                                                                    label,
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                picked_country =
-                                                                    Some(country.iso.to_owned());
-                                                                ui.close();
-                                                            }
-                                                        }
-                                                    });
-                                            });
-                                        if let Some(iso) = picked_country {
-                                            self.phone_country_iso = iso;
-                                            self.phone_country_search.clear();
-                                            if let Some(country) = crate::countries::by_iso(
-                                                &self.phone_country_iso,
-                                            ) {
-                                                self.phone_number = crate::countries::format(
-                                                    country,
-                                                    &crate::countries::digits(&self.phone_number),
-                                                );
-                                            }
-                                            self.phone_error = None;
-                                        }
-
-                                        ui.add_space(16.0);
-                                        ui.label(
-                                            egui::RichText::new("Phone number")
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        let country = crate::countries::by_iso(
-                                            &self.phone_country_iso,
-                                        )
-                                        .or_else(|| crate::countries::by_iso("US"));
-                                        let phone_edit = ui.add_sized(
-                                            vec2(ui.available_width(), 46.0),
-                                            egui::TextEdit::singleline(&mut self.phone_number).align(Align2::LEFT_CENTER)
-                                                .hint_text("Phone number")
-                                                .font(FontId::proportional(18.0)),
-                                        );
-                                        if phone_edit.changed() {
-                                            if self.phone_number.trim_start().starts_with('+') {
-                                                if let Some((country, rest)) =
-                                                    crate::countries::split(&self.phone_number)
-                                                {
-                                                    self.phone_country_iso =
-                                                        country.iso.to_owned();
-                                                    self.phone_number =
-                                                        crate::countries::format(country, &rest);
-                                                } else {
-                                                    self.phone_number = format!(
-                                                        "+{}",
-                                                        crate::countries::digits(
-                                                            &self.phone_number
-                                                        )
-                                                    );
-                                                }
-                                            } else if let Some(country) = country {
-                                                self.phone_number = crate::countries::format(
-                                                    country,
-                                                    &crate::countries::digits(&self.phone_number),
-                                                );
-                                            } else {
-                                                self.phone_number = crate::countries::digits(
-                                                    &self.phone_number,
-                                                );
-                                            }
-                                            self.phone_error = None;
-                                        }
-
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "We’ll send a login code to this number.",
-                                            )
-                                            .small()
-                                            .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        if let Some(error) = &self.phone_error {
-                                            ui.add_space(8.0);
-                                            ui.colored_label(theme.colors.attention_button_fg, error);
-                                        }
-                                        if self.login_request_pending {
-                                            ui.add_space(12.0);
-                                            ui.horizontal(|ui| {
-                                                ui.spinner();
-                                                ui.label("Requesting login code…");
-                                            });
-                                        }
-                                        ui.add_space(22.0);
-                                        let can_request = !self.phone_login_fixture
-                                            && self.phone_login_stage
-                                                == Some(PhoneLoginStage::EnterPhone)
-                                            && !self.login_request_pending
-                                            && !self.phone_number.is_empty();
-                                        let next = ui.add_enabled(
-                                            can_request,
-                                            egui::Button::new("Next")
-                                                .fill(theme.colors.active_button_bg)
-                                                .min_size(vec2(ui.available_width(), 46.0)),
-                                        );
-                                        if next.clicked() {
-                                            self.request_phone_code();
-                                        }
-                                        ui.add_space(10.0);
-                                        ui.label(
-                                            egui::RichText::new("or")
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        ui.add_space(6.0);
-                                        let can_start_qr = !self.phone_login_fixture
-                                            && !self.login_request_pending
-                                            && self.phone_login_stage
-                                                == Some(PhoneLoginStage::EnterPhone);
-                                        let qr = ui.add_enabled(
-                                            can_start_qr,
-                                            egui::Button::new("Sign in with QR code")
-                                                .min_size(vec2(ui.available_width(), 40.0)),
-                                        );
-                                        if qr.clicked() {
-                                            self.open_qr_login();
-                                        }
-                                        if self.phone_login_fixture {
-                                            ui.add_space(12.0);
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "This preview is inert. No login request will be sent.",
-                                                )
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                            );
-                                        }
-                                    },
-                                );
-                            });
+            let selected = crate::countries::by_iso(&self.phone_country_iso)
+                .map_or_else(|| text("Choose a country"), |c| format!("{}  +{}", c.name, c.dial));
+            let mut picked = None;
+            let list_id = egui::Id::unique("login-country-list-open");
+            let was_open = ui.data(|data| data.get_temp::<bool>(list_id)).unwrap_or(false);
+            let mut open = false;
+            ui.add_enabled_ui(idle, |ui| {
+                ui.spacing_mut().button_padding.x = 14.0;
+                ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.5, border);
+                egui::ComboBox::from_id_salt("phone-login-country")
+                    .selected_text(egui::RichText::new(selected).size(16.0))
+                    .width(ui.available_width())
+                    // The search field is inside: a click on it must not close the list.
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show_ui(ui, |ui| {
+                        ui.spacing_mut().interact_size.y = 32.0;
+                        let search = ui.add(
+                            egui::TextEdit::singleline(&mut self.phone_country_search)
+                                .desired_width(ui.available_width())
+                                .hint_text(text("Search countries")),
+                        );
+                        open = true;
+                        if !was_open {
+                            search.request_focus();
+                        }
+                        ui.add_space(4.0);
+                        let found = crate::countries::search(&self.phone_country_search, |country| {
+                            country.name.to_owned()
                         });
-                });
+                        if login_entered(ui, &search) {
+                            picked = found.first().map(|country| country.iso);
+                        }
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            for country in found {
+                                let label = format!("{}  +{}", country.name, country.dial);
+                                let current = self.phone_country_iso == country.iso;
+                                if ui.selectable_label(current, label).clicked() {
+                                    picked = Some(country.iso);
+                                }
+                            }
+                        });
+                        if picked.is_some() {
+                            ui.close();
+                        }
+                    });
             });
+            ui.data_mut(|data| data.insert_temp(list_id, open));
+            if let Some(iso) = picked {
+                self.phone_country_iso = iso.to_owned();
+                self.phone_country_search.clear();
+                let digits = crate::countries::digits(&self.phone_number);
+                self.phone_number = mask_phone(&digits, 0, &mut self.phone_country_iso).0;
+                self.phone_error = None;
+            }
+
+            ui.add_space(12.0);
+            let hint = text("Phone number");
+            let mut output = login_field(
+                ui,
+                idle,
+                egui::TextEdit::singleline(&mut self.phone_number)
+                    .id(egui::Id::unique("rustgram-login-phone"))
+                    .hint_text(hint),
+            );
+            let response = output.response.response.clone();
+            if response.changed() {
+                let caret = output
+                    .cursor_range
+                    .map_or(usize::MAX, |range| range.primary.index.into());
+                let (masked, caret) =
+                    mask_phone(&self.phone_number, caret, &mut self.phone_country_iso);
+                self.phone_number = masked;
+                output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(caret),
+                )));
+                output.state.store(ui.ctx(), response.id);
+                self.phone_error = None;
+            }
+            submit = login_entered(ui, &response);
+            login_error(ui, self.phone_error.as_deref(), &language);
+            submit |= login_primary(ui, !self.phone_number.is_empty(), !idle, &text("Next"));
+            open_qr = login_secondary(ui, idle, &text("Sign in with QR code"));
+        });
+        if submit {
+            self.request_phone_code();
+        } else if open_qr {
+            self.open_qr_login();
+        }
+    }
+
+    fn api_keys_screen(&mut self, ui: &mut Ui) {
+        let language = self.language.clone();
+        let text = |source: &str| settings_text(source, &language);
+        let idle = !self.login_request_pending;
+        let mut submit = false;
+        login_page(ui, "keys", |ui| {
+            crate::appearance::app_icon(ui, 112.0);
+            ui.add_space(12.0);
+            login_title(ui, "Rustgram", &text("Configure your Telegram API keys on this device."));
+            ui.hyperlink_to(text("Get keys from my.telegram.org"), "https://my.telegram.org/apps");
+            ui.add_space(12.0);
+            login_field(
+                ui,
+                idle,
+                egui::TextEdit::singleline(&mut self.api_id_input).hint_text("API ID").char_limit(10),
+            );
+            ui.add_space(12.0);
+            let hash = login_field(
+                ui,
+                idle,
+                egui::TextEdit::singleline(&mut self.api_hash_input)
+                    .hint_text("API hash")
+                    .password(true)
+                    .char_limit(32),
+            );
+            submit = login_entered(ui, &hash.response.response);
+            login_error(ui, self.phone_error.as_deref(), &language);
+            submit |= login_primary(ui, true, !idle, &text("Save and continue"));
+        });
+        if !submit || !idle {
+            return;
+        }
+        let id = self.api_id_input.trim().parse::<i32>().unwrap_or_default();
+        if id <= 0
+            || self.api_hash_input.len() != 32
+            || !self.api_hash_input.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            self.phone_error =
+                Some("Enter a positive API ID and a 32-digit hexadecimal hash.".into());
+        } else {
+            let hash = PasscodeSecret(std::mem::take(&mut self.api_hash_input));
+            self.login_request_pending = self.request.send(Request::SaveApiKeys(id, hash)).is_ok();
+            self.phone_error = (!self.login_request_pending)
+                .then(|| "The sign-in service is unavailable.".into());
+        }
     }
 
     fn qr_login_screen(&mut self, ui: &mut Ui) {
+        const SIDE: f32 = 220.0;
+        let language = self.language.clone();
+        let text = |source: &str| settings_text(source, &language);
         let theme = crate::theme::current(ui.ctx());
-        let available = ui.available_size();
-        let card_width = available.x.min(480.0).max(320.0);
-        let top_space = ((available.y - 700.0) * 0.5).max(12.0);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        let remaining = self.qr_login_expires.map(|expires| expires - now);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme.colors.window_bg))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(top_space);
-                    egui::Frame::new()
-                        .fill(theme.colors.filter_input_inactive_bg)
-                        .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                        .corner_radius(18)
-                        .inner_margin(egui::Margin::same(20))
-                        .show(ui, |ui| {
-                            ui.set_width(card_width - 52.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("▦")
-                                        .size(38.0)
-                                        .color(theme.colors.window_active_text_fg),
-                                );
-                                ui.add_space(5.0);
-                                ui.heading("Sign in with QR code");
-                                ui.add_space(5.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Scan with Telegram on your phone",
-                                    )
-                                    .color(theme.colors.dialogs_text_fg),
-                                );
-                                if self.phone_login_fixture {
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        egui::RichText::new("PREVIEW · SYNTHETIC SAMPLE ONLY")
-                                            .small()
-                                            .strong()
-                                            .color(theme.colors.window_active_text_fg),
-                                    );
-                                }
-
-                                ui.add_space(10.0);
-                                if self.phone_login_fixture {
-                                    draw_qr_placeholder(ui, 168.0);
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new("NONFUNCTIONAL QR PLACEHOLDER")
-                                            .small()
-                                            .strong()
-                                            .color(theme.colors.attention_button_fg),
-                                    );
-                                } else if remaining.is_some_and(|seconds| seconds > 0)
-                                    && let Some(path) = &self.qr_login_path
-                                {
-                                    draw_qr_path(ui, 168.0, path, self.qr_login_size);
-                                } else {
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        egui::RichText::new(if self.login_request_pending {
-                                            "Creating a QR code…"
-                                        } else {
-                                            "Your QR code has expired."
-                                        })
-                                        .color(theme.colors.dialogs_text_fg),
-                                    );
-                                    ui.add_space(12.0);
-                                }
-
-                                ui.add_space(6.0);
-                                if let Some(error) = &self.qr_login_error {
-                                    ui.colored_label(theme.colors.attention_button_fg, error);
-                                } else if self.phone_login_fixture {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "This preview is inert. No QR token or login request was created.",
-                                        )
-                                        .small()
-                                        .color(theme.colors.dialogs_text_fg),
-                                    );
-                                } else if let Some(seconds) = remaining {
-                                    if seconds > 0 {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "QR code expires in {seconds} seconds"
-                                            ))
-                                            .small()
-                                            .color(theme.colors.dialogs_text_fg),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            egui::RichText::new("QR code expired")
-                                                .small()
-                                                .color(theme.colors.attention_button_fg),
-                                        );
-                                    }
-                                } else if self.login_request_pending {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label("Requesting a QR code…");
-                                    });
-                                }
-
-                                ui.add_space(10.0);
-                                let refresh = ui.add_enabled(
-                                    !self.phone_login_fixture && !self.login_request_pending,
-                                    egui::Button::new(if remaining.is_some_and(|s| s <= 0) {
-                                        "Get a new QR code"
-                                    } else {
-                                        "Refresh QR code"
-                                    })
-                                    .fill(theme.colors.active_button_bg)
-                                    .min_size(vec2(ui.available_width(), 44.0)),
-                                );
-                                if refresh.clicked() {
-                                    self.request_qr_login();
-                                }
-                                ui.add_space(6.0);
-                                let back = ui.add_enabled(
-                                    self.phone_login_fixture || !self.login_request_pending,
-                                    egui::Button::new("Use phone number")
-                                        .min_size(vec2(ui.available_width(), 40.0)),
-                                );
-                                if back.clicked() {
-                                    self.return_to_phone_from_qr();
-                                }
-                            });
-                        });
-                });
-            });
+        // The code renews itself on every poll; it only runs out when that fails.
+        let valid = self.qr_login_expires.is_some_and(|expires| expires > now);
+        let mut retry = false;
+        let mut back = false;
+        login_page(ui, "qr", |ui| {
+            if self.phone_login_fixture {
+                draw_qr_placeholder(ui, SIDE);
+            } else if valid && let Some(path) = &self.qr_login_path {
+                draw_qr_path(ui, SIDE, path, self.qr_login_size);
+            } else {
+                let (rect, _) = ui.allocate_exact_size(vec2(SIDE, SIDE), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 12.0, theme.colors.filter_input_inactive_bg);
+                if self.login_request_pending {
+                    ui.put(rect, egui::Spinner::new().size(32.0));
+                }
+            }
+            ui.add_space(20.0);
+            login_title(
+                ui,
+                &text("Sign in with QR code"),
+                &text("On your phone, open Telegram, go to Settings > Devices > Link Desktop Device and scan this code."),
+            );
+            if let Some(error) = self.qr_login_error.as_deref() {
+                login_error(ui, Some(error), &language);
+                retry = login_primary(ui, true, self.login_request_pending, &text("Try again"));
+            }
+            back = login_secondary(ui, true, &text("Use phone number"));
+        });
+        if back {
+            self.return_to_phone_from_qr();
+        } else if retry {
+            self.request_qr_login();
+        }
     }
 
     fn login_code_screen(&mut self, ui: &mut Ui) {
-        let theme = crate::theme::current(ui.ctx());
-        let available = ui.available_size();
-        let card_width = available.x.min(440.0).max(300.0);
-        let top_space = ((available.y - 500.0) * 0.5).max(20.0);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme.colors.window_bg))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(top_space);
-                    egui::Frame::new()
-                        .fill(theme.colors.filter_input_inactive_bg)
-                        .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                        .corner_radius(18)
-                        .inner_margin(egui::Margin::same(30))
-                        .show(ui, |ui| {
-                            ui.set_width(card_width - 60.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("✉")
-                                        .size(38.0)
-                                        .color(theme.colors.window_active_text_fg),
-                                );
-                                ui.add_space(8.0);
-                                ui.heading("Enter login code");
-                                ui.add_space(6.0);
-                                let sent_to = self.phone_sent.as_ref().map_or_else(
-                                    || "Enter the code sent to your phone.".to_owned(),
-                                    |(phone, via)| {
-                                        format!("We sent a code to {phone} via {via}.")
-                                    },
-                                );
-                                ui.label(
-                                    egui::RichText::new(sent_to)
-                                        .color(theme.colors.dialogs_text_fg),
-                                );
-                                if self.phone_login_fixture {
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        egui::RichText::new("PREVIEW · SYNTHETIC SAMPLE ONLY")
-                                            .small()
-                                            .strong()
-                                            .color(theme.colors.window_active_text_fg),
-                                    );
-                                }
-                                ui.add_space(26.0);
-                                ui.with_layout(
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new("Login code")
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        let code_edit = ui.add_sized(
-                                            vec2(ui.available_width(), 46.0),
-                                            egui::TextEdit::singleline(&mut self.phone_code).align(Align2::LEFT_CENTER)
-                                                .hint_text("Code")
-                                                .char_limit(12)
-                                                .font(FontId::proportional(20.0)),
-                                        );
-                                        if code_edit.changed() {
-                                            self.phone_error = None;
-                                        }
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            egui::RichText::new("Check your Telegram messages.")
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        if let Some(error) = &self.phone_error {
-                                            ui.add_space(10.0);
-                                            ui.colored_label(theme.colors.attention_button_fg, error);
-                                        }
-                                        if self.login_request_pending {
-                                            ui.add_space(12.0);
-                                            ui.horizontal(|ui| {
-                                                ui.spinner();
-                                                ui.label("Checking code…");
-                                            });
-                                        }
-                                        ui.add_space(22.0);
-                                        let can_submit = !self.phone_login_fixture
-                                            && !self.login_request_pending;
-                                        let submit = ui.add_enabled(
-                                            can_submit,
-                                            egui::Button::new("Continue")
-                                                .fill(theme.colors.active_button_bg)
-                                                .min_size(vec2(ui.available_width(), 46.0)),
-                                        );
-                                        if submit.clicked() {
-                                            self.submit_login_code();
-                                        }
-                                        ui.add_space(8.0);
-                                        let back = ui.add_enabled(
-                                            !self.phone_login_fixture
-                                                && !self.login_request_pending,
-                                            egui::Button::new("Change phone number")
-                                                .min_size(vec2(ui.available_width(), 40.0)),
-                                        );
-                                        if back.clicked() {
-                                            self.return_to_phone_entry();
-                                        }
-                                        if self.phone_login_fixture {
-                                            ui.add_space(12.0);
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "This preview is inert. No code will be submitted.",
-                                                )
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                            );
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                });
+        let language = self.language.clone();
+        let text = |source: &str| settings_text(source, &language);
+        let idle = !self.login_request_pending;
+        let mut submit = false;
+        let mut back = false;
+        login_page(ui, "code", |ui| {
+            login_icon(ui, Some(Icon::Unread));
+            let (phone, via) = self.phone_sent.clone().unwrap_or_default();
+            let sent = text(match via.as_str() {
+                "app" => "We sent the code to the Telegram app on your other device.",
+                "sms" | "sms_word" | "sms_phrase" | "firebase" => "We sent the code by SMS.",
+                "call" | "flash_call" | "missed_call" => "You will get the code in a phone call.",
+                "email" => "We sent the code to your email.",
+                "fragment" => "We sent the code to Fragment.",
+                _ => "Enter the code Telegram sent you.",
             });
+            let title = if phone.is_empty() { text("Login code") } else { phone };
+            login_title(ui, &title, &sent);
+            let hint = text("Login code");
+            let field = login_field(
+                ui,
+                idle,
+                egui::TextEdit::singleline(&mut self.phone_code)
+                    .id(egui::Id::unique("rustgram-login-code"))
+                    .hint_text(hint)
+                    .char_limit(12),
+            )
+            .response
+            .response;
+            if field.changed() {
+                self.phone_error = None;
+            }
+            submit = login_entered(ui, &field);
+            login_error(ui, self.phone_error.as_deref(), &language);
+            submit |= login_primary(ui, true, !idle, &text("Continue"));
+            back = login_secondary(ui, idle, &text("Change phone number"));
+        });
+        if submit {
+            self.submit_login_code();
+        } else if back {
+            self.return_to_phone_entry();
+        }
     }
 
     fn login_password_screen(&mut self, ui: &mut Ui) {
-        let theme = crate::theme::current(ui.ctx());
-        let available = ui.available_size();
-        let card_width = available.x.min(440.0).max(300.0);
-        let top_space = ((available.y - 500.0) * 0.5).max(20.0);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme.colors.window_bg))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(top_space);
-                    egui::Frame::new()
-                        .fill(theme.colors.filter_input_inactive_bg)
-                        .stroke(egui::Stroke::new(1.0, theme.colors.border))
-                        .corner_radius(18)
-                        .inner_margin(egui::Margin::same(30))
-                        .show(ui, |ui| {
-                            ui.set_width(card_width - 60.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("🔒")
-                                        .size(38.0)
-                                        .color(theme.colors.window_active_text_fg),
-                                );
-                                ui.add_space(8.0);
-                                ui.heading("Two-Step Verification");
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new("Enter your cloud password")
-                                        .color(theme.colors.dialogs_text_fg),
-                                );
-                                if self.phone_login_fixture {
-                                    ui.add_space(12.0);
-                                    ui.label(
-                                        egui::RichText::new("PREVIEW · SYNTHETIC SAMPLE ONLY")
-                                            .small()
-                                            .strong()
-                                            .color(theme.colors.window_active_text_fg),
-                                    );
-                                }
-                                ui.add_space(26.0);
-                                ui.with_layout(
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        if let Some(hint) = &self.phone_password_hint {
-                                            ui.label(
-                                                egui::RichText::new(format!("Hint: {hint}"))
-                                                    .small()
-                                                    .color(theme.colors.dialogs_text_fg),
-                                            );
-                                            ui.add_space(10.0);
-                                        }
-                                        ui.label(
-                                            egui::RichText::new("Password")
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                        );
-                                        let password_edit = ui.add_sized(
-                                            vec2(ui.available_width(), 46.0),
-                                            egui::TextEdit::singleline(&mut self.phone_password).align(Align2::LEFT_CENTER)
-                                                .hint_text("Cloud password")
-                                                .password(true)
-                                                .font(FontId::proportional(18.0)),
-                                        );
-                                        if password_edit.changed() {
-                                            self.phone_error = None;
-                                        }
-                                        if let Some(error) = &self.phone_error {
-                                            ui.add_space(10.0);
-                                            ui.colored_label(theme.colors.attention_button_fg, error);
-                                        }
-                                        if self.login_request_pending {
-                                            ui.add_space(12.0);
-                                            ui.horizontal(|ui| {
-                                                ui.spinner();
-                                                ui.label("Checking password…");
-                                            });
-                                        }
-                                        ui.add_space(22.0);
-                                        let can_submit = !self.phone_login_fixture
-                                            && !self.login_request_pending;
-                                        let submit = ui.add_enabled(
-                                            can_submit,
-                                            egui::Button::new("Continue")
-                                                .fill(theme.colors.active_button_bg)
-                                                .min_size(vec2(ui.available_width(), 46.0)),
-                                        );
-                                        if submit.clicked() {
-                                            self.submit_login_password();
-                                        }
-                                        ui.add_space(8.0);
-                                        let back = ui.add_enabled(
-                                            !self.phone_login_fixture
-                                                && !self.login_request_pending,
-                                            egui::Button::new("Return to phone entry")
-                                                .min_size(vec2(ui.available_width(), 40.0)),
-                                        );
-                                        if back.clicked() {
-                                            self.return_to_phone_entry();
-                                        }
-                                        if self.phone_login_fixture {
-                                            ui.add_space(12.0);
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "This preview is inert. No password will be submitted.",
-                                                )
-                                                .small()
-                                                .color(theme.colors.dialogs_text_fg),
-                                            );
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                });
-            });
+        let language = self.language.clone();
+        let text = |source: &str| settings_text(source, &language);
+        let idle = !self.login_request_pending;
+        let mut submit = false;
+        let mut back = false;
+        login_page(ui, "password", |ui| {
+            login_icon(ui, None);
+            login_title(
+                ui,
+                &text("Two-Step Verification"),
+                &text("Your account is protected with an additional password."),
+            );
+            let hint = match self.phone_password_hint.as_deref() {
+                Some(hint) if !hint.is_empty() => format!("{} ({hint})", text("Password")),
+                _ => text("Password"),
+            };
+            let field = login_field(
+                ui,
+                idle,
+                egui::TextEdit::singleline(&mut self.phone_password)
+                    .id(egui::Id::unique("rustgram-login-password"))
+                    .hint_text(hint)
+                    .password(true),
+            )
+            .response
+            .response;
+            if field.changed() {
+                self.phone_error = None;
+            }
+            submit = login_entered(ui, &field);
+            login_error(ui, self.phone_error.as_deref(), &language);
+            submit |= login_primary(ui, true, !idle, &text("Continue"));
+            back = login_secondary(ui, idle, &text("Change phone number"));
+        });
+        if submit {
+            self.submit_login_password();
+        } else if back {
+            self.return_to_phone_entry();
+        }
     }
 
     fn passcode_settings_controls(
@@ -47433,6 +47783,7 @@ impl eframe::App for CacheChat {
             self.apply_active_chat_theme(ctx);
             self.applied_chat_theme_peer = self.peer;
         }
+        self.sync_background(ctx);
         if let Some(wait) = self.sync_draft(Instant::now()) { ctx.request_repaint_after(wait); }
         let (busy, proxy) = (self.sending_or_calling(), self.current_proxy());
         if self.updater.tick(ctx, || proxy, busy) && !self.quit_requested {
@@ -47509,6 +47860,7 @@ impl eframe::App for CacheChat {
         self.initialize_tray(ctx);
         self.handle_tray_actions(ctx);
         self.handle_notification_clicks(ctx);
+        crate::notification_popup::wake_hidden(ctx);
         self.handle_instance_messages(ctx);
         if !self.recents_loaded
             && let Some(storage) = frame.storage_mut()
@@ -47579,6 +47931,10 @@ impl eframe::App for CacheChat {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx();
+        if crate::notification_popup::show(ctx) && (self.window_hidden || self.window_minimized) {
+            // Only the popups can be seen: leave the chat as it is.
+            return;
+        }
         if self.kinetic_scroll.active() {
             ctx.request_repaint();
         }
@@ -48144,17 +48500,20 @@ impl eframe::App for CacheChat {
             self.draw_v2_shell_wallpaper(ui);
         }
         let info_on = self.info_open && can_open_info && self.peer.is_some();
-        let side_on = self.contacts_open || info_on;
-        let side_flags = (self.contacts_open, self.info_open);
+        let picker_on = self.sync_side_picker(can_open_info, info_on);
+        let info_on = self.info_open && info_on;
+        let side_on = self.contacts_open || info_on || picker_on;
+        let side_flags = (self.contacts_open, self.info_open, self.picker.side_open);
         let side_toggled = std::mem::replace(&mut self.side_flags, side_flags) != side_flags;
         let side = self.side_slide.step(ui.ctx(), side_on, side_toggled);
         if side_on {
             self.side_contacts = self.contacts_open;
+            self.side_picker = picker_on && !info_on;
             self.info_shown = (self.peer, self.info_media_page);
         }
         let leaving = !side_on && side > 0.0;
         let show_contacts = self.contacts_open || (leaving && self.side_contacts);
-        let show_info = info_on || (leaving && !self.side_contacts);
+        let show_info = info_on || picker_on || (leaving && !self.side_contacts);
         // The space right of the chat list, extended past the window's right
         // edge so that a right panel of this width lands partly outside and
         // the history follows its edge. A child, because `set_max_width` would
@@ -48547,6 +48906,7 @@ impl eframe::App for CacheChat {
         self.photo_crop_box(ui.ctx());
         self.logout_confirmation(ui.ctx());
         self.unblock_confirmation_window(ui.ctx());
+        self.end_session_window(ui.ctx());
         self.local_records_window(ui.ctx());
         self.chat_context_confirmation_window(ui.ctx());
         self.sticker_set_confirmation_window(ui.ctx());
@@ -48576,7 +48936,7 @@ impl eframe::App for CacheChat {
         }
         self.update_window_title(ui.ctx());
         // Closed or opened after its slide was stepped: start on the next frame.
-        if self.side_flags != (self.contacts_open, self.info_open)
+        if self.side_flags != (self.contacts_open, self.info_open, self.picker.side_open)
             || self.info_modal_slide.open != self.info_modal
         {
             ui.ctx().request_repaint();
@@ -48597,10 +48957,14 @@ impl eframe::App for CacheChat {
         let preferences = crate::layout::Preferences {
                 language: self.language.clone(),
                 info_open: self.info_open,
+                picker_docked: self.picker.docked,
+                picker_open: self.picker.side_open,
                 message_text_size: self.message_text_size,
                 large_emoji: self.large_emoji,
                 wallpaper_pattern: self.wallpaper_pattern,
                 wallpaper_index: self.wallpaper_index,
+                telegram_wallpaper: self.backgrounds.chosen.clone(),
+                chat_backgrounds: self.backgrounds.chats.clone(),
                 night_mode: self.night_mode,
                 follow_omarchy: self.follow_omarchy,
                 high_contrast: self.high_contrast,
@@ -49549,6 +49913,127 @@ mod tests {
                 !texts.iter().any(|text| text == "Grupo"),
                 "v2={visual_v2}: unexpected 'Grupo' fallback in {texts:?}"
             );
+        }
+    }
+
+    #[test]
+    fn ending_a_session_asks_first_and_names_only_that_one() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (request, requests) = std::sync::mpsc::channel();
+        app.request = request;
+        app.language = "pt_BR".into();
+        (app.live, app.connected) = (true, true);
+        app.privacy_sessions = super::synthetic_sessions();
+        app.privacy_pane = Some(super::PrivacyPane::Sessions);
+        let wanted = app.privacy_sessions[1].hash;
+        let mut frame = |app: &mut CacheChat, events: Vec<egui::Event>| -> Vec<(String, egui::Pos2)> {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.privacy_window(ui.ctx());
+                app.end_session_window(ui.ctx());
+            });
+            output.textures_delta.clear();
+            output.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                _ => None,
+            }).collect()
+        };
+        let mut click = |app: &mut CacheChat, last: bool| {
+            for _ in 0..3 { frame(app, vec![]); }
+            let label = super::settings_text("End session", "pt_BR");
+            let at: Vec<_> = frame(app, vec![]).into_iter().filter(|(text, _)| *text == label).collect();
+            // The first is the first device's button, the last the dialog's.
+            let pos = (if last { at.last() } else { at.first() }).expect("the button").1 + vec2(4.0, 6.0);
+            let press = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            frame(app, vec![press(true)]);
+            frame(app, vec![press(false)]);
+        };
+        click(&mut app, false);
+        assert_eq!(app.confirm_end_session, Some(Some(wanted)));
+        assert!(requests.try_recv().is_err(), "nothing ends before the confirmation");
+        click(&mut app, true);
+        assert!(matches!(requests.try_recv(), Ok(Request::EndSession(Some(hash))) if hash == wanted));
+        assert!(app.ending_session && app.confirm_end_session.is_none());
+    }
+
+    #[test]
+    fn sticker_search_finds_packs_by_title_and_stickers_by_emoji() {
+        let set = |title: &str, stickers: &[(i64, &str)]| super::PickerStickerSet {
+            title: Some(title.into()),
+            short_name: title.into(),
+            archived: false,
+            items: stickers.iter().map(|(id, emoji)| Arc::new(super::actions::preview_sticker(*id, emoji))).collect(),
+        };
+        let sets = [set("Gatinhos", &[(1, "😂"), (2, "❤️")]), set("Memes", &[(3, "👍"), (4, "❤")])];
+        let ids = |query: &str| -> Vec<i64> {
+            super::search_stickers(&sets, query).iter().flat_map(|set| set.items.iter().map(|item| item.id)).collect()
+        };
+        assert_eq!(ids("gati"), [1, 2]);
+        assert_eq!(ids("❤️"), [2, 4]);
+        assert_eq!(ids("thumbs up"), [3]);
+        assert!(ids("nada disso").is_empty());
+    }
+
+    #[test]
+    fn the_docked_picker_shares_the_side_column_with_the_profile() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let peer = app.peer.expect("an open chat");
+        app.dialogs.iter_mut().find(|row| row.id == peer).unwrap().can_send_text = true;
+        assert!(!app.sync_side_picker(true, false) && !app.picker.uses_side());
+        app.picker.dock_clicked = true;
+        assert!(app.sync_side_picker(true, false));
+        // The profile goes in front of it, and leaves it there.
+        app.show_peer_info(true, true);
+        assert!(!app.sync_side_picker(true, true));
+        app.show_peer_info(true, true);
+        assert!(app.sync_side_picker(true, false));
+        // The emoji button brings it back from behind the profile, then closes it.
+        app.show_peer_info(true, true);
+        app.picker.side_clicked = true;
+        assert!(app.sync_side_picker(true, true) && !app.info_open);
+        app.picker.side_clicked = true;
+        assert!(!app.sync_side_picker(true, false));
+        // Without room for the column, the button has its popup.
+        app.picker.side_clicked = true;
+        assert!(app.sync_side_picker(true, false));
+        assert!(!app.sync_side_picker(false, false) && !app.picker.uses_side());
+        app.picker.dock_clicked = true;
+        assert!(!app.sync_side_picker(true, false) && !app.picker.uses_side());
+    }
+
+    #[test]
+    #[ignore = "measurement only"]
+    fn emoji_tab_first_frames() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::appearance::configure(&ctx, &mut fonts);
+        ctx.set_fonts(fonts);
+        let mut picker = super::PickerState::new(&ctx);
+        picker.in_side = true;
+        let (request, _requests) = std::sync::mpsc::channel();
+        for frame in 0..4 {
+            let started = Instant::now();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 1000.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                picker.show(
+                    ui, &request, false, None, &mut None, 1, &mut None, &mut ComposerDraft::default(),
+                    &mut false, &mut Vec::new(), &mut 0,
+                );
+            });
+            output.textures_delta.clear();
+            println!("frame {frame}: {:?}", started.elapsed());
         }
     }
 
@@ -52615,6 +53100,54 @@ mod tests {
             let asked = requests.try_iter().any(|request| matches!(request, Request::FetchTelegramThemes { .. }));
             assert_eq!(asked, expected, "{id:?}");
         }
+    }
+
+    #[test]
+    fn a_chat_shows_the_background_telegram_keeps_for_it() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, true, true);
+        (app.live, app.connected, app.peer) = (true, true, Some(7));
+        let root = std::env::temp_dir().join(format!("rustgram-background-{}", std::process::id()));
+        app.local_cache_root = Some(root.clone());
+        let (request_tx, requests) = mpsc::channel();
+        let (update_tx, updates) = mpsc::channel();
+        (app.request, app.updates) = (request_tx, updates);
+        let asked = |app: &mut CacheChat| {
+            app.sync_background(&ctx);
+            requests.try_iter().filter(|request| matches!(request, Request::ChatBackground(7))).count()
+        };
+        assert_eq!((asked(&mut app), asked(&mut app)), (1, 0), "asked once per chat");
+
+        let paper: rustgram_core::wallpapers::Wallpaper = serde_json::from_str(r#"{"id":5,"has_file":true}"#).unwrap();
+        let background = rustgram_core::wallpapers::ChatBackground { theme: Some("🌷".into()), light: None, dark: Some(paper.clone()) };
+        update_tx.send(Update::ChatBackground(7, Ok(background))).unwrap();
+        app.receive(&ctx);
+        assert_eq!(app.chat_telegram_theme_ids.get(&7).map(String::as_str), Some("chat:🌷"));
+        assert!(app.save_now, "remembered for the next start");
+        app.sync_background(&ctx);
+        app.sync_background(&ctx);
+        let downloads = requests.try_iter().filter(|request| matches!(request, Request::BackgroundFile(_))).count();
+        assert_eq!(downloads, 1, "one download while it runs");
+
+        let file = paper.file(&root).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([9, 9, 9])).save_with_format(&file, image::ImageFormat::Png).unwrap();
+        update_tx.send(Update::BackgroundFile(paper.key(), Ok(()))).unwrap();
+        app.receive(&ctx);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while app.backgrounds.current(Some(7), true).is_none() && Instant::now() < deadline {
+            app.sync_background(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.backgrounds.current(Some(7), true).is_some());
+        assert!(app.backgrounds.current(Some(8), true).is_none(), "other chats keep the general one");
+
+        app.event(UiEvent::ChatBackgroundChanged { peer_id: 7 });
+        assert_eq!(asked(&mut app), 1, "changed on another device");
+        update_tx.send(Update::ChatBackground(7, Ok(Default::default()))).unwrap();
+        app.receive(&ctx);
+        assert!(app.backgrounds.wanted(Some(7), true).is_none() && !app.chat_telegram_theme_ids.contains_key(&7));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -60244,5 +60777,108 @@ mod side_panel_slide_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    /// Types into a real text field with the login screen's masking.
+    fn typed(iso: &str, events: Vec<egui::Event>) -> (String, String) {
+        let ctx = egui::Context::default();
+        let (mut text, mut iso) = (String::new(), iso.to_owned());
+        let frames = [vec![], vec![]].into_iter().chain(events.into_iter().map(|event| vec![event]));
+        for events in frames {
+            let input = egui::RawInput { events, focused: true, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                let mut output = egui::TextEdit::singleline(&mut text).id(egui::Id::unique("phone")).show(ui);
+                let response = output.response.response.clone();
+                response.request_focus();
+                if response.changed() {
+                    let caret = output.cursor_range.unwrap().primary.index.into();
+                    let (masked, caret) = mask_phone(&text, caret, &mut iso);
+                    text = masked;
+                    output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
+                    output.state.store(ui.ctx(), response.id);
+                }
+            });
+            output.textures_delta.clear();
+        }
+        (text, iso)
+    }
+
+    fn keys(text: &str) -> Vec<egui::Event> {
+        text.chars().map(|c| egui::Event::Text(c.to_string())).collect()
+    }
+
+    #[test]
+    fn typed_phone_digits_keep_their_order() {
+        assert_eq!(typed("BR", keys("11987654321")).0, "11 98765 4321");
+        assert_eq!(typed("US", keys("2025550147")).0, "202 555 0147");
+        assert_eq!(typed("US", keys("+5511987654321")), ("11 98765 4321".into(), "BR".into()));
+        assert_eq!(typed("US", vec![egui::Event::Paste("+55 (11) 98765-4321".into())]), ("11 98765 4321".into(), "BR".into()));
+        let mut events = keys("119");
+        for _ in 0..3 {
+            events.push(egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        }
+        assert_eq!(typed("BR", events).0, "", "the mask's space costs no extra key");
+    }
+
+    /// A new profile's worker against Telegram: the QR code arrives, no
+    /// reconnect throws the screen back, and the phone step gets an answer
+    /// (to an invalid number: no code is sent to anyone).
+    #[test]
+    #[ignore = "needs network access to Telegram"]
+    fn a_new_profile_reaches_the_qr_code_and_the_phone_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+            media: dir.path().join("media"),
+        };
+        let (requests, incoming) = mpsc::channel();
+        let (outgoing, updates) = mpsc::channel();
+        let (_pages, page_receiver) = page_request_channel();
+        std::thread::spawn(move || {
+            online_worker(Ok(profile), egui::Context::default(), incoming, outgoing, NotificationPreferences::default(), page_receiver);
+        });
+        let next = |seconds| {
+            let end = Instant::now() + Duration::from_secs(seconds);
+            while let Ok(update) = updates.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                match update {
+                    Update::PhoneRequired => return "phone".to_owned(),
+                    Update::QrReady { path, size, .. } if !path.is_empty() && size > 0 => return "qr".to_owned(),
+                    Update::QrLoginError(error) | Update::Connected(Err(error)) => return error,
+                    Update::LoginError { message, .. } => return message,
+                    _ => {}
+                }
+            }
+            "nothing".to_owned()
+        };
+        requests.send(Request::Dialogs).unwrap();
+        assert_eq!(next(20), "phone");
+        requests.send(Request::QrLogin).unwrap();
+        assert_eq!(next(20), "qr");
+        assert_eq!(next(RECONNECT_DELAY.as_secs() + 3), "nothing");
+        requests.send(Request::BackToPhone(PhoneLoginStage::EnterPhone)).unwrap();
+        assert_eq!(next(20), "phone");
+        requests.send(Request::RequestCode("+5500000".into())).unwrap();
+        assert_eq!(next(20), "Enter a valid phone number.");
+    }
+
+    #[test]
+    fn sign_in_requests_are_served_while_reconnecting() {
+        let (sender, requests) = mpsc::channel();
+        let mut deferred = VecDeque::new();
+        let mut retry_at = Some(Instant::now() + Duration::from_secs(60));
+        sender.send(Request::QrLogin).unwrap();
+        assert!(matches!(next_request(&requests, &mut deferred, false, &mut retry_at), Some(Request::QrLogin)));
+        retry_at = Some(Instant::now());
+        assert!(matches!(next_request(&requests, &mut deferred, false, &mut retry_at), Some(Request::Dialogs)));
+        deferred.push_back(Request::CacheSize);
+        sender.send(Request::QrLogin).unwrap();
+        assert!(matches!(next_request(&requests, &mut deferred, true, &mut retry_at), Some(Request::CacheSize)));
+        assert!(retry_at.is_none() && deferred.is_empty());
     }
 }
