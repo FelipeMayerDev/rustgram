@@ -1,6 +1,8 @@
 # Rustgram Visual V2
 
-These commands package the egui client from the repository root. The existing native release workflow targets the separate Slint client.
+The *Egui release* workflow builds both packages. Pushing a tag that matches the version in `experimental/egui-chat/Cargo.toml`, such as `v0.9.9`, also attaches them to a draft release; write its notes and publish it by hand. The *Release* workflow targets the separate Slint client.
+
+The commands below do the same locally, from the repository root.
 
 ## Linux x64
 
@@ -42,7 +44,7 @@ $env:RUSTGRAM_PACKAGE = "1"
 cargo build --release --locked --no-default-features --target x86_64-pc-windows-msvc --manifest-path experimental/egui-chat/Cargo.toml
 ```
 
-The egui Windows CI job checks this no-backend build and runs call UI fixtures. Enabling `native-tgcalls` additionally requires tgcalls at the revision pinned by `experimental/voip-engine`, plus matching tdesktop WebRTC headers and built archives for the same x64 toolchain. Build TG OWT from the pinned source with `TG_OWT_BUILD_AUDIO_BACKENDS=ON`; dummy audio archives are rejected. Set `TGCALLS_ROOT`, `WEBRTC_ROOT`, `TGCALLS_LIB_DIR`, `TG_OWT_LIB_DIR`, `TGCALLS_LIB`, `TG_OWT_LIB`, and `TGCALLS_EXTRA_LIBS_FILE` to those artifacts before enabling the feature. `TG_OWT_LIB_DIR` must point at its CMake build tree and can match `TGCALLS_LIB_DIR` when both archives share a build directory. Do not reuse Linux archives for the Windows build. The repository's existing release workflow packages the separate native Slint client; it does not package this egui executable.
+The egui Windows CI job checks this no-backend build and runs call UI fixtures. Enabling `native-tgcalls` additionally requires tgcalls at the revision pinned by `experimental/voip-engine`, plus matching tdesktop WebRTC headers and built archives for the same x64 toolchain. Build TG OWT from the pinned source with `TG_OWT_BUILD_AUDIO_BACKENDS=ON`; dummy audio archives are rejected. Set `TGCALLS_ROOT`, `WEBRTC_ROOT`, `TGCALLS_LIB_DIR`, `TG_OWT_LIB_DIR`, `TGCALLS_LIB`, `TG_OWT_LIB`, and `TGCALLS_EXTRA_LIBS_FILE` to those artifacts before enabling the feature. `TG_OWT_LIB_DIR` must point at its CMake build tree and can match `TGCALLS_LIB_DIR` when both archives share a build directory. Do not reuse Linux archives for the Windows build.
 
 Distribute the standalone executable built for the selected ABI: `experimental/egui-chat/target/x86_64-pc-windows-gnu/release/rustgram-egui-chat.exe` for cargo-zigbuild, or `experimental/egui-chat/target/x86_64-pc-windows-msvc/release/rustgram-egui-chat.exe` for the native MSVC build. Package builds start the live Visual V2 client when launched without arguments or with a single `tg://` or `t.me` link. Explicit arguments still select the development modes.
 
