@@ -2111,7 +2111,10 @@ mod tests {
     fn mp4_gif_fixture_loops_and_updates_its_texture() {
         use std::hash::{Hash, Hasher};
 
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/motion.mp4");
+        // Written out, so the test binary also runs on another machine.
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("motion.mp4");
+        std::fs::write(&path, include_bytes!("../fixtures/motion.mp4")).unwrap();
         let Ok(mut playback) = Playback::open_with_looping(Clip::Video(path), true, true) else {
             // GStreamer is optional in downstream builds and runtime codecs
             // vary by machine; this fixture runs when an MP4 decoder exists.

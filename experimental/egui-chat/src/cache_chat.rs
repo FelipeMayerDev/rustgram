@@ -2621,18 +2621,21 @@ fn shared_media_thumbnail(
     }
 }
 
+/// Platforms whose video engine plays in the lightbox.
+pub const VIDEO_VIEWER: bool = cfg!(any(target_os = "linux", windows));
+
 fn viewable_media(row: &MessageRow) -> bool {
     // Videos (inline and round video notes) ride the lightbox in both
     // layouts: it carries the bottom controller and keyboard navigation,
     // and fullscreen opens from the inline controls too.
     image_message(row)
         || matches!(row.kind.as_str(), "gif" | "sticker")
-        || (cfg!(target_os = "linux") && row.playable && matches!(row.kind.as_str(), "video" | "round"))
+        || (VIDEO_VIEWER && row.playable && matches!(row.kind.as_str(), "video" | "round"))
 }
 
 /// Visual v2 plays inline videos in the lightbox (Telegram Web A).
 fn v2_video_viewable(ctx: &egui::Context, row: &MessageRow) -> bool {
-    cfg!(target_os = "linux") && crate::theme::is_visual_v2(ctx) && row.kind == "video" && row.playable
+    VIDEO_VIEWER && crate::theme::is_visual_v2(ctx) && row.kind == "video" && row.playable
 }
 
 /// Own single media whose caption the composer can edit through
