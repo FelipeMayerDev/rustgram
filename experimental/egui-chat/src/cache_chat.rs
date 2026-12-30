@@ -1367,6 +1367,36 @@ fn emoji_matches_search(emoji: &str, keywords: &str, query: &str) -> bool {
             .any(|(alias, candidate)| *candidate == emoji && alias.contains(query))
 }
 
+/// The packs with only what `query` asks for: whole packs by title, single
+/// stickers by their emoji, written or described.
+fn search_stickers(sets: &[PickerStickerSet], query: &str) -> Vec<PickerStickerSet> {
+    let plain = |emoji: &str| emoji.replace('\u{fe0f}', "");
+    let wanted = plain(query);
+    let described: std::collections::HashSet<String> = EMOJI_CATEGORIES
+        .iter()
+        .flat_map(|(_, _, emojis)| emojis.iter())
+        .filter(|(emoji, keywords)| emoji_matches_search(emoji, keywords, query))
+        .map(|(emoji, _)| plain(emoji))
+        .chain(
+            emojis::iter()
+                .filter(|emoji| emoji.name().contains(query) || emoji.shortcodes().any(|code| code.contains(query)))
+                .map(|emoji| plain(emoji.as_str())),
+        )
+        .collect();
+    sets.iter()
+        .filter_map(|set| {
+            let mut set = set.clone();
+            if !set.title.as_deref().is_some_and(|title| title.to_lowercase().contains(query)) {
+                set.items.retain(|item| {
+                    let label = plain(&item.label.to_lowercase());
+                    label.contains(&wanted) || described.contains(&label)
+                });
+            }
+            (!set.items.is_empty()).then_some(set)
+        })
+        .collect()
+}
+
 /// Applies the selected skin tone to emoji that support one.
 fn tone_applied(emoji: &str, tone: u8) -> String {
     if tone == 0 || tone as usize > SKIN_TONES.len() {
@@ -3715,6 +3745,8 @@ pub(crate) enum Request {
         never_allow: Vec<i64>,
     },
     Sessions,
+    /// One session by its hash, or all but this one.
+    EndSession(Option<i64>),
     CloudPassword,
     SaveFolder(Folder),
     SharedLinks(i32),
@@ -4828,6 +4860,7 @@ pub(crate) enum Update {
         Result<privacy::PrivacySetting, String>,
     ),
     Sessions(Result<Vec<privacy::SessionRow>, String>),
+    SessionEnded(Option<i64>, Result<(), String>),
     CloudPassword(Result<privacy::CloudPasswordStatus, String>),
     Folders(Result<Vec<Folder>, String>),
     FolderSaved(Result<Vec<Folder>, String>),
@@ -8258,6 +8291,7 @@ fn worker(
                 | Request::PrivacySetting(_)
                 | Request::SavePrivacy { .. }
                 | Request::Sessions
+                | Request::EndSession(_)
                 | Request::CloudPassword
                 | Request::SaveFolder(_)
                 | Request::SharedLinks(_)
@@ -9435,6 +9469,12 @@ fn online_worker(
                     .block_on(privacy::sessions(&telegram))
                     .map_err(live_error);
                 sink.publish(Update::Sessions(result));
+            }
+            Request::EndSession(hash) => {
+                let result = runtime
+                    .block_on(privacy::end_session(&telegram, hash))
+                    .map_err(live_error);
+                sink.publish(Update::SessionEnded(hash, result));
             }
             Request::CloudPassword => {
                 let result = runtime
@@ -13328,7 +13368,11 @@ fn settings_text(source: &str, language: &str) -> String {
         "Loading sessions…" => "Carregando sessões…",
         "No active sessions found." => "Nenhuma sessão ativa encontrada.",
         "Current session" => "Sessão atual",
-        "Signing out of other devices is not available yet." => "Ainda não é possível encerrar sessões em outros dispositivos.",
+        "End session" => "Encerrar sessão",
+        "End all other sessions" => "Encerrar todas as outras sessões",
+        "Session ended" => "Sessão encerrada",
+        "The device will need to sign in again." => "Será preciso entrar de novo no aparelho.",
+        "Telegram only allows this 24 hours after signing in on this device." => "O Telegram só permite isso 24 horas depois de entrar neste aparelho.",
         "Could not load sessions." => "Não foi possível carregar as sessões.",
         "Loading password status…" => "Carregando status da senha…",
         "A cloud password is set." => "Há uma senha na nuvem definida.",
@@ -15070,9 +15114,11 @@ impl PickerState {
                 } else if tab == PickerTab::Stickers {
                     // Grouped under one titled section per installed set.
                     // Moved out while drawing, not cloned on every frame.
-                    let sets = self.sticker_sets.take().unwrap_or_default();
+                    let all = self.sticker_sets.take().unwrap_or_default();
+                    let found = (!query.is_empty()).then(|| search_stickers(&all, &query));
+                    let sets = found.as_ref().unwrap_or(&all);
                     if sets.is_empty() {
-                        ui.label("Nenhum sticker salvo");
+                        ui.label(if query.is_empty() { "Nenhum sticker salvo" } else { "Nenhum resultado" });
                     } else {
                         let mut section_tops = Vec::with_capacity(sets.len());
                         let scroll = egui::ScrollArea::vertical()
@@ -15146,11 +15192,11 @@ impl PickerState {
                                 }
                             });
                         self.sticker_jump = None;
-                        if let Some(first_visible) = section_tops.iter().rposition(|top| *top <= scroll.inner_rect.top() + 12.0) {
+                        if query.is_empty() && let Some(first_visible) = section_tops.iter().rposition(|top| *top <= scroll.inner_rect.top() + 12.0) {
                             self.sticker_section = first_visible;
                         }
                     }
-                    self.sticker_sets = Some(sets);
+                    self.sticker_sets = Some(all);
                 } else {
                     let grid = vec2(ui.available_width(), (ui.available_height() - 40.0).max(60.0));
                     ui.allocate_ui(grid, |ui| {
@@ -15188,6 +15234,10 @@ impl PickerState {
             let sets = self.sticker_sets.take();
             self.show_sticker_nav(ui, request, connected, sets.as_deref().unwrap_or_default());
             self.sticker_sets = sets;
+            // The packs' icons go to a place in the whole list.
+            if self.sticker_jump.is_some() {
+                self.query.clear();
+            }
         }
         chosen_set_action
     }
@@ -15985,6 +16035,9 @@ pub struct CacheChat {
     privacy_sessions_loading: bool,
     privacy_sessions_requested: bool,
     privacy_sessions_error: Option<String>,
+    /// Asks before ending this session, or all the others for `Some(None)`.
+    confirm_end_session: Option<Option<i64>>,
+    ending_session: bool,
     privacy_cloud_password: Option<privacy::CloudPasswordStatus>,
     privacy_cloud_password_loading: bool,
     privacy_cloud_password_requested: bool,
@@ -17397,6 +17450,8 @@ impl CacheChat {
             privacy_sessions_loading: false,
             privacy_sessions_requested: privacy_settings_fixture || privacy_editor_fixture,
             privacy_sessions_error: None,
+            confirm_end_session: None,
+            ending_session: false,
             privacy_cloud_password: if privacy_settings_fixture || privacy_editor_fixture {
                 Some(privacy::CloudPasswordStatus {
                     set: true,
@@ -21429,6 +21484,7 @@ impl CacheChat {
             ui.weak(settings_text("No active sessions found.", &self.language));
         }
         let sessions = self.privacy_sessions.clone();
+        let can_end = self.live && self.connected && !self.ending_session;
         for (index, session) in sessions.iter().enumerate() {
             if index > 0 {
                 ui.add_space(8.0);
@@ -21440,6 +21496,8 @@ impl CacheChat {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if session.current {
                         ui.colored_label(theme.colors.window_active_text_fg, settings_text("Current session", &self.language));
+                    } else if ui.add_enabled(can_end, egui::Button::new(settings_text("End session", &self.language))).clicked() {
+                        self.confirm_end_session = Some(Some(session.hash));
                     }
                 });
             });
@@ -21506,14 +21564,49 @@ impl CacheChat {
                     .color(theme.colors.dialogs_text_fg),
             );
         }
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(settings_text("Signing out of other devices is not available yet.", &self.language))
-                .small()
-                .color(theme.colors.dialogs_text_fg),
+        if sessions.iter().any(|session| !session.current) {
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            let text = egui::RichText::new(settings_text("End all other sessions", &self.language))
+                .color(theme.colors.attention_button_fg);
+            if ui.add_enabled(can_end, egui::Button::new(text)).clicked() {
+                self.confirm_end_session = Some(None);
+            }
+        }
+    }
+
+    fn end_session_window(&mut self, ctx: &egui::Context) {
+        let Some(hash) = self.confirm_end_session else {
+            return;
+        };
+        let device = self.privacy_sessions.iter().find(|row| Some(row.hash) == hash).map(|row| row.device_model.clone());
+        let title = settings_text(if hash.is_some() { "End session" } else { "End all other sessions" }, &self.language);
+        let description = settings_text("The device will need to sign in again.", &self.language);
+        let cancel = settings_text("Cancel", &self.language);
+        let response = crate::confirmation_dialog::show(
+            ctx,
+            "confirm_end_session",
+            crate::confirmation_dialog::ConfirmationDialog {
+                title: &title,
+                description: device.as_deref().unwrap_or(&description),
+                warning: None,
+                note: device.is_some().then_some(description.as_str()),
+                checkbox: None,
+                cancel_label: &cancel,
+                confirm_label: &title,
+                confirm_enabled: self.connected,
+                destructive: true,
+            },
         );
+        match response {
+            crate::confirmation_dialog::Response::Open => return,
+            crate::confirmation_dialog::Response::Confirmed => {
+                self.ending_session = self.request.send(Request::EndSession(hash)).is_ok();
+            }
+            _ => {}
+        }
+        self.confirm_end_session = None;
     }
 
     /// "3 sessions" / "3 sessões" in the interface language.
@@ -23133,6 +23226,21 @@ impl CacheChat {
                             self.privacy_sessions_error = None;
                         }
                         Err(error) => self.privacy_sessions_error = Some(error),
+                    }
+                }
+                Update::SessionEnded(hash, result) => {
+                    self.ending_session = false;
+                    match result {
+                        Ok(()) => {
+                            self.privacy_sessions.retain(|row| row.current || hash.is_some_and(|hash| row.hash != hash));
+                            self.notify(settings_text("Session ended", &self.language));
+                        }
+                        // Telegram's guard against a stolen session closing the others.
+                        Err(error) if error.contains("FRESH_RESET_AUTHORISATION_FORBIDDEN") => self.notify(settings_text(
+                            "Telegram only allows this 24 hours after signing in on this device.",
+                            &self.language,
+                        )),
+                        Err(error) => self.notify(error),
                     }
                 }
                 Update::CloudPassword(result) => {
@@ -48645,6 +48753,7 @@ impl eframe::App for CacheChat {
         self.photo_crop_box(ui.ctx());
         self.logout_confirmation(ui.ctx());
         self.unblock_confirmation_window(ui.ctx());
+        self.end_session_window(ui.ctx());
         self.local_records_window(ui.ctx());
         self.chat_context_confirmation_window(ui.ctx());
         self.sticker_set_confirmation_window(ui.ctx());
@@ -49650,6 +49759,72 @@ mod tests {
                 "v2={visual_v2}: unexpected 'Grupo' fallback in {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn ending_a_session_asks_first_and_names_only_that_one() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, false, true);
+        let (request, requests) = std::sync::mpsc::channel();
+        app.request = request;
+        app.language = "pt_BR".into();
+        (app.live, app.connected) = (true, true);
+        app.privacy_sessions = super::synthetic_sessions();
+        app.privacy_pane = Some(super::PrivacyPane::Sessions);
+        let wanted = app.privacy_sessions[1].hash;
+        let mut frame = |app: &mut CacheChat, events: Vec<egui::Event>| -> Vec<(String, egui::Pos2)> {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.privacy_window(ui.ctx());
+                app.end_session_window(ui.ctx());
+            });
+            output.textures_delta.clear();
+            output.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                _ => None,
+            }).collect()
+        };
+        let mut click = |app: &mut CacheChat, last: bool| {
+            for _ in 0..3 { frame(app, vec![]); }
+            let label = super::settings_text("End session", "pt_BR");
+            let at: Vec<_> = frame(app, vec![]).into_iter().filter(|(text, _)| *text == label).collect();
+            // The first is the first device's button, the last the dialog's.
+            let pos = (if last { at.last() } else { at.first() }).expect("the button").1 + vec2(4.0, 6.0);
+            let press = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            frame(app, vec![press(true)]);
+            frame(app, vec![press(false)]);
+        };
+        click(&mut app, false);
+        assert_eq!(app.confirm_end_session, Some(Some(wanted)));
+        assert!(requests.try_recv().is_err(), "nothing ends before the confirmation");
+        click(&mut app, true);
+        assert!(matches!(requests.try_recv(), Ok(Request::EndSession(Some(hash))) if hash == wanted));
+        assert!(app.ending_session && app.confirm_end_session.is_none());
+    }
+
+    #[test]
+    fn sticker_search_finds_packs_by_title_and_stickers_by_emoji() {
+        let set = |title: &str, stickers: &[(i64, &str)]| super::PickerStickerSet {
+            title: Some(title.into()),
+            short_name: title.into(),
+            archived: false,
+            items: stickers.iter().map(|(id, emoji)| Arc::new(super::actions::preview_sticker(*id, emoji))).collect(),
+        };
+        let sets = [set("Gatinhos", &[(1, "😂"), (2, "❤️")]), set("Memes", &[(3, "👍"), (4, "❤")])];
+        let ids = |query: &str| -> Vec<i64> {
+            super::search_stickers(&sets, query).iter().flat_map(|set| set.items.iter().map(|item| item.id)).collect()
+        };
+        assert_eq!(ids("gati"), [1, 2]);
+        assert_eq!(ids("❤️"), [2, 4]);
+        assert_eq!(ids("thumbs up"), [3]);
+        assert!(ids("nada disso").is_empty());
     }
 
     #[test]
