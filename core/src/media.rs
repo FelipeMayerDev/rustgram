@@ -595,7 +595,7 @@ fn document_dimensions(
     })
 }
 
-fn document_thumbnail(document: &tl::types::Document) -> Option<ImageSource> {
+pub(crate) fn document_thumbnail(document: &tl::types::Document) -> Option<ImageSource> {
     let (thumb_size, width, height) = pick_thumb(document.thumbs.as_deref()?)?;
     Some(ImageSource {
         location: tl::types::InputDocumentFileLocation {

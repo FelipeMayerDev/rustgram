@@ -16,6 +16,7 @@ mod motion;
 mod kinetic_scroll;
 mod power;
 mod cache_chat;
+mod chat_background;
 mod single_instance;
 mod attachment_media;
 mod audio_output;

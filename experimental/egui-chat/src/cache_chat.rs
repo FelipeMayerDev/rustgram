@@ -3715,6 +3715,10 @@ pub(crate) enum Request {
     NotificationPreferences(NotificationPreferences),
     FetchTelegramThemes { sequence: u64 },
     SetTelegramChatTheme { peer: i64, emoticon: Option<String> },
+    /// The background and theme Telegram keeps for one chat.
+    ChatBackground(i64),
+    BackgroundGallery,
+    BackgroundFile(Box<rustgram_core::wallpapers::Wallpaper>),
     ActiveChat(Option<i64>),
     SaveApiKeys(i32, PasscodeSecret),
     RequestCode(String),
@@ -4832,6 +4836,11 @@ pub(crate) enum Update {
     Dialogs(Result<Vec<DialogRow>, String>),
     TelegramThemes { sequence: u64, result: Result<Vec<rustgram_core::themes::SharedTelegramTheme>, String> },
     TelegramThemeApplied { peer: i64, emoticon: Option<String>, result: Result<(), String> },
+    ChatBackground(i64, Result<rustgram_core::wallpapers::ChatBackground, String>),
+    BackgroundGallery(Result<Vec<rustgram_core::wallpapers::Wallpaper>, String>),
+    BackgroundThumb(String, ColorImage),
+    /// A background's file is in the cache, or could not be downloaded.
+    BackgroundFile(String, Result<(), String>),
     /// Answer to `Request::FetchStories`: the sidebar stories bar rows.
     StoriesBar(Result<Vec<actions::StoriesBarEntry>, String>),
     /// Answer to `Request::FetchStoryItems`: one peer's viewer rows.
@@ -8219,6 +8228,7 @@ fn worker(
             let update = match request {
                 Request::CacheSize | Request::CacheUsage | Request::ClearCache => continue,
                 Request::FetchTelegramThemes { .. } | Request::SetTelegramChatTheme { .. } => continue,
+                Request::ChatBackground(_) | Request::BackgroundGallery | Request::BackgroundFile(_) => continue,
                 Request::MyAccount => continue,
                 Request::CallStart(_) | Request::CallAccept(_) | Request::CallReject(_)
                 | Request::CallHangup(_) | Request::CallSetMuted(_, _) => continue,
@@ -9272,6 +9282,45 @@ fn online_worker(
                     emoticon.as_deref(),
                 ));
                 sink.publish(Update::TelegramThemeApplied { peer, emoticon, result: result.map_err(live_error) });
+            }
+            Request::ChatBackground(peer) => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = rustgram_core::wallpapers::chat_background(&telegram, peer).await;
+                    sink.publish(Update::ChatBackground(peer, result.map_err(live_error)));
+                });
+            }
+            Request::BackgroundFile(paper) => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let result = rustgram_core::wallpapers::download(&telegram, &paper).await;
+                    sink.publish(Update::BackgroundFile(paper.key(), result.map_err(live_error)));
+                });
+            }
+            Request::BackgroundGallery => {
+                let (sink, telegram) = (sink.clone(), telegram.clone());
+                runtime.spawn(async move {
+                    let papers = match rustgram_core::wallpapers::gallery(&telegram).await {
+                        Ok(papers) => papers,
+                        Err(error) => {
+                            sink.publish(Update::BackgroundGallery(Err(live_error(error))));
+                            return;
+                        }
+                    };
+                    sink.publish(Update::BackgroundGallery(Ok(papers.clone())));
+                    for paper in papers {
+                        let (sink, telegram) = (sink.clone(), telegram.clone());
+                        tokio::spawn(async move {
+                            // Without its picture the card just stays plain.
+                            let Ok(file) = rustgram_core::wallpapers::thumbnail(&telegram, &paper).await else { return };
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Ok(image) = crate::chat_background::compose(&paper, file.as_deref(), crate::chat_background::THUMB) {
+                                    sink.publish(Update::BackgroundThumb(paper.key(), crate::chat_background::color_image(&image)));
+                                }
+                            }).await;
+                        });
+                    }
+                });
             }
             Request::FetchStories => {
                 let result = runtime.block_on(actions::stories_bar(&telegram));
@@ -13120,6 +13169,12 @@ fn settings_text(source: &str, language: &str) -> String {
         "Devices" => "Dispositivos",
         "Chat wallpaper" => "Papel de parede",
         "Solid color" => "Cor sólida",
+        "Telegram gallery" => "Galeria do Telegram",
+        "Changes this device only. A chat with its own background keeps it." => {
+            "Muda só neste aparelho. Uma conversa com fundo próprio continua com o dela."
+        }
+        "Connect to load the gallery." => "Conecte-se para carregar a galeria.",
+        "Background" => "Fundo",
         "Log Out" => "Sair da conta",
         "Large Emoji" => "Emojis grandes",
         "Show emoji-only messages at a larger size." => "Ampliar mensagens que contêm apenas emojis.",
@@ -16118,6 +16173,7 @@ pub struct CacheChat {
     wallpaper: Option<TextureHandle>,
     wallpaper_pattern: bool,
     wallpaper_index: u8,
+    backgrounds: crate::chat_background::Backgrounds,
     wallpaper_menu_open: bool,
     /// Set by a preference change that must survive a kill: eframe then
     /// saves on the next frame instead of waiting for its 30 s autosave.
@@ -17552,6 +17608,7 @@ impl CacheChat {
             )),
             wallpaper_pattern: preferences.wallpaper_pattern,
             wallpaper_index: preferences.wallpaper_index,
+            backgrounds: crate::chat_background::Backgrounds::new(preferences.telegram_wallpaper.clone()),
             wallpaper_menu_open: false,
             save_now: false,
             live,
@@ -22444,6 +22501,7 @@ impl CacheChat {
         self.bot_commands.clear();
         self.bot_commands_requested.clear();
         self.bot_commands_errors.clear();
+        self.backgrounds.forget_account();
         self.member_search.clear();
         self.revision = self.revision.wrapping_add(1);
         self.history.clear();
@@ -22985,10 +23043,45 @@ impl CacheChat {
                     } else {
                         self.chat_telegram_theme_ids.remove(&peer);
                     }
+                    // The theme may bring a background.
+                    self.backgrounds.asked.remove(&peer);
                     if self.peer == Some(peer) { self.restore_manual_theme(ctx); }
                     self.notify("Tema do Telegram aplicado à conversa");
                 }
                 Update::TelegramThemeApplied { result: Err(error), .. } => self.error = Some(error),
+                Update::ChatBackground(peer, Ok(background)) => {
+                    let theme = background.theme.as_ref().map(|emoticon| format!("chat:{emoticon}"));
+                    self.backgrounds.chats.insert(peer, background);
+                    if self.chat_telegram_theme_ids.get(&peer) != theme.as_ref() {
+                        match theme {
+                            Some(theme) => {
+                                self.chat_telegram_theme_ids.insert(peer, theme);
+                                if !self.telegram_themes_requested { self.request_telegram_themes(); }
+                            }
+                            None => { self.chat_telegram_theme_ids.remove(&peer); }
+                        }
+                        self.save_now = true;
+                        if self.peer == Some(peer) { self.apply_active_chat_theme(ctx); }
+                    }
+                }
+                // The general background stays; asked again after reconnecting.
+                Update::ChatBackground(_, Err(_)) => {}
+                Update::BackgroundGallery(Ok(papers)) => self.backgrounds.gallery = papers,
+                Update::BackgroundGallery(Err(error)) => {
+                    self.backgrounds.gallery_asked = false;
+                    self.error = Some(error);
+                }
+                Update::BackgroundThumb(key, image) => {
+                    let texture = ctx.load_texture(format!("background thumb {key}"), image, egui::TextureOptions::LINEAR);
+                    self.backgrounds.thumbs.insert(key, texture);
+                }
+                Update::BackgroundFile(key, result) => {
+                    self.backgrounds.loading = None;
+                    if let Err(error) = result {
+                        if self.backgrounds.chosen.as_ref().is_some_and(|paper| paper.key() == key) { self.error = Some(error); }
+                        self.backgrounds.failed.insert(key);
+                    }
+                }
                 Update::StoriesBar(entries) => self.stories_bar = entries.unwrap_or_default(),
                 Update::StoryItems { peer, entries } => match entries {
                     Ok(entries) => self.stories_viewer.set_entries(peer, entries),
@@ -25394,6 +25487,7 @@ impl CacheChat {
                 self.page_window(None, PageWindow::Older);
             }
             UiEvent::TelegramThemesChanged => self.request_telegram_themes(),
+            UiEvent::ChatBackgroundChanged { peer_id } => { self.backgrounds.asked.remove(&peer_id); }
             UiEvent::Typing {
                 peer_id,
                 user_id,
@@ -40605,13 +40699,14 @@ impl CacheChat {
         // tdesktop keeps the wallpaper picker in the chat menu, not the header.
         let mut wallpaper = None;
         drawer_submenu(ui, "cm-wallpaper", Icon::Wallpaper, "Papel de parede", |choices| {
-            let solid = if self.wallpaper_pattern || self.wallpaper_index != 0 { "Sólido".to_owned() } else { "✓ Sólido".to_owned() };
+            let gallery = self.backgrounds.chosen.is_some();
+            let solid = if gallery || self.wallpaper_pattern || self.wallpaper_index != 0 { "Sólido".to_owned() } else { "✓ Sólido".to_owned() };
             if choices.choice_enabled(&solid, true, "") {
                 wallpaper = Some(None);
             }
             for (index, name) in crate::appearance::wallpaper_names().enumerate() {
                 let index = index as u8;
-                let selected = self.wallpaper_index == index && (index > 0 || self.wallpaper_pattern);
+                let selected = !gallery && self.wallpaper_index == index && (index > 0 || self.wallpaper_pattern);
                 let label = if selected { format!("✓ {name}") } else { name.to_owned() };
                 if choices.choice_enabled(&label, true, "") {
                     wallpaper = Some(Some(index));
@@ -40788,13 +40883,24 @@ impl CacheChat {
     /// Renders the Visual v2 full-window canvas (`#0F0F0F` Night / `#DCE6D5` Day)
     /// with a subtle tiled doodle pattern behind the floating columns.
     fn draw_v2_shell_wallpaper(&self, ui: &Ui) {
+        use crate::chat_background::GlassBackground;
         let theme = crate::theme::current(ui.ctx());
         let night = crate::theme::night(ui.ctx());
         let area = ui.max_rect();
         let painter = ui.painter();
         painter.rect_filled(area, 0, theme.colors.history_bg);
         // Glass surfaces (`visual_v2::paint_glass`) blur this exact wallpaper.
-        ui.ctx().data_mut(|d| d.remove::<Rect>(crate::visual_v2::wallpaper_area_id()));
+        ui.ctx().data_mut(|d| {
+            d.remove::<Rect>(crate::visual_v2::wallpaper_area_id());
+            d.remove::<GlassBackground>(GlassBackground::id());
+        });
+        if let Some(shown) = self.backgrounds.current(self.peer, night) {
+            let picture = shown.sharp.size_vec2();
+            crate::chat_background::paint(painter, area, 0, shown.sharp.id(), picture);
+            let under = GlassBackground { area, texture: shown.glass.id(), picture };
+            ui.ctx().data_mut(|d| d.insert_temp(GlassBackground::id(), under));
+            return;
+        }
 
         let Some(texture) = self.wallpaper.as_ref() else {
             return;
@@ -40860,7 +40966,10 @@ impl CacheChat {
 
     fn show_conversation(&mut self, ui: &mut Ui, show_back: bool, can_open_info: bool) {
         if !crate::theme::is_visual_v2(ui.ctx()) {
-            appearance::wallpaper(ui, self.wallpaper.as_ref(), self.wallpaper_pattern);
+            match self.backgrounds.current(self.peer, crate::theme::night(ui.ctx())) {
+                Some(shown) => crate::chat_background::paint(ui.painter(), ui.max_rect(), 0, shown.sharp.id(), shown.sharp.size_vec2()),
+                None => appearance::wallpaper(ui, self.wallpaper.as_ref(), self.wallpaper_pattern),
+            }
         }
         ui.spacing_mut().item_spacing.y = 0.0;
         if let Some(activity) = self.connection_activity {
@@ -41136,7 +41245,33 @@ impl CacheChat {
         }
     }
 
+    /// Asks for the open chat's own background and gets the one to show ready.
+    fn sync_background(&mut self, ctx: &egui::Context) {
+        self.backgrounds.receive(ctx);
+        if !self.connected {
+            // Changes made meanwhile were missed, and a failed download may work now.
+            self.backgrounds.asked.clear();
+            self.backgrounds.failed.clear();
+        } else if self.live && let Some(peer) = self.peer && self.backgrounds.asked.insert(peer) {
+            let _ = self.request.send(Request::ChatBackground(peer));
+        }
+        let Some(paper) = self.backgrounds.wanted(self.peer, crate::theme::night(ctx)).cloned() else { return };
+        let key = paper.key();
+        if self.backgrounds.is_ready(&key) || self.backgrounds.loading.as_ref() == Some(&key) || self.backgrounds.failed.contains(&key) {
+            return;
+        }
+        let file = self.local_cache_root.as_ref().and_then(|root| paper.file(root));
+        if file.as_ref().is_some_and(|file| !file.is_file()) {
+            if self.live && self.connected && self.request.send(Request::BackgroundFile(Box::new(paper))).is_ok() {
+                self.backgrounds.loading = Some(key);
+            }
+            return;
+        }
+        self.backgrounds.compose(ctx, paper, file);
+    }
+
     fn set_wallpaper_index(&mut self, ctx: &egui::Context, index: u8) {
+        self.backgrounds.chosen = None;
         self.wallpaper_index = index;
         self.wallpaper_pattern = index == 0;
         self.wallpaper = Some(appearance::wallpaper_texture(ctx, index));
@@ -47634,6 +47769,7 @@ impl eframe::App for CacheChat {
             self.apply_active_chat_theme(ctx);
             self.applied_chat_theme_peer = self.peer;
         }
+        self.sync_background(ctx);
         if let Some(wait) = self.sync_draft(Instant::now()) { ctx.request_repaint_after(wait); }
         let (busy, proxy) = (self.sending_or_calling(), self.current_proxy());
         if self.updater.tick(ctx, || proxy, busy) && !self.quit_requested {
@@ -48813,6 +48949,7 @@ impl eframe::App for CacheChat {
                 large_emoji: self.large_emoji,
                 wallpaper_pattern: self.wallpaper_pattern,
                 wallpaper_index: self.wallpaper_index,
+                telegram_wallpaper: self.backgrounds.chosen.clone(),
                 night_mode: self.night_mode,
                 follow_omarchy: self.follow_omarchy,
                 high_contrast: self.high_contrast,
@@ -52948,6 +53085,53 @@ mod tests {
             let asked = requests.try_iter().any(|request| matches!(request, Request::FetchTelegramThemes { .. }));
             assert_eq!(asked, expected, "{id:?}");
         }
+    }
+
+    #[test]
+    fn a_chat_shows_the_background_telegram_keeps_for_it() {
+        let ctx = egui::Context::default();
+        let mut app = make_visual_v2_test_app(&ctx, true, true);
+        (app.live, app.connected, app.peer) = (true, true, Some(7));
+        let root = std::env::temp_dir().join(format!("rustgram-background-{}", std::process::id()));
+        app.local_cache_root = Some(root.clone());
+        let (request_tx, requests) = mpsc::channel();
+        let (update_tx, updates) = mpsc::channel();
+        (app.request, app.updates) = (request_tx, updates);
+        let asked = |app: &mut CacheChat| {
+            app.sync_background(&ctx);
+            requests.try_iter().filter(|request| matches!(request, Request::ChatBackground(7))).count()
+        };
+        assert_eq!((asked(&mut app), asked(&mut app)), (1, 0), "asked once per chat");
+
+        let paper: rustgram_core::wallpapers::Wallpaper = serde_json::from_str(r#"{"id":5,"has_file":true}"#).unwrap();
+        let background = rustgram_core::wallpapers::ChatBackground { theme: Some("🌷".into()), light: None, dark: Some(paper.clone()) };
+        update_tx.send(Update::ChatBackground(7, Ok(background))).unwrap();
+        app.receive(&ctx);
+        assert_eq!(app.chat_telegram_theme_ids.get(&7).map(String::as_str), Some("chat:🌷"));
+        app.sync_background(&ctx);
+        app.sync_background(&ctx);
+        let downloads = requests.try_iter().filter(|request| matches!(request, Request::BackgroundFile(_))).count();
+        assert_eq!(downloads, 1, "one download while it runs");
+
+        let file = paper.file(&root).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([9, 9, 9])).save_with_format(&file, image::ImageFormat::Png).unwrap();
+        update_tx.send(Update::BackgroundFile(paper.key(), Ok(()))).unwrap();
+        app.receive(&ctx);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while app.backgrounds.current(Some(7), true).is_none() && Instant::now() < deadline {
+            app.sync_background(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.backgrounds.current(Some(7), true).is_some());
+        assert!(app.backgrounds.current(Some(8), true).is_none(), "other chats keep the general one");
+
+        app.event(UiEvent::ChatBackgroundChanged { peer_id: 7 });
+        assert_eq!(asked(&mut app), 1, "changed on another device");
+        update_tx.send(Update::ChatBackground(7, Ok(Default::default()))).unwrap();
+        app.receive(&ctx);
+        assert!(app.backgrounds.wanted(Some(7), true).is_none() && !app.chat_telegram_theme_ids.contains_key(&7));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

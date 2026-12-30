@@ -377,7 +377,9 @@ fn glass_layers(ctx: &egui::Context, rect: Rect, radius: f32, fill: Color32) -> 
     let night = crate::theme::night(ctx);
     let r = radius.clamp(0.0, 255.0).round() as u8;
     let mut out = Vec::new();
-    if let Some(area) = ctx.data(|d| d.get_temp::<Rect>(wallpaper_area_id()))
+    if let Some(under) = ctx.data(|d| d.get_temp::<crate::chat_background::GlassBackground>(crate::chat_background::GlassBackground::id())) {
+        out.push(egui::epaint::RectShape::filled(rect, r, Color32::WHITE).with_texture(under.texture, under.uv(rect)).into());
+    } else if let Some(area) = ctx.data(|d| d.get_temp::<Rect>(wallpaper_area_id()))
         && rect.is_positive()
         && area.is_positive()
     {

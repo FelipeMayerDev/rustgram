@@ -276,6 +276,8 @@ pub struct Preferences {
     pub wallpaper_pattern: bool,
     /// Index into `appearance`'s built-in background list; 0 is the Telegram pattern.
     pub wallpaper_index: u8,
+    /// Background from Telegram's gallery, over the built-in ones.
+    pub telegram_wallpaper: Option<rustgram_core::wallpapers::Wallpaper>,
     /// True while the night palette is active; false selects the light theme.
     /// Defaults to night so pre-light-theme preferences stay dark.
     #[serde(default = "default_night_mode")]
@@ -374,6 +376,7 @@ impl Default for Preferences {
             // tdesktop ships with the doodle-pattern wallpaper on.
             wallpaper_pattern: true,
             wallpaper_index: 0,
+            telegram_wallpaper: None,
             night_mode: true,
             follow_omarchy: false,
             high_contrast: false,

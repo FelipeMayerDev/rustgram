@@ -190,6 +190,8 @@ pub enum UiEvent {
     /// Telegram changed the account theme catalog. Consumers refresh it and
     /// reapply their existing local selection.
     TelegramThemesChanged,
+    /// The background of one chat changed, here or on another device.
+    ChatBackgroundChanged { peer_id: i64 },
 }
 
 /// Where events go: the window's queue.
@@ -1026,6 +1028,9 @@ async fn raw_event(client: &Client, ui: Arc<UiSink>, db: &Db, calls: &Arc<crate:
         U::UserStatus(status) => Some(UiEvent::Presence {
             peer_id: chats::dialog_id(PeerId::user(status.user_id)?),
             presence: chats::presence(&status.status),
+        }),
+        U::PeerWallpaper(update) => Some(UiEvent::ChatBackgroundChanged {
+            peer_id: chats::dialog_id(PeerId::from(update.peer)),
         }),
         // A peer posted a story or its read cursor moved: the bar refetches.
         U::Story(_) | U::ReadStories(_) => Some(UiEvent::StoriesChanged),
