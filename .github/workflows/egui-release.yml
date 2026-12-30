@@ -1,0 +1,184 @@
+name: Egui release
+
+# Builds the egui client's AppImage and Windows executable. Pushing a tag
+# such as v0.9.9 also attaches them to a DRAFT release, published by hand
+# after a check; started from the Actions tab it only keeps the artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: egui-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # The AppImage bundles this system's libraries, loader included.
+    container: archlinux:base-devel
+    env:
+      # No FUSE inside the container.
+      APPIMAGE_EXTRACT_AND_RUN: 1
+    steps:
+      - name: Install build dependencies
+        run: |
+          # The image leaves out files the package needs, such as licenses.
+          sed -i '/^NoExtract/d' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git github-cli clang lld llvm cmake ninja python \
+            gtk3 libayatana-appindicator alsa-lib dbus openssl libxkbcommon wayland \
+            ffmpeg gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
+            abseil-cpp libjpeg-turbo libsrtp libvpx openh264 opus pipewire rnnoise \
+            libxcomposite libxdamage libxrandr libxrender libxtst libxext libxfixes libx11 \
+            licenses file squashfs-tools
+          pacman -S --noconfirm glibc gcc-libs
+
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: experimental/egui-chat
+          key: egui-appimage
+
+      # The archives only fit the library versions they were compiled against.
+      - name: Voice engine cache key
+        id: voip
+        run: |
+          versions=$(pacman -Q abseil-cpp clang ffmpeg gcc-libs libsrtp libvpx openh264 openssl opus rnnoise | sha256sum | cut -c1-16)
+          echo "key=voip-$versions-${{ hashFiles('experimental/voip-engine/native/**') }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v5
+        id: cache
+        with:
+          path: target/voip
+          key: ${{ steps.voip.outputs.key }}
+
+      - name: Build the voice engine
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          source experimental/voip-engine/native/dependencies.lock
+          d=$PWD/target/voip
+          fetch() {
+            git init -q "$3"
+            git -C "$3" fetch -q --depth 1 "$1" "$2"
+            git -C "$3" checkout -q FETCH_HEAD
+          }
+          fetch "$TGCALLS_REPOSITORY" "$TGCALLS_REVISION" "$d/tgcalls"
+          fetch "$TG_OWT_REPOSITORY" "$TG_OWT_REVISION" "$d/tg_owt"
+          git -C "$d/tg_owt" submodule update -q --init --recursive --depth 1
+          cmake -G Ninja -S "$d/tg_owt" -B "$d/owt" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$d/install" -DTG_OWT_BUILD_AUDIO_BACKENDS=ON \
+            -DTG_OWT_USE_PIPEWIRE=OFF -DTG_OWT_USE_X11=OFF -DBUILD_SHARED_LIBS=OFF
+          cmake --build "$d/owt"
+          cmake --install "$d/owt"
+          cmake -G Ninja -S experimental/voip-engine/native/tgcalls -B "$d/calls" -DCMAKE_BUILD_TYPE=Release \
+            -DTGCALLS_ROOT="$d/tgcalls" -DCMAKE_PREFIX_PATH="$d/install" -DVOIP_BUILD_LOOPBACK_TESTS=ON
+          cmake --build "$d/calls"
+          ctest --test-dir "$d/calls" --output-on-failure
+
+      - name: Build and package
+        env:
+          RUSTGRAM_PACKAGE: 1
+          TGCALLS_LIB: voip_tgcalls
+          TG_OWT_LIB: tg_owt
+        run: |
+          d=$PWD/target/voip
+          export TGCALLS_ROOT=$d/tgcalls WEBRTC_ROOT=$d/tg_owt/src TGCALLS_LIB_DIR=$d/calls TG_OWT_LIB_DIR=$d/owt
+          export TGCALLS_EXTRA_LIBS_FILE=$PWD/experimental/voip-engine/native/linux-extra-libs.txt
+          export APPIMAGETOOL=$PWD/target/appimagetool
+          git config --global --add safe.directory '*'
+          curl -fLsS https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage -o "$APPIMAGETOOL"
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $APPIMAGETOOL" | sha256sum -c
+          chmod +x "$APPIMAGETOOL"
+          cargo build --release --locked --manifest-path experimental/egui-chat/Cargo.toml --features native-tgcalls
+          packaging/egui-appimage.sh
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux
+          path: target/v*/Rustgram-*.AppImage
+          if-no-files-found: error
+
+  windows:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install build dependencies
+        run: |
+          sed -i '/^NoExtract/d' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git clang lld llvm cmake nasm perl python noto-fonts-emoji
+
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: experimental/egui-chat
+          key: egui-windows-gnu
+
+      - uses: actions/cache@v5
+        with:
+          path: target/windows-media
+          key: windows-media-${{ hashFiles('packaging/egui-windows.sh') }}
+
+      - name: Build
+        run: |
+          command -v cargo-zigbuild || cargo install cargo-zigbuild --locked
+          packaging/egui-windows.sh
+          version=$(sed -n '/^\[package\]$/,/^\[/s/^version = "\(.*\)"/\1/p' experimental/egui-chat/Cargo.toml)
+          mkdir out
+          cp experimental/egui-chat/target/x86_64-pc-windows-gnu/release/rustgram-egui-chat.exe "out/Rustgram-$version-windows-x64.exe"
+          cp target/windows-media/THIRD-PARTY-LICENSES.txt out/
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: out
+          merge-multiple: true
+
+      # The in-app updater checks the download against SHA256SUMS.
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd out
+          [[ -f Rustgram-${TAG#v}-x86_64.AppImage && -f Rustgram-${TAG#v}-windows-x64.exe ]] ||
+            { echo "The tag and the package version differ"; ls; exit 1; }
+          sha256sum Rustgram-* THIRD-PARTY-LICENSES.txt > SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Rustgram ${TAG#v}" --generate-notes ./*
